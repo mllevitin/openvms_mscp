@@ -1,0 +1,8 @@
+mscpd
+Created by mlevitin & Codex.
+
+Project-authored sources, documentation, and synthetic test fixtures are
+licensed under Apache-2.0. See LICENSE for the license text.
+
+This distribution includes libyaml. Its MIT license is provided separately
+in third_party/libyaml/License.

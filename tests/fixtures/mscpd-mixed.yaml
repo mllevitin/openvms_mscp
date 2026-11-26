@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+# Created by mlevitin & Codex.
+
+version: 1
+network:
+  interface: "no-such-if"
+  group: 42
+  accept_cluster_peers: 3
+  scs_system_id: "34:12:00:00:00:00"
+authorization:
+  password_file: "/nonexistent/mscpd-password"
+controller:
+  profile: "cmdnas-hsc"
+  node_name: "HSC001"
+  allocation_class: 17
+devices:
+  - service: "mscp"
+    unit: 1
+    access: "read-write"
+    backend:
+      type: "file-image"
+      path: "/nonexistent/unit1.img"
+  - service: "mscp"
+    unit: 2
+    access: "read-only"
+    backend:
+      type: "block-device"
+      path: "/dev/disk/by-id/wwn-test-2"
+  - service: "mscp"
+    unit: 7
+    access: "read-only"
+    backend: {type: "file-image", path: "/nonexistent/unit7.img"}

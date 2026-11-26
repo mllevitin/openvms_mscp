@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: Apache-2.0
+# Created by mlevitin & Codex.
+
+# mscpd configuration format version. Only version 1 is accepted.
+version: 1
+
+# Ethernet/NISCA transport and peer-admission settings.
+network:
+  # Linux interface connected to the isolated NISCA Ethernet segment.
+  interface: "enp1s0"
+
+  # NISCA cluster group number, range 1..65279.
+  group: 1
+
+  # Maximum number of dynamically discovered peers, range 1..8.
+  accept_cluster_peers: 8
+
+  # Optional six-byte SCS SYSTEMID in wire-byte order. Add this field only
+  # when an explicit override is required; otherwise it is derived from MAC.
+  # scs_system_id: "34:12:00:00:00:00"
+
+# Authorization input. No secret value is stored in this YAML file.
+authorization:
+  # Absolute path to the mode-0600 file containing the plain cluster password.
+  # Never put the password itself in this YAML file.
+  password_file: "/etc/mscpd/cluster-password"
+
+# SCS/MSCP controller identity advertised to clients.
+controller:
+  # Controller behavior profile implemented by the current daemon.
+  profile: "cmdnas-hsc"
+
+  # PPD node name: 1..7 uppercase letters, digits, '$', or '_'.
+  node_name: "HSC001"
+
+  # MSCP allocation class used in cluster-wide device names, range 1..255.
+  allocation_class: 1
+
+# List of 1..8 devices. Each service/unit pair must be unique. The packaged
+# service reaches explicit block-device paths through normal Linux group
+# permissions; it does not scan /dev or select a device automatically.
+devices:
+  # First regular file image presented as $1$DUA1.
+  - service: "mscp"
+    unit: 1
+    access: "read-only"
+    backend:
+      type: "file-image"
+      path: "/var/lib/mscpd/unit1.img"
+
+  # Second regular file image presented as $1$DUA7. Remove this whole mapping
+  # when only one unit is required.
+  - service: "mscp"
+    unit: 7
+    access: "read-only"
+    backend:
+      type: "file-image"
+      path: "/var/lib/mscpd/unit7.img"

@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: Apache-2.0
+# Created by mlevitin & Codex.
+
+# mscpd configuration format version. Only version 1 is accepted.
+version: 1
+
+# Ethernet/NISCA transport and peer-admission settings.
+network:
+  # Linux interface connected to the isolated NISCA Ethernet segment.
+  interface: "enp1s0"
+
+  # NISCA cluster group number, range 1..65279.
+  group: 42
+
+  # Maximum number of dynamically discovered peers, range 1..8.
+  accept_cluster_peers: 3
+
+  # Optional six-byte SCS SYSTEMID in wire-byte order. Remove this field to
+  # derive XX:YY:00:00:00:00 from the final two octets of the interface MAC.
+  scs_system_id: "34:12:00:00:00:00"
+
+# Authorization input. No secret value is stored in this YAML file.
+authorization:
+  # Absolute path to the mode-0600 file containing the plain cluster password.
+  # Never put the password itself in this YAML file.
+  password_file: "/etc/mscpd/cluster-password"
+
+# SCS/MSCP controller identity advertised to clients.
+controller:
+  # Controller behavior profile implemented by the current daemon.
+  profile: "cmdnas-hsc"
+
+  # PPD node name: 1..7 uppercase letters, digits, '$', or '_'.
+  node_name: "HSC001"
+
+  # MSCP allocation class used in cluster-wide device names, range 1..255.
+  allocation_class: 17
+
+# List of 1..8 devices. Each service/unit pair must be unique.
+devices:
+  # Regular file image presented as $17$DUA1.
+  # Protocol service. Use "mscp" for disks and "tmscp" for tapes.
+  - service: "mscp"
+
+    # Unit number. Current MSCP disks use 1..255.
+    unit: 1
+
+    # Access policy enforced independently of backend permissions.
+    access: "read-only"
+
+    # Typed storage object used by this unit.
+    backend:
+      # Explicit backend type; the runtime never infers it from the path.
+      type: "file-image"
+
+      # Absolute path to a regular file owned exclusively by this process.
+      path: "/var/lib/mscpd/unit1.img"
+
+  # FC, parallel-SCSI, SAS, or local disk through the Linux block layer.
+  # The stable by-id device is presented as $17$DUA2.
+  - service: "mscp"
+    unit: 2
+    access: "read-only"
+    backend:
+      # A fixed Linux block device; SCSI and FC use this same block backend.
+      type: "block-device"
+
+      # Use an administrator-controlled stable alias, never discovery order.
+      path: "/dev/disk/by-id/wwn-DEVICE_ID"
+
+  # A removable optical device is always presented read-only.
+  # - service: "mscp"
+  #   unit: 3
+  #   access: "read-only"
+  #   backend:
+  #     type: "optical-device"
+  #     path: "/dev/disk/by-id/ata-OPTICAL_DRIVE_ID"
+
+  # A SCSI or FC sequential device is presented through the TMSCP service.
+  # Always use an administrator-controlled stable non-rewinding path. An
+  # empty drive is accepted and reported to VMS as offline/no volume.
+  - service: "tmscp"
+    unit: 0
+    access: "read-only"
+    backend:
+      type: "tape-device"
+      path: "/dev/tape/by-id/scsi-TAPE_DRIVE_ID-nst"

@@ -1,0 +1,4767 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Created by mlevitin & Codex.
+ */
+
+#include "mscpd/net/packet.h"
+#include "mscpd/config/yaml.h"
+#include "mscpd/daemon/storage_worker.h"
+#include "mscpd/daemon/tape_worker.h"
+#include "mscpd/daemon/shutdown.h"
+#include "mscpd/mscp/target.h"
+#include "mscpd/nisca/authorization.h"
+#include "mscpd/nisca/transport.h"
+#include "mscpd/scs/session.h"
+#include "mscpd/storage/backend.h"
+#include "mscpd/tape/backend.h"
+#include "mscpd/tmscp/target.h"
+#include "mscpd/transfer/engine.h"
+#include "mscpd/wire/nisca.h"
+#include "mscpd/wire/mscp.h"
+#include "mscpd/wire/scs.h"
+#include "mscpd/wire/tmscp.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define ACTIVE_FRAME_BYTES 2048U
+#define ACTIVE_CC_MAINT UINT32_C(0x80000008)
+#define ACTIVE_CC_PORT_FCN UINT32_C(0x83ff0180)
+#define ACTIVE_CC_STA_INFO UINT32_C(0x00000400)
+#define ACTIVE_CC_NODE_HW_CMDNAS 16U
+#define ACTIVE_TR_DATA_EXT UINT8_C(0x41)
+#define ACTIVE_TR_ACK_EXT UINT8_C(0x48)
+#define ACTIVE_TR_SEQUENCE_EXT UINT8_C(0x4b)
+#define ACTIVE_TR_RSVP UINT8_C(0x10)
+#define ACTIVE_TR_LAST_ACCEPTED UINT16_C(0x0001)
+#define ACTIVE_TR_RETRANSMIT_FLAGS UINT8_C(0x38)
+#define ACTIVE_PPD_MAX_DATAGRAM 576U
+#define ACTIVE_PPD_MAX_MESSAGE 216U
+#define ACTIVE_MAX_STATIC_PEERS 2U
+#define ACTIVE_MAX_PEERS MSCPD_MSCP_ACCESS_MAX_HOSTS
+#define ACTIVE_POLL_DESCRIPTORS (1U + MSCPD_MSCP_TARGET_MAX_UNITS \
+    + MSCPD_TMSCP_TARGET_MAX_UNITS)
+#define ACTIVE_IO_SLOTS \
+    (MSCPD_MSCP_TARGET_MAX_COMMANDS + MSCPD_STORAGE_WORKER_MAX_JOBS)
+#define ACTIVE_PREFLIGHT_RETRY_MS UINT32_C(250)
+#define ACTIVE_PREFLIGHT_WAIT_MAX_MS UINT32_C(60000)
+#define ACTIVE_SERVICE_DISCOVERY_WATCHDOG_MS MSCPD_SCS_CONTROL_WATCHDOG_MS
+
+static volatile sig_atomic_t stop_requested;
+
+struct active_unit_option {
+    const char *path;
+    uint16_t unit_number;
+    bool writable;
+    enum mscpd_storage_backend_type backend_type;
+};
+
+struct active_tape_option {
+    const char *path;
+    uint16_t unit_number;
+    bool writable;
+};
+
+struct active_options {
+    const char *interface_name;
+    const char *cluster_password_path;
+    const char *node_name;
+    uint16_t group;
+    uint8_t local_ethernet[6];
+    uint8_t local_system_id[6];
+    uint8_t remote_ethernet[ACTIVE_MAX_PEERS][6];
+    uint8_t remote_system_id[ACTIVE_MAX_PEERS][6];
+    uint8_t local_scs_system_id[6];
+    uint8_t remote_scs_system_id[ACTIVE_MAX_PEERS][6];
+    size_t remote_count;
+    size_t maximum_peers;
+    bool discover_peers;
+    uint8_t allocation_class;
+    uint32_t duration_ms;
+    bool run_forever;
+    bool scs_probe;
+    bool tmscp_probe;
+    bool tmscp_enabled;
+    bool tmscp_writable;
+    bool mscp_enabled;
+    bool mscp_writable;
+    bool validate_config_only;
+    bool preflight_config;
+    uint32_t preflight_wait_ms;
+    struct active_unit_option units[MSCPD_MSCP_TARGET_MAX_UNITS];
+    size_t unit_count;
+    struct active_tape_option tapes[MSCPD_TMSCP_TARGET_MAX_UNITS];
+    size_t tape_count;
+    bool active_confirmed;
+    bool local_scs_system_id_explicit;
+    struct mscpd_config loaded_config;
+};
+
+_Static_assert(MSCPD_CONFIG_MAX_DEVICES == MSCPD_MSCP_TARGET_MAX_UNITS,
+    "configuration and target unit limits must match");
+
+struct active_runtime;
+struct active_peer;
+
+struct active_read {
+    /* One I/O slot for READ, WRITE, or FLUSH; buffer lives through completion. */
+    bool used;
+    bool buffer_registered;
+    bool transfer_started;
+    bool packet_waiting;
+    bool receiving;
+    struct mscpd_mscp_request_handle request;
+    struct mscpd_scs_handle scs;
+    struct mscpd_transfer_buffer_handle buffer_handle;
+    struct mscpd_transfer_handle transfer;
+    uint32_t waiting_sequence;
+    uint8_t *buffer;
+    uint32_t length;
+    struct active_peer *peer;
+    struct active_unit *unit;
+};
+
+struct active_unit {
+    struct mscpd_storage *storage;
+    struct mscpd_storage_worker *worker;
+    struct mscpd_storage_info info;
+    uint16_t unit_number;
+    bool writable;
+};
+
+struct active_tape_io {
+    bool used;
+    bool buffer_registered;
+    bool transfer_started;
+    bool packet_waiting;
+    bool receiving;
+    struct mscpd_tmscp_request_handle request;
+    struct mscpd_scs_handle scs;
+    struct mscpd_transfer_buffer_handle buffer_handle;
+    struct mscpd_transfer_handle transfer;
+    uint32_t waiting_sequence;
+    uint8_t *buffer;
+    uint32_t length;
+    struct active_peer *peer;
+    struct active_tape_unit *unit;
+};
+
+struct active_tape_unit {
+    struct mscpd_tape *tape;
+    struct mscpd_tape_worker *worker;
+    struct mscpd_tape_info info;
+    uint16_t unit_number;
+    bool writable;
+};
+
+struct active_peer {
+    struct active_runtime *runtime;
+    size_t index;
+    bool used;
+    struct mscpd_nisca_peer *peer;
+    struct mscpd_scs_session *scs;
+    struct mscpd_transfer_engine *transfer;
+    struct mscpd_nisca_config transport_config;
+    uint8_t remote_scs_system_id[6];
+    bool scs_identity_known;
+    struct mscpd_mscp_host_handle mscp_host;
+    bool mscp_host_attached;
+    bool channel_opened;
+    bool ppd_start_received;
+    bool ppd_stack_received;
+    bool ppd_ack_received;
+    bool ppd_opened;
+    uint64_t ppd_incarnation;
+    uint64_t sent_cc;
+    uint64_t sent_tr;
+    uint64_t application_packets_ignored;
+    uint32_t vc_generation;
+    uint64_t scs_directory_connections;
+    uint64_t scs_disk_connections;
+    uint64_t scs_tape_connections;
+    uint64_t scs_applications;
+    uint64_t mscp_commands;
+    uint64_t tmscp_commands;
+    uint64_t mscp_reads;
+    uint64_t mscp_reads_completed;
+    uint64_t mscp_write_refusals;
+    uint64_t mscp_writes;
+    uint64_t mscp_writes_completed;
+    uint64_t link_address_updates;
+    uint64_t link_address_restarts;
+    uint64_t remote_ppd_incarnation;
+    uint64_t service_discovery_deadline_ms;
+    uint64_t service_discovery_restarts;
+    uint8_t service_discovery_pending;
+    bool remote_ppd_incarnation_known;
+    bool service_discovery_recovery_used;
+    struct mscpd_scs_handle current_mscp_connection;
+    bool current_mscp_connection_valid;
+    struct mscpd_scs_handle current_tmscp_connection;
+    bool current_tmscp_connection_valid;
+    bool channel_close_requested;
+};
+
+struct active_runtime {
+    struct mscpd_packet *packet;
+    struct mscpd_mscp_target *mscp;
+    struct mscpd_tmscp_target *tmscp;
+    struct active_options options;
+    uint8_t authorization[8];
+    uint64_t now_ms;
+    bool failed;
+    bool shutting_down;
+    uint64_t unrouted_frames;
+    struct active_peer peers[ACTIVE_MAX_PEERS];
+    size_t peer_count;
+    size_t peer_limit;
+    struct active_unit units[MSCPD_MSCP_TARGET_MAX_UNITS];
+    size_t unit_count;
+    struct active_tape_unit tapes[MSCPD_TMSCP_TARGET_MAX_UNITS];
+    size_t tape_count;
+    struct active_read reads[ACTIVE_IO_SLOTS];
+    struct active_tape_io tape_ios[MSCPD_TMSCP_TARGET_MAX_COMMANDS];
+};
+
+static void process_scs_action(
+    void *context,
+    const struct mscpd_scs_action *action
+);
+static void process_action(
+    void *context,
+    const struct mscpd_nisca_action *action
+);
+static void process_tmscp_action(
+    void *context,
+    const struct mscpd_tmscp_action *action
+);
+static bool attach_mscp_host(struct active_peer *active_peer);
+static uint64_t deadline_after_ms(uint64_t now_ms, uint32_t interval_ms);
+static bool runtime_busy(const struct active_runtime *runtime);
+
+static bool peer_failures_are_local(const struct active_runtime *runtime)
+{
+    return runtime->options.discover_peers || runtime->peer_count > 1U;
+}
+
+static bool data_transfer_enabled(const struct active_runtime *runtime)
+{
+    return runtime->options.mscp_enabled || runtime->options.tmscp_enabled;
+}
+
+static void request_peer_channel_close(struct active_peer *active_peer)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+
+    if (runtime->shutting_down) {
+        return;
+    }
+    if (!peer_failures_are_local(runtime)) {
+        runtime->failed = true;
+    } else {
+        /* Defer closing until the NISCA callback returns: the transport may
+         * currently be iterating over its reorder cache. */
+        active_peer->channel_close_requested = true;
+    }
+}
+
+static bool service_peer_channel_close(struct active_peer *active_peer)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+
+    if (!active_peer->channel_close_requested) {
+        return true;
+    }
+    active_peer->channel_close_requested = false;
+    if (mscpd_nisca_peer_close(active_peer->peer, process_action, active_peer)
+        != MSCPD_NISCA_OK) {
+        runtime->failed = true;
+        return false;
+    }
+    return !runtime->failed;
+}
+
+static uint8_t service_discovery_bit(enum mscpd_scs_service service)
+{
+    if (service != MSCPD_SCS_SERVICE_MSCP_DISK
+        && service != MSCPD_SCS_SERVICE_TMSCP_TAPE) {
+        return 0U;
+    }
+    return (uint8_t)(UINT8_C(1) << (unsigned int)service);
+}
+
+static bool service_connected(
+    const struct active_peer *active_peer,
+    enum mscpd_scs_service service
+)
+{
+    if (service == MSCPD_SCS_SERVICE_MSCP_DISK) {
+        return active_peer->current_mscp_connection_valid;
+    }
+    if (service == MSCPD_SCS_SERVICE_TMSCP_TAPE) {
+        return active_peer->current_tmscp_connection_valid;
+    }
+    return false;
+}
+
+static void service_discovery_present(
+    struct active_peer *active_peer,
+    enum mscpd_scs_service service
+)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    uint8_t bit = service_discovery_bit(service);
+
+    if (bit == 0U || service_connected(active_peer, service)) {
+        return;
+    }
+    if (active_peer->service_discovery_recovery_used) {
+        (void)printf("time_ms=%" PRIu64
+            " layer=scs peer=%zu action=service_discovery_watchdog_suppressed"
+            " service=%u reason=retry_used\n",
+            runtime->now_ms, active_peer->index, (unsigned int)service);
+        return;
+    }
+    active_peer->service_discovery_pending |= bit;
+    if (active_peer->service_discovery_deadline_ms == 0U) {
+        active_peer->service_discovery_deadline_ms = deadline_after_ms(
+            runtime->now_ms, ACTIVE_SERVICE_DISCOVERY_WATCHDOG_MS);
+        (void)printf("time_ms=%" PRIu64
+            " layer=scs peer=%zu action=service_discovery_watchdog_armed"
+            " pending=0x%02x timeout_ms=%" PRIu32 "\n",
+            runtime->now_ms, active_peer->index,
+            active_peer->service_discovery_pending,
+            ACTIVE_SERVICE_DISCOVERY_WATCHDOG_MS);
+    }
+}
+
+static void service_discovery_connected(
+    struct active_peer *active_peer,
+    enum mscpd_scs_service service
+)
+{
+    uint8_t bit = service_discovery_bit(service);
+
+    active_peer->service_discovery_pending &= (uint8_t)~bit;
+    if (active_peer->service_discovery_pending == 0U) {
+        active_peer->service_discovery_deadline_ms = 0U;
+    }
+}
+
+static bool tick_service_discovery(struct active_peer *active_peer)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    uint8_t unresolved = active_peer->service_discovery_pending;
+
+    if (active_peer->service_discovery_deadline_ms == 0U
+        || runtime->now_ms < active_peer->service_discovery_deadline_ms) {
+        return true;
+    }
+    if (active_peer->current_mscp_connection_valid) {
+        unresolved &= (uint8_t)~service_discovery_bit(
+            MSCPD_SCS_SERVICE_MSCP_DISK);
+    }
+    if (active_peer->current_tmscp_connection_valid) {
+        unresolved &= (uint8_t)~service_discovery_bit(
+            MSCPD_SCS_SERVICE_TMSCP_TAPE);
+    }
+    if (unresolved == 0U) {
+        active_peer->service_discovery_pending = 0U;
+        active_peer->service_discovery_deadline_ms = 0U;
+        return true;
+    }
+    if (runtime_busy(runtime)) {
+        return true;
+    }
+    active_peer->service_discovery_pending = 0U;
+    active_peer->service_discovery_deadline_ms = 0U;
+    active_peer->service_discovery_recovery_used = true;
+    ++active_peer->service_discovery_restarts;
+    (void)printf("time_ms=%" PRIu64
+        " layer=scs peer=%zu action=service_discovery_recovery"
+        " unresolved=0x%02x restart_count=%" PRIu64 "\n",
+        runtime->now_ms, active_peer->index, unresolved,
+        active_peer->service_discovery_restarts);
+    request_peer_channel_close(active_peer);
+    return service_peer_channel_close(active_peer);
+}
+
+static void request_stop(int signal_number)
+{
+    (void)signal_number;
+    stop_requested = 1;
+}
+
+static void usage(const char *program)
+{
+    (void)fprintf(stderr,
+        "Usage: %s --config /ABS/mscpd.yaml "
+        "[--validate-config-only | --preflight-config "
+        "[--preflight-wait-ms N]]\n"
+        "       %s --interface IFACE --group N "
+        "[--scs-system-id=ID] "
+        "(--accept-cluster-peers N | "
+        "--remote-mac MAC --remote-system ID --remote-scs-system ID "
+        "[--remote2-mac MAC --remote2-system ID --remote2-scs-system ID]) "
+        "--node-name NAME --cluster-password-file /ABS/PATH "
+        "(--duration-ms N | --run-forever) "
+        "[--scs-probe | --tmscp-probe | "
+        "--mscp-read-only (--read-only-image /ABS/PATH | "
+        "(--read-only-unit N:/ABS/PATH | "
+        "--read-only-block-unit N:/ABS/DEVICE | "
+        "--read-only-optical-unit N:/ABS/DEVICE) [...]) --allocation-class N] "
+        "[--mscp-read-write (--writable-image /ABS/PATH | "
+        "(--read-only-unit N:/ABS/PATH | --writable-unit N:/ABS/PATH | "
+        "--read-only-block-unit N:/ABS/DEVICE | "
+        "--read-only-optical-unit N:/ABS/DEVICE | "
+        "--writable-block-unit N:/ABS/DEVICE) [...]) "
+        "--allocation-class N] "
+        "--controller-profile cmdnas-hsc "
+        "--active-confirmed "
+        "[--validate-config-only | --preflight-config "
+        "[--preflight-wait-ms N]]\n",
+        program, program);
+}
+
+static int hex_digit(char value)
+{
+    if (value >= '0' && value <= '9') {
+        return value - '0';
+    }
+    if (value >= 'a' && value <= 'f') {
+        return value - 'a' + 10;
+    }
+    if (value >= 'A' && value <= 'F') {
+        return value - 'A' + 10;
+    }
+    return -1;
+}
+
+static bool parse_address(const char *text, uint8_t result[6])
+{
+    size_t index;
+
+    if (text == NULL || strlen(text) != 17U) {
+        return false;
+    }
+    for (index = 0U; index < 6U; ++index) {
+        int high = hex_digit(text[index * 3U]);
+        int low = hex_digit(text[index * 3U + 1U]);
+
+        if (high < 0 || low < 0 || (index != 5U && text[index * 3U + 2U] != ':')) {
+            return false;
+        }
+        result[index] = (uint8_t)((unsigned int)high << 4U | (unsigned int)low);
+    }
+    return true;
+}
+
+static bool local_address_is_zero(const uint8_t address[6])
+{
+    static const uint8_t zero[6];
+
+    return memcmp(address, zero, sizeof(zero)) == 0;
+}
+
+static bool resolve_local_identity(
+    struct active_options *options,
+    const uint8_t interface_mac[6]
+)
+{
+    static const uint8_t ni_prefix[4] = {0xaaU, 0x00U, 0x04U, 0x00U};
+
+    if (options == NULL || interface_mac == NULL
+        || local_address_is_zero(interface_mac)
+        || (interface_mac[0] & UINT8_C(1)) != 0U) {
+        return false;
+    }
+    memcpy(options->local_ethernet, interface_mac, 6U);
+    if (!options->local_scs_system_id_explicit) {
+        memset(options->local_scs_system_id, 0,
+            sizeof(options->local_scs_system_id));
+        options->local_scs_system_id[0] = interface_mac[4];
+        options->local_scs_system_id[1] = interface_mac[5];
+    }
+    if ((options->local_scs_system_id[0]
+            | options->local_scs_system_id[1]) == 0U) {
+        return false;
+    }
+    memcpy(options->local_system_id, ni_prefix, sizeof(ni_prefix));
+    options->local_system_id[4] = options->local_scs_system_id[0];
+    options->local_system_id[5] = options->local_scs_system_id[1];
+    return true;
+}
+
+static bool parse_u32(const char *text, uint32_t minimum, uint32_t maximum, uint32_t *result)
+{
+    char *end = NULL;
+    unsigned long value;
+
+    errno = 0;
+    value = strtoul(text, &end, 0);
+    if (errno != 0 || end == text || *end != '\0'
+        || value < minimum || value > maximum) {
+        return false;
+    }
+    *result = (uint32_t)value;
+    return true;
+}
+
+static bool add_unit_option(
+    struct active_options *options,
+    uint16_t unit_number,
+    const char *path,
+    bool writable,
+    enum mscpd_storage_backend_type backend_type
+)
+{
+    size_t index;
+
+    if (options == NULL || path == NULL || path[0] != '/'
+        || unit_number == 0U
+        || unit_number > MSCPD_MSCP_TARGET_MAX_UNIT_NUMBER
+        || options->unit_count >= MSCPD_MSCP_TARGET_MAX_UNITS
+        || (backend_type != MSCPD_STORAGE_BACKEND_FILE_IMAGE
+            && backend_type != MSCPD_STORAGE_BACKEND_BLOCK_DEVICE
+            && backend_type != MSCPD_STORAGE_BACKEND_OPTICAL_DEVICE)
+        || (backend_type == MSCPD_STORAGE_BACKEND_OPTICAL_DEVICE
+            && writable)) {
+        return false;
+    }
+    for (index = 0U; index < options->unit_count; ++index) {
+        if (options->units[index].unit_number == unit_number) {
+            return false;
+        }
+    }
+    options->units[options->unit_count].unit_number = unit_number;
+    options->units[options->unit_count].path = path;
+    options->units[options->unit_count].writable = writable;
+    options->units[options->unit_count].backend_type = backend_type;
+    ++options->unit_count;
+    return true;
+}
+
+static bool add_tape_option(
+    struct active_options *options,
+    uint16_t unit_number,
+    const char *path,
+    bool writable
+)
+{
+    size_t index;
+
+    if (options == NULL || path == NULL || path[0] != '/'
+        || unit_number >= MSCPD_TMSCP_SLUN
+        || options->tape_count >= MSCPD_TMSCP_TARGET_MAX_UNITS) {
+        return false;
+    }
+    for (index = 0U; index < options->tape_count; ++index) {
+        if (options->tapes[index].unit_number == unit_number) {
+            return false;
+        }
+    }
+    options->tapes[options->tape_count].unit_number = unit_number;
+    options->tapes[options->tape_count].path = path;
+    options->tapes[options->tape_count].writable = writable;
+    ++options->tape_count;
+    return true;
+}
+
+static bool parse_unit_option(
+    struct active_options *options,
+    const char *text,
+    bool writable,
+    enum mscpd_storage_backend_type backend_type
+)
+{
+    uint32_t unit_number = 0U;
+    size_t index = 0U;
+
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+    while (text[index] != '\0' && text[index] != ':') {
+        unsigned int digit;
+
+        if (text[index] < '0' || text[index] > '9') {
+            return false;
+        }
+        digit = (unsigned int)(text[index] - '0');
+        if (unit_number
+            > (MSCPD_MSCP_TARGET_MAX_UNIT_NUMBER - digit) / 10U) {
+            return false;
+        }
+        unit_number = unit_number * 10U + digit;
+        ++index;
+    }
+    if (index == 0U || text[index] != ':' || text[index + 1U] != '/') {
+        return false;
+    }
+    return add_unit_option(options, (uint16_t)unit_number,
+        text + index + 1U, writable, backend_type);
+}
+
+static bool node_name_valid(const char *name)
+{
+    size_t length;
+    size_t index;
+
+    if (name == NULL) {
+        return false;
+    }
+    length = strlen(name);
+    if (length == 0U || length > 7U) {
+        return false;
+    }
+    for (index = 0U; index < length; ++index) {
+        unsigned char value = (unsigned char)name[index];
+        if (!isupper(value) && !isdigit(value) && value != '$' && value != '_') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool options_complete(const struct active_options *options)
+{
+    static const uint8_t zero[6];
+
+    return options->interface_name != NULL
+        && options->cluster_password_path != NULL
+        && options->cluster_password_path[0] == '/'
+        && node_name_valid(options->node_name)
+        && options->group != 0U
+        && (!options->local_scs_system_id_explicit
+            || (memcmp(options->local_scs_system_id, zero, sizeof(zero)) != 0
+                && (options->local_scs_system_id[0]
+                    | options->local_scs_system_id[1]) != 0U))
+        && options->maximum_peers >= 1U
+        && options->maximum_peers <= ACTIVE_MAX_PEERS
+        && (options->discover_peers
+            || (options->remote_count >= 1U
+                && options->remote_count <= ACTIVE_MAX_STATIC_PEERS
+                && memcmp(options->remote_ethernet[0], zero, sizeof(zero)) != 0
+                && memcmp(options->remote_system_id[0], zero, sizeof(zero)) != 0
+                && memcmp(options->remote_scs_system_id[0], zero,
+                    sizeof(zero)) != 0))
+        && ((options->duration_ms != 0U) != options->run_forever)
+        && (!options->run_forever
+            || options->mscp_enabled || options->tmscp_enabled)
+        && options->active_confirmed;
+}
+
+static bool parse_yaml_options(
+    int argc,
+    char **argv,
+    struct active_options *result
+)
+{
+    struct mscpd_config_error error;
+    enum mscpd_config_status status;
+    int argument;
+    size_t index;
+    bool wait_seen = false;
+
+    if (argc < 3 || strcmp(argv[1], "--config") != 0) {
+        return false;
+    }
+    for (argument = 3; argument < argc; ++argument) {
+        if (strcmp(argv[argument], "--validate-config-only") == 0
+            && !result->validate_config_only) {
+            result->validate_config_only = true;
+        } else if (strcmp(argv[argument], "--preflight-config") == 0
+            && !result->preflight_config) {
+            result->preflight_config = true;
+        } else if (strcmp(argv[argument], "--preflight-wait-ms") == 0
+            && !wait_seen && argument + 1 < argc
+            && parse_u32(argv[++argument], 1U,
+                ACTIVE_PREFLIGHT_WAIT_MAX_MS,
+                &result->preflight_wait_ms)) {
+            wait_seen = true;
+        } else {
+            return false;
+        }
+    }
+    if ((result->validate_config_only && result->preflight_config)
+        || (result->preflight_wait_ms != 0U && !result->preflight_config)) {
+        return false;
+    }
+    status = mscpd_config_load_file(argv[2], &result->loaded_config, &error);
+    if (status == MSCPD_CONFIG_OK) {
+        status = mscpd_config_validate_runtime(&result->loaded_config, &error);
+    }
+    if (status != MSCPD_CONFIG_OK) {
+        (void)fprintf(stderr,
+            "Configuration rejected: status=%s line=%zu reason=%s\n",
+            mscpd_config_status_name(status), error.line,
+            error.message[0] != '\0' ? error.message : "unspecified");
+        return false;
+    }
+    result->interface_name = result->loaded_config.interface_name;
+    result->cluster_password_path = result->loaded_config.password_file;
+    result->node_name = result->loaded_config.node_name;
+    result->group = result->loaded_config.group;
+    result->maximum_peers = result->loaded_config.maximum_peers;
+    result->discover_peers = true;
+    result->allocation_class = result->loaded_config.allocation_class;
+    result->run_forever = true;
+    result->active_confirmed = true;
+    if (result->loaded_config.scs_system_id_explicit) {
+        memcpy(result->local_scs_system_id,
+            result->loaded_config.scs_system_id,
+            sizeof(result->local_scs_system_id));
+        result->local_scs_system_id_explicit = true;
+    }
+    for (index = 0U; index < result->loaded_config.device_count; ++index) {
+        const struct mscpd_config_device *device
+            = &result->loaded_config.devices[index];
+        bool writable = device->access == MSCPD_CONFIG_ACCESS_READ_WRITE;
+
+        if (device->service == MSCPD_CONFIG_SERVICE_TMSCP) {
+            if (!add_tape_option(result, device->unit, device->path,
+                    writable)) {
+                return false;
+            }
+            result->tmscp_enabled = true;
+            result->tmscp_writable = result->tmscp_writable || writable;
+        } else {
+            enum mscpd_storage_backend_type backend_type;
+
+            if (device->backend == MSCPD_CONFIG_BACKEND_FILE_IMAGE) {
+                backend_type = MSCPD_STORAGE_BACKEND_FILE_IMAGE;
+            } else if (device->backend == MSCPD_CONFIG_BACKEND_BLOCK_DEVICE) {
+                backend_type = MSCPD_STORAGE_BACKEND_BLOCK_DEVICE;
+            } else {
+                backend_type = MSCPD_STORAGE_BACKEND_OPTICAL_DEVICE;
+            }
+            if (!add_unit_option(result, device->unit, device->path,
+                    writable, backend_type)) {
+                return false;
+            }
+            result->mscp_enabled = true;
+            result->mscp_writable = result->mscp_writable || writable;
+        }
+    }
+    return options_complete(result);
+}
+
+static bool parse_options(int argc, char **argv, struct active_options *result)
+{
+    uint32_t value;
+    bool profile = false;
+    bool configured_writable = false;
+    bool legacy_image = false;
+    bool explicit_units = false;
+    bool remote2_mac = false;
+    bool remote2_system = false;
+    bool remote2_scs_system = false;
+    bool remote_mac = false;
+    bool remote_system = false;
+    bool remote_scs_system = false;
+    bool discover_peers = false;
+    bool scs_system_id_option = false;
+    int index;
+
+    memset(result, 0, sizeof(*result));
+    if (argc >= 2 && strcmp(argv[1], "--config") == 0) {
+        return parse_yaml_options(argc, argv, result);
+    }
+    for (index = 1; index < argc; ++index) {
+        if (strcmp(argv[index], "--interface") == 0 && index + 1 < argc) {
+            result->interface_name = argv[++index];
+        } else if (strcmp(argv[index], "--group") == 0 && index + 1 < argc) {
+            if (!parse_u32(argv[++index], 1U, UINT32_C(0xfeff), &value)) {
+                return false;
+            }
+            result->group = (uint16_t)value;
+        } else if (strncmp(argv[index], "--scs-system-id=", 16U) == 0) {
+            const char *system_id = argv[index] + 16U;
+
+            if (scs_system_id_option) {
+                return false;
+            }
+            scs_system_id_option = true;
+            if (system_id[0] != '\0') {
+                if (!parse_address(system_id, result->local_scs_system_id)) {
+                    return false;
+                }
+                result->local_scs_system_id_explicit = true;
+            }
+        } else if (strcmp(argv[index], "--scs-system-id") == 0
+            && index + 1 < argc) {
+            if (scs_system_id_option
+                || !parse_address(argv[++index], result->local_scs_system_id)) {
+                return false;
+            }
+            scs_system_id_option = true;
+            result->local_scs_system_id_explicit = true;
+        } else if (strcmp(argv[index], "--remote-mac") == 0 && index + 1 < argc) {
+            if (!parse_address(argv[++index], result->remote_ethernet[0])) {
+                return false;
+            }
+            remote_mac = true;
+        } else if (strcmp(argv[index], "--remote-system") == 0 && index + 1 < argc) {
+            if (!parse_address(argv[++index], result->remote_system_id[0])) {
+                return false;
+            }
+            remote_system = true;
+        } else if (strcmp(argv[index], "--remote-scs-system") == 0
+            && index + 1 < argc) {
+            if (!parse_address(argv[++index], result->remote_scs_system_id[0])) {
+                return false;
+            }
+            remote_scs_system = true;
+        } else if (strcmp(argv[index], "--accept-cluster-peers") == 0
+            && index + 1 < argc) {
+            if (discover_peers
+                || !parse_u32(argv[++index], 1U, ACTIVE_MAX_PEERS, &value)) {
+                return false;
+            }
+            result->maximum_peers = (size_t)value;
+            result->discover_peers = true;
+            discover_peers = true;
+        } else if (strcmp(argv[index], "--remote2-mac") == 0
+            && index + 1 < argc) {
+            if (!parse_address(argv[++index], result->remote_ethernet[1])) {
+                return false;
+            }
+            remote2_mac = true;
+        } else if (strcmp(argv[index], "--remote2-system") == 0
+            && index + 1 < argc) {
+            if (!parse_address(argv[++index], result->remote_system_id[1])) {
+                return false;
+            }
+            remote2_system = true;
+        } else if (strcmp(argv[index], "--remote2-scs-system") == 0
+            && index + 1 < argc) {
+            if (!parse_address(argv[++index], result->remote_scs_system_id[1])) {
+                return false;
+            }
+            remote2_scs_system = true;
+        } else if (strcmp(argv[index], "--node-name") == 0 && index + 1 < argc) {
+            result->node_name = argv[++index];
+        } else if (strcmp(argv[index], "--cluster-password-file") == 0
+            && index + 1 < argc) {
+            result->cluster_password_path = argv[++index];
+        } else if (strcmp(argv[index], "--duration-ms") == 0 && index + 1 < argc) {
+            if (!parse_u32(argv[++index], 1U, UINT32_C(3600000),
+                &result->duration_ms)) {
+                return false;
+            }
+        } else if (strcmp(argv[index], "--run-forever") == 0) {
+            if (result->run_forever) {
+                return false;
+            }
+            result->run_forever = true;
+        } else if (strcmp(argv[index], "--scs-probe") == 0) {
+            result->scs_probe = true;
+        } else if (strcmp(argv[index], "--tmscp-probe") == 0) {
+            result->scs_probe = true;
+            result->tmscp_probe = true;
+        } else if (strcmp(argv[index], "--mscp-read-only") == 0) {
+            if (result->mscp_enabled) {
+                return false;
+            }
+            result->mscp_enabled = true;
+        } else if (strcmp(argv[index], "--mscp-read-write") == 0) {
+            if (result->mscp_enabled) {
+                return false;
+            }
+            result->mscp_enabled = true;
+            result->mscp_writable = true;
+        } else if (strcmp(argv[index], "--read-only-image") == 0
+            && index + 1 < argc) {
+            if (legacy_image || explicit_units
+                || !add_unit_option(result, 1U, argv[index + 1], false,
+                    MSCPD_STORAGE_BACKEND_FILE_IMAGE)) {
+                return false;
+            }
+            ++index;
+            legacy_image = true;
+        } else if (strcmp(argv[index], "--writable-image") == 0
+            && index + 1 < argc) {
+            if (legacy_image || explicit_units
+                || !add_unit_option(result, 1U, argv[index + 1], true,
+                    MSCPD_STORAGE_BACKEND_FILE_IMAGE)) {
+                return false;
+            }
+            ++index;
+            legacy_image = true;
+            configured_writable = true;
+        } else if (strcmp(argv[index], "--read-only-unit") == 0
+            && index + 1 < argc) {
+            if (legacy_image
+                || !parse_unit_option(result, argv[++index], false,
+                    MSCPD_STORAGE_BACKEND_FILE_IMAGE)) {
+                return false;
+            }
+            explicit_units = true;
+        } else if (strcmp(argv[index], "--writable-unit") == 0
+            && index + 1 < argc) {
+            if (legacy_image
+                || !parse_unit_option(result, argv[++index], true,
+                    MSCPD_STORAGE_BACKEND_FILE_IMAGE)) {
+                return false;
+            }
+            explicit_units = true;
+            configured_writable = true;
+        } else if (strcmp(argv[index], "--read-only-block-unit") == 0
+            && index + 1 < argc) {
+            if (legacy_image
+                || !parse_unit_option(result, argv[++index], false,
+                    MSCPD_STORAGE_BACKEND_BLOCK_DEVICE)) {
+                return false;
+            }
+            explicit_units = true;
+        } else if (strcmp(argv[index], "--writable-block-unit") == 0
+            && index + 1 < argc) {
+            if (legacy_image
+                || !parse_unit_option(result, argv[++index], true,
+                    MSCPD_STORAGE_BACKEND_BLOCK_DEVICE)) {
+                return false;
+            }
+            explicit_units = true;
+            configured_writable = true;
+        } else if (strcmp(argv[index], "--read-only-optical-unit") == 0
+            && index + 1 < argc) {
+            if (legacy_image
+                || !parse_unit_option(result, argv[++index], false,
+                    MSCPD_STORAGE_BACKEND_OPTICAL_DEVICE)) {
+                return false;
+            }
+            explicit_units = true;
+        } else if (strcmp(argv[index], "--allocation-class") == 0
+            && index + 1 < argc) {
+            if (!parse_u32(argv[++index], 1U, UINT8_MAX, &value)) {
+                return false;
+            }
+            result->allocation_class = (uint8_t)value;
+        } else if (strcmp(argv[index], "--controller-profile") == 0
+            && index + 1 < argc) {
+            profile = strcmp(argv[++index], "cmdnas-hsc") == 0;
+            if (!profile) {
+                return false;
+            }
+        } else if (strcmp(argv[index], "--active-confirmed") == 0) {
+            if (result->active_confirmed) {
+                return false;
+            }
+            result->active_confirmed = true;
+        } else if (strcmp(argv[index], "--validate-config-only") == 0) {
+            result->validate_config_only = true;
+        } else if (strcmp(argv[index], "--preflight-config") == 0) {
+            result->preflight_config = true;
+        } else if (strcmp(argv[index], "--preflight-wait-ms") == 0
+            && index + 1 < argc) {
+            if (result->preflight_wait_ms != 0U
+                || !parse_u32(argv[++index], 1U,
+                    ACTIVE_PREFLIGHT_WAIT_MAX_MS,
+                    &result->preflight_wait_ms)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    if (remote_mac != remote_system || remote_system != remote_scs_system) {
+        return false;
+    }
+    result->remote_count = remote_mac
+        ? (remote2_mac && remote2_system && remote2_scs_system ? 2U : 1U)
+        : 0U;
+    if (!result->discover_peers) {
+        result->maximum_peers = result->remote_count;
+    }
+    return profile
+        && (discover_peers != remote_mac)
+        && (remote2_mac == remote2_system)
+        && (remote2_system == remote2_scs_system)
+        && (result->discover_peers || result->remote_count == 1U
+            || (memcmp(result->remote_ethernet[0], result->remote_ethernet[1], 6U) != 0
+                && memcmp(result->remote_system_id[0],
+                    result->remote_system_id[1], 6U) != 0
+                && memcmp(result->remote_scs_system_id[0],
+                    result->remote_scs_system_id[1], 6U) != 0))
+        && configured_writable == result->mscp_writable
+        && (!result->discover_peers
+            || (result->run_forever && result->mscp_enabled))
+        && !(result->mscp_enabled && result->scs_probe)
+        && (!result->mscp_enabled
+            || (result->unit_count != 0U
+                && result->allocation_class != 0U))
+        && (result->unit_count == 0U || result->mscp_enabled)
+        && (result->allocation_class == 0U || result->mscp_enabled)
+        && !(result->validate_config_only && result->preflight_config)
+        && (result->preflight_wait_ms == 0U || result->preflight_config)
+        && options_complete(result);
+}
+
+static void clear_secret(void *data, size_t length)
+{
+    volatile uint8_t *bytes = data;
+
+    while (length != 0U) {
+        *bytes++ = 0U;
+        --length;
+    }
+}
+
+static bool read_cluster_password(
+    const char *path,
+    uint8_t result[MSCPD_NISCA_AUTHORIZATION_SIZE]
+)
+{
+    struct stat status;
+    uint8_t bytes[MSCPD_NISCA_CLUSTER_PASSWORD_MAX + 3U];
+    size_t done = 0U;
+    int descriptor;
+    bool valid = false;
+
+    descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (descriptor < 0) {
+        return false;
+    }
+    if (fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode)
+        || (status.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+        (void)close(descriptor);
+        return false;
+    }
+    while (done < sizeof(bytes)) {
+        ssize_t count = read(descriptor, bytes + done, sizeof(bytes) - done);
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            (void)close(descriptor);
+            clear_secret(bytes, sizeof(bytes));
+            return false;
+        }
+        if (count == 0) {
+            break;
+        }
+        done += (size_t)count;
+    }
+    if (close(descriptor) == 0 && done != 0U && done < sizeof(bytes)) {
+        if (bytes[done - 1U] == (uint8_t)'\n') {
+            --done;
+            if (done != 0U && bytes[done - 1U] == (uint8_t)'\r') {
+                --done;
+            }
+        }
+        valid = mscpd_nisca_authorization_from_password(bytes, done, result)
+            == MSCPD_NISCA_AUTHORIZATION_OK;
+    }
+    clear_secret(bytes, sizeof(bytes));
+    return valid;
+}
+
+enum active_preflight_status {
+    ACTIVE_PREFLIGHT_READY = 0,
+    ACTIVE_PREFLIGHT_RETRY,
+    ACTIVE_PREFLIGHT_REJECTED
+};
+
+static bool preflight_storage_retryable(
+    const struct mscpd_storage_result *result
+)
+{
+    if (result == NULL) {
+        return false;
+    }
+    if (result->status == MSCPD_STORAGE_LOCKED
+        || result->status == MSCPD_STORAGE_BACKEND_CHANGED) {
+        return true;
+    }
+    return result->status == MSCPD_STORAGE_IO
+        && (result->saved_errno == ENOENT
+            || result->saved_errno == ENODEV
+            || result->saved_errno == ENXIO
+            || result->saved_errno == ENOMEDIUM
+            || result->saved_errno == EBUSY
+            || result->saved_errno == EAGAIN);
+}
+
+static bool storage_result_requires_restart(
+    const struct mscpd_storage_result *result
+)
+{
+    return result != NULL
+        && result->status == MSCPD_STORAGE_BACKEND_CHANGED;
+}
+
+static enum active_preflight_status preflight_runtime_backends_once(
+    const struct active_options *options
+)
+{
+    uint8_t authorization[MSCPD_NISCA_AUTHORIZATION_SIZE];
+    struct mscpd_storage *storages[MSCPD_MSCP_TARGET_MAX_UNITS] = {NULL};
+    struct mscpd_storage_info infos[MSCPD_MSCP_TARGET_MAX_UNITS];
+    struct mscpd_tape *tapes[MSCPD_TMSCP_TARGET_MAX_UNITS] = {NULL};
+    struct mscpd_tape_info tape_infos[MSCPD_TMSCP_TARGET_MAX_UNITS];
+    enum active_preflight_status status = ACTIVE_PREFLIGHT_READY;
+
+    bool valid = read_cluster_password(options->cluster_password_path,
+        authorization);
+    clear_secret(authorization, sizeof(authorization));
+    if (!valid) {
+        return ACTIVE_PREFLIGHT_REJECTED;
+    }
+    for (size_t index = 0U; index < options->unit_count; ++index) {
+        const struct mscpd_storage_config config = {
+            .type = options->units[index].backend_type,
+            .path = options->units[index].path,
+            .mode = options->units[index].writable ? MSCPD_STORAGE_READ_WRITE
+                : MSCPD_STORAGE_READ_ONLY,
+            .block_size = MSCPD_STORAGE_BLOCK_SIZE
+        };
+        struct mscpd_storage_result result = mscpd_storage_open_config(
+            &config, &storages[index]);
+
+        if (result.status != MSCPD_STORAGE_OK) {
+            status = preflight_storage_retryable(&result)
+                ? ACTIVE_PREFLIGHT_RETRY : ACTIVE_PREFLIGHT_REJECTED;
+            valid = false;
+            break;
+        }
+        result = mscpd_storage_info(storages[index], &infos[index]);
+        if (result.status != MSCPD_STORAGE_OK) {
+            status = ACTIVE_PREFLIGHT_REJECTED;
+            valid = false;
+            break;
+        }
+        for (size_t previous = 0U; previous < index; ++previous) {
+            if (mscpd_storage_same_identity(
+                    &infos[previous], &infos[index])) {
+                valid = false;
+                status = ACTIVE_PREFLIGHT_REJECTED;
+                break;
+            }
+        }
+        if (!valid) {
+            break;
+        }
+    }
+    for (size_t index = 0U; valid && index < options->tape_count; ++index) {
+        const struct mscpd_tape_config config = {
+            .path = options->tapes[index].path,
+            .mode = options->tapes[index].writable
+                ? MSCPD_TAPE_READ_WRITE : MSCPD_TAPE_READ_ONLY
+        };
+        struct mscpd_tape_result result = mscpd_tape_open(
+            &config, &tapes[index]);
+
+        if (result.status != MSCPD_TAPE_OK) {
+            valid = false;
+            status = ACTIVE_PREFLIGHT_REJECTED;
+            break;
+        }
+        result = mscpd_tape_probe(tapes[index], &tape_infos[index]);
+        if (result.status != MSCPD_TAPE_OK
+            && result.status != MSCPD_TAPE_NO_MEDIA) {
+            valid = false;
+            status = ACTIVE_PREFLIGHT_REJECTED;
+            break;
+        }
+        for (size_t previous = 0U; previous < index; ++previous) {
+            if (tape_infos[previous].device == tape_infos[index].device) {
+                valid = false;
+                status = ACTIVE_PREFLIGHT_REJECTED;
+                break;
+            }
+        }
+    }
+    for (size_t index = 0U; index < options->unit_count; ++index) {
+        if (storages[index] != NULL
+            && mscpd_storage_close(&storages[index]).status != MSCPD_STORAGE_OK) {
+            valid = false;
+            status = ACTIVE_PREFLIGHT_REJECTED;
+        }
+    }
+    for (size_t index = 0U; index < options->tape_count; ++index) {
+        if (tapes[index] != NULL
+            && mscpd_tape_close(&tapes[index]).status != MSCPD_TAPE_OK) {
+            valid = false;
+            status = ACTIVE_PREFLIGHT_REJECTED;
+        }
+    }
+    return valid ? ACTIVE_PREFLIGHT_READY : status;
+}
+
+static bool monotonic_ms(uint64_t *result);
+
+static bool preflight_runtime_backends(const struct active_options *options)
+{
+    uint64_t now_ms = 0U;
+    uint64_t deadline_ms;
+    unsigned int attempt = 0U;
+
+    if (options == NULL || !monotonic_ms(&now_ms)) {
+        return false;
+    }
+    deadline_ms = now_ms > UINT64_MAX - options->preflight_wait_ms
+        ? UINT64_MAX : now_ms + options->preflight_wait_ms;
+    for (;;) {
+        enum active_preflight_status status;
+
+        ++attempt;
+        status = preflight_runtime_backends_once(options);
+        if (status == ACTIVE_PREFLIGHT_READY) {
+            return true;
+        }
+        if (status != ACTIVE_PREFLIGHT_RETRY
+            || options->preflight_wait_ms == 0U
+            || !monotonic_ms(&now_ms) || now_ms >= deadline_ms) {
+            return false;
+        }
+        (void)fprintf(stderr,
+            "Runtime backends not ready: attempt=%u remaining_ms=%" PRIu64
+            "\n", attempt, deadline_ms - now_ms);
+        {
+            uint64_t remaining_ms = deadline_ms - now_ms;
+            uint32_t sleep_ms = remaining_ms < ACTIVE_PREFLIGHT_RETRY_MS
+                ? (uint32_t)remaining_ms : ACTIVE_PREFLIGHT_RETRY_MS;
+            struct timespec delay = {
+                .tv_sec = (time_t)(sleep_ms / UINT32_C(1000)),
+                .tv_nsec = (long)(sleep_ms % UINT32_C(1000)) * 1000000L
+            };
+
+            while (nanosleep(&delay, &delay) != 0) {
+                if (errno != EINTR) {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+static bool monotonic_ms(uint64_t *result)
+{
+    struct timespec value;
+    uint64_t seconds;
+    uint64_t milliseconds;
+    uint64_t sample;
+
+    if (result == NULL || clock_gettime(CLOCK_MONOTONIC, &value) != 0
+        || value.tv_sec < 0 || value.tv_nsec < 0
+        || value.tv_nsec >= 1000000000L) {
+        return false;
+    }
+    seconds = (uint64_t)value.tv_sec;
+    milliseconds = (uint64_t)value.tv_nsec / UINT64_C(1000000);
+    if (seconds > (UINT64_MAX - milliseconds) / UINT64_C(1000)) {
+        return false;
+    }
+    sample = seconds * UINT64_C(1000) + milliseconds;
+    if (sample < *result) {
+        return false;
+    }
+    *result = sample;
+    return true;
+}
+
+static uint64_t deadline_after_ms(uint64_t now_ms, uint32_t interval_ms)
+{
+    return UINT64_MAX - now_ms < interval_ms
+        ? UINT64_MAX : now_ms + interval_ms;
+}
+
+static bool random_bytes(uint8_t *output, size_t size)
+{
+    int descriptor = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    size_t done = 0U;
+
+    if (descriptor < 0) {
+        return false;
+    }
+    while (done < size) {
+        ssize_t count = read(descriptor, output + done, size - done);
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            (void)close(descriptor);
+            return false;
+        }
+        if (count == 0) {
+            (void)close(descriptor);
+            return false;
+        }
+        done += (size_t)count;
+    }
+    return close(descriptor) == 0;
+}
+
+static uint32_t id_low(const uint8_t id[6])
+{
+    return (uint32_t)id[0]
+        | (uint32_t)id[1] << 8U
+        | (uint32_t)id[2] << 16U
+        | (uint32_t)id[3] << 24U;
+}
+
+static uint16_t id_high(const uint8_t id[6])
+{
+    return (uint16_t)((uint16_t)id[4] | (uint16_t)((uint16_t)id[5] << 8U));
+}
+
+static void counted_text(uint8_t *output, size_t output_size, const char *text)
+{
+    size_t length = strlen(text);
+
+    memset(output, 0, output_size);
+    if (length > output_size - 1U) {
+        length = output_size - 1U;
+    }
+    output[0] = (uint8_t)length;
+    memcpy(output + 1U, text, length);
+}
+
+static bool build_cc_frame(
+    const struct active_peer *active_peer,
+    uint8_t type,
+    bool multicast,
+    uint8_t output[ACTIVE_FRAME_BYTES],
+    size_t *result_size
+)
+{
+    const struct active_runtime *runtime = active_peer->runtime;
+    struct mscpd_nisca_envelope envelope;
+    struct mscpd_nisca_cc15 cc;
+    struct mscpd_wire_error error;
+    uint8_t group_address[6];
+
+    memset(&envelope, 0, sizeof(envelope));
+    memset(&cc, 0, sizeof(cc));
+    mscpd_nisca_group_address(runtime->options.group, group_address);
+    memcpy(envelope.destination_mac,
+        multicast ? group_address
+            : active_peer->transport_config.remote_ethernet, 6U);
+    memcpy(envelope.source_mac, runtime->options.local_ethernet, 6U);
+    envelope.pdu_length = MSCPD_NISCA_DX_SIZE + MSCPD_NISCA_CC15_SIZE;
+    envelope.dx.destination_low = id_low(
+        multicast ? group_address
+            : active_peer->transport_config.remote_system_id);
+    envelope.dx.destination_high = id_high(
+        multicast ? group_address
+            : active_peer->transport_config.remote_system_id);
+    envelope.dx.group = runtime->options.group;
+    envelope.dx.source_low = id_low(runtime->options.local_system_id);
+    envelope.dx.source_high = id_high(runtime->options.local_system_id);
+
+    cc.type = type;
+    cc.flags = multicast ? 0xa0U : 0xb0U;
+    cc.maintenance = ACTIVE_CC_MAINT;
+    cc.minor = 5U;
+    cc.major = 1U;
+    counted_text(cc.node_name, sizeof(cc.node_name), runtime->options.node_name);
+    cc.port_functions = ACTIVE_CC_PORT_FCN;
+    cc.station_info = ACTIVE_CC_STA_INFO;
+    cc.pipe_quota = 8U;
+    cc.protocol_services = 3U;
+    if (!multicast) {
+        memcpy(cc.authorization, runtime->authorization, sizeof(cc.authorization));
+        cc.channel_sequence = active_peer->transport_config.local_channel_sequence;
+        cc.receive_cache = active_peer->transport_config.receive_cache;
+    }
+    cc.bus_buffer_size = 1426U;
+    counted_text(cc.device_name, sizeof(cc.device_name), runtime->options.interface_name);
+    memcpy(cc.lan_address, runtime->options.local_ethernet, sizeof(cc.lan_address));
+    cc.device_type = 0U;
+    cc.node_hardware_type = ACTIVE_CC_NODE_HW_CMDNAS;
+    cc.load_class = 100U;
+
+    if (mscpd_nisca_encode_prefix(&envelope, MSCPD_NISCA_CC15_SIZE,
+        (struct mscpd_mut_span){output, ACTIVE_FRAME_BYTES}, &error) != MSCPD_WIRE_OK
+        || mscpd_nisca_encode_cc15(&cc,
+            (struct mscpd_mut_span){output + MSCPD_NISCA_PREFIX_SIZE,
+                ACTIVE_FRAME_BYTES - MSCPD_NISCA_PREFIX_SIZE},
+            &error) != MSCPD_WIRE_OK) {
+        return false;
+    }
+    *result_size = MSCPD_NISCA_PREFIX_SIZE + MSCPD_NISCA_CC15_SIZE;
+    return true;
+}
+
+static bool send_cc(struct active_peer *active_peer, uint8_t type, bool multicast)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    uint8_t frame[ACTIVE_FRAME_BYTES];
+    size_t length = 0U;
+    enum mscpd_packet_status status;
+
+    if (!build_cc_frame(active_peer, type, multicast, frame, &length)) {
+        return false;
+    }
+    status = mscpd_packet_send(runtime->packet, frame, length);
+    memset(frame, 0, sizeof(frame));
+    if (status != MSCPD_PACKET_OK) {
+        (void)fprintf(stderr, "time_ms=%" PRIu64
+            " layer=packet action=send_cc status=%s\n",
+            runtime->now_ms, mscpd_packet_status_name(status));
+        return false;
+    }
+    ++active_peer->sent_cc;
+    (void)printf("time_ms=%" PRIu64 " layer=nisca channel=%u action=send_cc"
+        " type=%s destination=%s\n",
+        runtime->now_ms,
+        (unsigned int)active_peer->transport_config.local_channel_sequence,
+        mscpd_cc_type_name(type), multicast ? "group" : "peer");
+    return true;
+}
+
+static bool send_group_hello(struct active_runtime *runtime)
+{
+    struct active_peer sender;
+
+    if (!runtime->options.discover_peers) {
+        return send_cc(&runtime->peers[0], MSCPD_CC_HELLO, true);
+    }
+    memset(&sender, 0, sizeof(sender));
+    sender.runtime = runtime;
+    if (!send_cc(&sender, MSCPD_CC_HELLO, true)) {
+        return false;
+    }
+    return true;
+}
+
+static bool build_tr_frame(
+    const struct active_peer *active_peer,
+    struct mscpd_span ppc,
+    uint8_t flags,
+    uint32_t acknowledgement,
+    uint32_t message_sequence,
+    uint32_t last_accepted,
+    uint8_t output[ACTIVE_FRAME_BYTES],
+    size_t *result_size
+)
+{
+    const struct active_runtime *runtime = active_peer->runtime;
+    struct mscpd_nisca_envelope envelope;
+    struct mscpd_nisca_tr15 tr;
+    struct mscpd_wire_error error;
+    size_t body_size;
+
+    if (!mscpd_checked_add_size(MSCPD_NISCA_TR15_SIZE, ppc.size, &body_size)
+        || body_size > UINT16_MAX - MSCPD_NISCA_DX_SIZE) {
+        return false;
+    }
+    memset(&envelope, 0, sizeof(envelope));
+    memcpy(envelope.destination_mac,
+        active_peer->transport_config.remote_ethernet, 6U);
+    memcpy(envelope.source_mac, runtime->options.local_ethernet, 6U);
+    envelope.pdu_length = (uint16_t)(MSCPD_NISCA_DX_SIZE + body_size);
+    envelope.dx.destination_low = id_low(
+        active_peer->transport_config.remote_system_id);
+    envelope.dx.destination_high = id_high(
+        active_peer->transport_config.remote_system_id);
+    envelope.dx.group = runtime->options.group;
+    envelope.dx.source_low = id_low(runtime->options.local_system_id);
+    envelope.dx.source_high = id_high(runtime->options.local_system_id);
+    memset(&tr, 0, sizeof(tr));
+    tr.flags = flags;
+    tr.ack_compat = (uint16_t)acknowledgement;
+    tr.ack_sequence = acknowledgement;
+    tr.remote_channel_sequence =
+        mscpd_nisca_peer_remote_channel_sequence(active_peer->peer);
+    if (ppc.size != 0U) {
+        tr.sequence_compat = (uint16_t)message_sequence;
+        tr.message_sequence = message_sequence;
+    }
+    tr.last_accepted = last_accepted;
+    tr.flags_extension = ACTIVE_TR_LAST_ACCEPTED;
+    tr.ppc = ppc;
+    if (tr.remote_channel_sequence == 0U
+        || mscpd_nisca_encode_prefix(&envelope, body_size,
+            (struct mscpd_mut_span){output, ACTIVE_FRAME_BYTES}, &error)
+            != MSCPD_WIRE_OK
+        || mscpd_nisca_encode_tr15(&tr,
+            (struct mscpd_mut_span){output + MSCPD_NISCA_PREFIX_SIZE,
+                ACTIVE_FRAME_BYTES - MSCPD_NISCA_PREFIX_SIZE},
+            &error) != MSCPD_WIRE_OK) {
+        return false;
+    }
+    if (ppc.size != 0U) {
+        memcpy(output + MSCPD_NISCA_PREFIX_SIZE + MSCPD_NISCA_TR15_SIZE,
+            ppc.data, ppc.size);
+    }
+    *result_size = MSCPD_NISCA_PREFIX_SIZE + body_size;
+    return true;
+}
+
+static bool send_tr(
+    struct active_peer *active_peer,
+    struct mscpd_span ppc,
+    uint8_t flags,
+    uint32_t acknowledgement,
+    uint32_t message_sequence,
+    uint32_t last_accepted,
+    const char *kind
+)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    uint8_t frame[ACTIVE_FRAME_BYTES];
+    size_t length = 0U;
+    enum mscpd_packet_status status;
+
+    if (!build_tr_frame(active_peer, ppc, flags, acknowledgement, message_sequence,
+        last_accepted, frame, &length)) {
+        return false;
+    }
+    status = mscpd_packet_send(runtime->packet, frame, length);
+    memset(frame, 0, sizeof(frame));
+    if (status != MSCPD_PACKET_OK) {
+        return false;
+    }
+    ++active_peer->sent_tr;
+    (void)printf("time_ms=%" PRIu64 " layer=nisca action=send_tr kind=%s"
+        " remote_channel=%u ack=%" PRIu32 "\n",
+        runtime->now_ms, kind,
+        (unsigned int)mscpd_nisca_peer_remote_channel_sequence(active_peer->peer),
+        acknowledgement);
+    return true;
+}
+
+static bool send_ppd(struct active_peer *active_peer, uint16_t type)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    struct mscpd_ppd_start value;
+    struct mscpd_ppc_view ppc;
+    struct mscpd_wire_error error;
+    uint8_t payload[MSCPD_PPD_START_SIZE];
+    uint8_t ppc_bytes[1U + MSCPD_PPD_START_SIZE];
+    size_t payload_size;
+
+    memset(&value, 0, sizeof(value));
+    if (type == MSCPD_PPD_ACK) {
+        if (mscpd_ppd_encode_ack((struct mscpd_mut_span){payload, sizeof(payload)},
+            &error) != MSCPD_WIRE_OK) {
+            return false;
+        }
+        payload_size = 4U;
+    } else {
+        value.type = type;
+        memcpy(value.system_id, runtime->options.local_scs_system_id, 6U);
+        value.protocol = 1U;
+        value.max_datagram = ACTIVE_PPD_MAX_DATAGRAM;
+        value.max_message = ACTIVE_PPD_MAX_MESSAGE;
+        memcpy(value.software_type, "HSC ", 4U);
+        memcpy(value.software_version, "V1.0", 4U);
+        value.software_incarnation = active_peer->ppd_incarnation;
+        memcpy(value.hardware_type, "HS50", 4U);
+        memset(value.hardware_version, ' ', sizeof(value.hardware_version));
+        memset(value.node_name, ' ', sizeof(value.node_name));
+        memcpy(value.node_name, runtime->options.node_name,
+            strlen(runtime->options.node_name));
+        value.current_time = 0U;
+        if (mscpd_ppd_encode_start(&value,
+            (struct mscpd_mut_span){payload, sizeof(payload)}, &error)
+            != MSCPD_WIRE_OK) {
+            return false;
+        }
+        payload_size = sizeof(payload);
+    }
+    ppc.opcode = MSCPD_PPC_SNT_DG;
+    ppc.payload.data = payload;
+    ppc.payload.size = payload_size;
+    if (mscpd_ppc_encode(&ppc, (struct mscpd_mut_span){ppc_bytes, sizeof(ppc_bytes)},
+        &error) != MSCPD_WIRE_OK) {
+        return false;
+    }
+    return send_tr(active_peer, (struct mscpd_span){ppc_bytes, 1U + payload_size},
+        ACTIVE_TR_DATA_EXT, 0U, 0U, 0U,
+        type == MSCPD_PPD_START ? "PPD_START"
+            : type == MSCPD_PPD_STACK ? "PPD_STACK" : "PPD_ACK");
+}
+
+static bool send_scs(struct active_peer *active_peer, struct mscpd_span message)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    struct mscpd_ppc_view ppc;
+    struct mscpd_wire_error error;
+    uint8_t ppc_bytes[1U + MSCPD_SCS_WIRE_HARD_MAX];
+    uint8_t frame[ACTIVE_FRAME_BYTES];
+    uint32_t sequence;
+    uint32_t cached_sequence;
+    uint32_t acknowledgement;
+    uint32_t last_accepted;
+    size_t frame_size;
+
+    if (message.data == NULL || message.size > MSCPD_SCS_WIRE_HARD_MAX
+        || mscpd_nisca_peer_next_transmit_sequence(active_peer->peer, &sequence)
+            != MSCPD_NISCA_OK) {
+        return false;
+    }
+    ppc.opcode = MSCPD_PPC_SNT_SEQ;
+    ppc.payload = message;
+    if (mscpd_ppc_encode(&ppc,
+        (struct mscpd_mut_span){ppc_bytes, sizeof(ppc_bytes)}, &error)
+        != MSCPD_WIRE_OK) {
+        return false;
+    }
+    acknowledgement = mscpd_nisca_peer_receive_acknowledgement(active_peer->peer);
+    last_accepted = mscpd_nisca_peer_receive_last_accepted(active_peer->peer);
+    if (!build_tr_frame(active_peer,
+        (struct mscpd_span){ppc_bytes, 1U + message.size},
+        ACTIVE_TR_SEQUENCE_EXT, acknowledgement, sequence, last_accepted,
+        frame, &frame_size)) {
+        return false;
+    }
+    if (mscpd_nisca_peer_cache_transmit(active_peer->peer,
+        (struct mscpd_span){frame, frame_size}, runtime->now_ms,
+        &cached_sequence) != MSCPD_NISCA_OK || cached_sequence != sequence) {
+        return false;
+    }
+    if (mscpd_packet_send(runtime->packet, frame, frame_size) != MSCPD_PACKET_OK) {
+        return false;
+    }
+    ++active_peer->sent_tr;
+    (void)printf("time_ms=%" PRIu64
+        " layer=scs action=send sequence=%" PRIu32 " bytes=%zu\n",
+        runtime->now_ms, sequence, message.size);
+    return true;
+}
+
+static bool send_transfer_ppc(
+    struct active_peer *active_peer,
+    struct mscpd_span ppc,
+    bool request_ack,
+    uint32_t *result_sequence
+)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    uint8_t frame[ACTIVE_FRAME_BYTES];
+    uint32_t sequence;
+    uint32_t cached_sequence;
+    uint32_t acknowledgement;
+    uint32_t last_accepted;
+    size_t frame_size;
+
+    if (result_sequence == NULL || ppc.data == NULL || ppc.size == 0U
+        || mscpd_nisca_peer_next_transmit_sequence(active_peer->peer, &sequence)
+            != MSCPD_NISCA_OK) {
+        return false;
+    }
+    acknowledgement = mscpd_nisca_peer_receive_acknowledgement(active_peer->peer);
+    last_accepted = mscpd_nisca_peer_receive_last_accepted(active_peer->peer);
+    if (!build_tr_frame(active_peer, ppc,
+        (uint8_t)(ACTIVE_TR_SEQUENCE_EXT
+            | (request_ack ? ACTIVE_TR_RSVP : 0U)),
+        acknowledgement, sequence, last_accepted, frame, &frame_size)) {
+        return false;
+    }
+    if (mscpd_nisca_peer_cache_transmit(active_peer->peer,
+        (struct mscpd_span){frame, frame_size}, runtime->now_ms,
+        &cached_sequence) != MSCPD_NISCA_OK || cached_sequence != sequence) {
+        return false;
+    }
+    if (mscpd_packet_send(runtime->packet, frame, frame_size) != MSCPD_PACKET_OK) {
+        return false;
+    }
+    ++active_peer->sent_tr;
+    *result_sequence = sequence;
+    (void)printf("time_ms=%" PRIu64
+        " layer=transfer action=send sequence=%" PRIu32 " bytes=%zu\n",
+        runtime->now_ms, sequence, ppc.size);
+    return true;
+}
+
+static struct active_read *read_from_request(
+    struct active_runtime *runtime,
+    struct mscpd_mscp_request_handle request
+)
+{
+    size_t index;
+
+    if (request.slot >= MSCPD_MSCP_TARGET_MAX_COMMANDS) {
+        return NULL;
+    }
+    for (index = 0U; index < ACTIVE_IO_SLOTS; ++index) {
+        struct active_read *read = &runtime->reads[index];
+
+        if (read->used && read->request.slot == request.slot
+            && read->request.generation == request.generation) {
+            return read;
+        }
+    }
+    return NULL;
+}
+
+static struct active_unit *active_unit_from_wire(
+    struct active_runtime *runtime,
+    uint16_t wire_unit
+)
+{
+    size_t index;
+
+    for (index = 0U; index < runtime->unit_count; ++index) {
+        if ((uint16_t)(MSCPD_MSCP_SLUN | runtime->units[index].unit_number)
+            == wire_unit) {
+            return &runtime->units[index];
+        }
+    }
+    return NULL;
+}
+
+static struct active_read *allocate_read(struct active_runtime *runtime)
+{
+    size_t index;
+
+    for (index = 0U; index < ACTIVE_IO_SLOTS; ++index) {
+        if (!runtime->reads[index].used) {
+            return &runtime->reads[index];
+        }
+    }
+    return NULL;
+}
+
+static uint64_t read_local_id(
+    const struct active_runtime *runtime,
+    const struct active_read *read
+)
+{
+    return (uint64_t)(read - runtime->reads) + 1U;
+}
+
+static struct active_read *read_from_transfer(
+    struct active_peer *active_peer,
+    struct mscpd_transfer_handle transfer
+)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    size_t index;
+
+    for (index = 0U; index < ACTIVE_IO_SLOTS; ++index) {
+        struct active_read *read = &runtime->reads[index];
+
+        if (read->used && read->peer == active_peer && read->transfer_started
+            && read->transfer.slot == transfer.slot
+            && read->transfer.generation == transfer.generation) {
+            return read;
+        }
+    }
+    return NULL;
+}
+
+static void release_read(struct active_runtime *runtime, struct active_read *read)
+{
+    struct active_peer *active_peer;
+
+    if (read == NULL) {
+        return;
+    }
+    active_peer = read->peer;
+    if (active_peer == NULL) {
+        runtime->failed = true;
+        return;
+    }
+    if (read->transfer_started) {
+        struct mscpd_transfer_completion completion;
+
+        (void)mscpd_transfer_cancel(active_peer->transfer,
+            read->transfer, &completion);
+        read->transfer_started = false;
+    }
+    if (read->buffer_registered) {
+        (void)mscpd_transfer_buffer_unregister(
+            active_peer->transfer, read->buffer_handle);
+        read->buffer_registered = false;
+    }
+    if (read->buffer != NULL) {
+        memset(read->buffer, 0, read->length);
+        free(read->buffer);
+    }
+    memset(read, 0, sizeof(*read));
+}
+
+static bool pump_read_transfer(
+    struct active_runtime *runtime,
+    struct active_read *read
+)
+{
+    struct active_peer *active_peer;
+    struct mscpd_transfer_packet packet;
+    size_t transmit_limit;
+    size_t transmitted;
+    uint32_t sequence;
+
+    if (read == NULL || read->peer == NULL || read->receiving) {
+        return false;
+    }
+    active_peer = read->peer;
+    if (!read->transfer_started || read->packet_waiting) {
+        return read != NULL;
+    }
+    transmit_limit = mscpd_nisca_peer_transmit_window(active_peer->peer);
+    if (transmit_limit > 1U) {
+        --transmit_limit;
+    }
+    transmitted = mscpd_nisca_peer_tx_cached(active_peer->peer);
+    if (transmit_limit == 0U || transmitted >= transmit_limit) {
+        return true;
+    }
+    if (mscpd_transfer_prepare_send(active_peer->transfer, read->transfer, &packet)
+        != MSCPD_TRANSFER_OK
+        || !send_transfer_ppc(active_peer,
+            (struct mscpd_span){packet.bytes, packet.size},
+            packet.final || transmitted + 1U >= transmit_limit, &sequence)
+        || mscpd_transfer_commit_send(active_peer->transfer, &packet, sequence,
+            runtime->now_ms) != MSCPD_TRANSFER_OK) {
+        return false;
+    }
+    if (packet.final) {
+        read->packet_waiting = true;
+        read->waiting_sequence = sequence;
+    }
+    return true;
+}
+
+static bool pump_read_transfers(struct active_peer *active_peer)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    bool progressed;
+
+    do {
+        size_t index;
+        size_t before = mscpd_nisca_peer_tx_cached(active_peer->peer);
+
+        for (index = 0U; index < ACTIVE_IO_SLOTS; ++index) {
+            struct active_read *read = &runtime->reads[index];
+
+            if (read->used && read->peer == active_peer
+                && read->transfer_started && !read->receiving
+                && !read->packet_waiting
+                && !pump_read_transfer(runtime, read)) {
+                return false;
+            }
+        }
+        progressed = mscpd_nisca_peer_tx_cached(active_peer->peer) > before;
+    } while (progressed);
+    return true;
+}
+
+static struct active_tape_unit *active_tape_unit_from_wire(
+    struct active_runtime *runtime,
+    uint16_t wire_unit
+)
+{
+    size_t index;
+
+    for (index = 0U; index < runtime->tape_count; ++index) {
+        if ((uint16_t)(MSCPD_TMSCP_SLUN | runtime->tapes[index].unit_number)
+            == wire_unit) {
+            return &runtime->tapes[index];
+        }
+    }
+    return NULL;
+}
+
+static struct active_tape_io *tape_io_from_request(
+    struct active_runtime *runtime,
+    struct mscpd_tmscp_request_handle request
+)
+{
+    size_t index;
+
+    for (index = 0U; index < MSCPD_TMSCP_TARGET_MAX_COMMANDS; ++index) {
+        struct active_tape_io *io = &runtime->tape_ios[index];
+
+        if (io->used && io->request.slot == request.slot
+            && io->request.generation == request.generation) {
+            return io;
+        }
+    }
+    return NULL;
+}
+
+static struct active_tape_io *allocate_tape_io(struct active_runtime *runtime)
+{
+    size_t index;
+
+    for (index = 0U; index < MSCPD_TMSCP_TARGET_MAX_COMMANDS; ++index) {
+        if (!runtime->tape_ios[index].used) {
+            return &runtime->tape_ios[index];
+        }
+    }
+    return NULL;
+}
+
+static uint64_t tape_io_local_id(
+    const struct active_runtime *runtime,
+    const struct active_tape_io *io
+)
+{
+    return (uint64_t)(io - runtime->tape_ios) + 1U;
+}
+
+static struct active_tape_io *tape_io_from_transfer(
+    struct active_peer *active_peer,
+    struct mscpd_transfer_handle transfer
+)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    size_t index;
+
+    for (index = 0U; index < MSCPD_TMSCP_TARGET_MAX_COMMANDS; ++index) {
+        struct active_tape_io *io = &runtime->tape_ios[index];
+
+        if (io->used && io->peer == active_peer && io->transfer_started
+            && io->transfer.slot == transfer.slot
+            && io->transfer.generation == transfer.generation) {
+            return io;
+        }
+    }
+    return NULL;
+}
+
+static void release_tape_io(
+    struct active_runtime *runtime,
+    struct active_tape_io *io
+)
+{
+    struct active_peer *active_peer;
+
+    if (io == NULL) {
+        return;
+    }
+    active_peer = io->peer;
+    if (active_peer == NULL) {
+        runtime->failed = true;
+        return;
+    }
+    if (io->transfer_started) {
+        struct mscpd_transfer_completion completion;
+
+        (void)mscpd_transfer_cancel(active_peer->transfer,
+            io->transfer, &completion);
+        io->transfer_started = false;
+    }
+    if (io->buffer_registered) {
+        (void)mscpd_transfer_buffer_unregister(
+            active_peer->transfer, io->buffer_handle);
+        io->buffer_registered = false;
+    }
+    if (io->buffer != NULL) {
+        memset(io->buffer, 0, io->length);
+        free(io->buffer);
+    }
+    memset(io, 0, sizeof(*io));
+}
+
+static bool pump_tape_transfer(
+    struct active_runtime *runtime,
+    struct active_tape_io *io
+)
+{
+    struct active_peer *active_peer;
+    struct mscpd_transfer_packet packet;
+    size_t transmit_limit;
+    size_t transmitted;
+    uint32_t sequence;
+
+    if (io == NULL || io->peer == NULL || io->receiving) {
+        return false;
+    }
+    active_peer = io->peer;
+    if (!io->transfer_started || io->packet_waiting) {
+        return true;
+    }
+    transmit_limit = mscpd_nisca_peer_transmit_window(active_peer->peer);
+    if (transmit_limit > 1U) {
+        --transmit_limit;
+    }
+    transmitted = mscpd_nisca_peer_tx_cached(active_peer->peer);
+    if (transmit_limit == 0U || transmitted >= transmit_limit) {
+        return true;
+    }
+    if (mscpd_transfer_prepare_send(active_peer->transfer, io->transfer,
+            &packet) != MSCPD_TRANSFER_OK
+        || !send_transfer_ppc(active_peer,
+            (struct mscpd_span){packet.bytes, packet.size},
+            packet.final || transmitted + 1U >= transmit_limit, &sequence)
+        || mscpd_transfer_commit_send(active_peer->transfer, &packet, sequence,
+            runtime->now_ms) != MSCPD_TRANSFER_OK) {
+        return false;
+    }
+    if (packet.final) {
+        io->packet_waiting = true;
+        io->waiting_sequence = sequence;
+    }
+    return true;
+}
+
+static bool pump_tape_transfers(struct active_peer *active_peer)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    bool progressed;
+
+    do {
+        size_t index;
+        size_t before = mscpd_nisca_peer_tx_cached(active_peer->peer);
+
+        for (index = 0U; index < MSCPD_TMSCP_TARGET_MAX_COMMANDS; ++index) {
+            struct active_tape_io *io = &runtime->tape_ios[index];
+
+            if (io->used && io->peer == active_peer && io->transfer_started
+                && !io->receiving && !io->packet_waiting
+                && !pump_tape_transfer(runtime, io)) {
+                return false;
+            }
+        }
+        progressed = mscpd_nisca_peer_tx_cached(active_peer->peer) > before;
+    } while (progressed);
+    return true;
+}
+
+static bool pump_all_transfers(struct active_peer *active_peer)
+{
+    return pump_read_transfers(active_peer)
+        && pump_tape_transfers(active_peer);
+}
+
+static bool mscp_host_equal(
+    struct mscpd_mscp_host_handle left,
+    struct mscpd_mscp_host_handle right
+)
+{
+    return left.slot == right.slot && left.generation == right.generation;
+}
+
+static struct active_peer *peer_from_mscp_host(
+    struct active_runtime *runtime,
+    struct mscpd_mscp_host_handle host
+)
+{
+    size_t index;
+
+    for (index = 0U; index < runtime->peer_count; ++index) {
+        struct active_peer *active_peer = &runtime->peers[index];
+
+        if (active_peer->mscp_host_attached
+            && mscp_host_equal(active_peer->mscp_host, host)) {
+            return active_peer;
+        }
+    }
+    return NULL;
+}
+
+static struct mscpd_scs_handle connection_for_mscp_action(
+    struct active_runtime *runtime,
+    struct active_peer *active_peer,
+    const struct mscpd_mscp_action *action,
+    bool *valid
+)
+{
+    struct mscpd_scs_handle result = {0U, 0U};
+    struct active_read *read;
+
+    if (active_peer != NULL && active_peer->current_mscp_connection_valid) {
+        *valid = true;
+        return active_peer->current_mscp_connection;
+    }
+    read = read_from_request(runtime, action->request);
+    if (read != NULL && read->peer == active_peer) {
+        *valid = true;
+        return read->scs;
+    }
+    *valid = false;
+    return result;
+}
+
+static void process_mscp_action(
+    void *context,
+    const struct mscpd_mscp_action *action
+)
+{
+    struct active_runtime *runtime = context;
+    struct active_peer *active_peer;
+    struct active_read *read;
+    bool connection_valid;
+    struct mscpd_scs_handle connection;
+
+    if (runtime->failed) {
+        return;
+    }
+    active_peer = peer_from_mscp_host(runtime, action->host);
+    connection = connection_for_mscp_action(runtime, active_peer, action,
+        &connection_valid);
+    (void)printf("time_ms=%" PRIu64 " layer=mscp peer=%zu action=%u request=%" PRIu32
+        "/%" PRIu32 " bytes=%" PRIu32 "\n",
+        runtime->now_ms,
+        active_peer == NULL ? ACTIVE_MAX_PEERS : active_peer->index,
+        (unsigned int)action->type,
+        action->request.slot, action->request.generation, action->byte_count);
+    switch (action->type) {
+    case MSCPD_MSCP_ACTION_SEND_END:
+    case MSCPD_MSCP_ACTION_TERMINATE:
+        if (active_peer == NULL || !connection_valid
+            || mscpd_scs_session_reply_application(active_peer->scs, connection,
+                (struct mscpd_span){action->message, action->message_size},
+                runtime->now_ms, process_scs_action, active_peer)
+                != MSCPD_SCS_SESSION_OK) {
+            runtime->failed = true;
+            return;
+        }
+        if (action->message_size > 8U
+            && (action->message[8] & UINT8_C(0x3f)) == UINT8_C(0x22)
+            && action->message_size > 11U
+            && action->message[10] == 6U && action->message[11] == 0U) {
+            ++active_peer->mscp_write_refusals;
+        }
+        if (action->message_size == 36U
+            && action->message[8] == UINT8_C(0xa2)
+            && action->message[10] == 0U && action->message[11] == 0U
+            && (action->message[12] != 0U || action->message[13] != 0U
+                || action->message[14] != 0U || action->message[15] != 0U)) {
+            ++active_peer->mscp_writes_completed;
+        }
+        if (action->type == MSCPD_MSCP_ACTION_TERMINATE
+            && mscpd_scs_session_disconnect(active_peer->scs, connection, 0U,
+                runtime->now_ms, process_scs_action, active_peer)
+                != MSCPD_SCS_SESSION_OK) {
+            runtime->failed = true;
+        }
+        return;
+    case MSCPD_MSCP_ACTION_READ_STORAGE:
+    case MSCPD_MSCP_ACTION_WRITE_TRANSFER:
+    case MSCPD_MSCP_ACTION_SYNC_STORAGE: {
+        struct mscpd_storage_job job;
+        struct mscpd_scs_connection_info info;
+        enum mscpd_storage_worker_status status;
+        struct active_unit *unit = active_unit_from_wire(runtime, action->unit);
+        bool sync = action->type == MSCPD_MSCP_ACTION_SYNC_STORAGE;
+
+        if (unit == NULL || active_peer == NULL || !connection_valid
+            || action->request.slot >= MSCPD_MSCP_TARGET_MAX_COMMANDS
+            || !mscpd_scs_session_connection_info(active_peer->scs,
+                connection, &info)
+            || (!sync && action->remote_connection != info.local_connection)) {
+            runtime->failed = true;
+            return;
+        }
+        read = allocate_read(runtime);
+        if (read == NULL) {
+            runtime->failed = true;
+            return;
+        }
+        memset(read, 0, sizeof(*read));
+        if (!sync) {
+            read->buffer = malloc(action->byte_count);
+            if (read->buffer == NULL) {
+                runtime->failed = true;
+                return;
+            }
+        }
+        read->used = true;
+        read->request = action->request;
+        read->scs = connection;
+        read->length = action->byte_count;
+        read->peer = active_peer;
+        read->unit = unit;
+        if (action->type == MSCPD_MSCP_ACTION_WRITE_TRANSFER) {
+            struct mscpd_transfer_packet request;
+            uint32_t response_id = UINT32_C(0xa0000000)
+                | ((action->request.generation & UINT32_C(0x00ffffff)) << 3U)
+                | action->request.slot;
+
+            if (!unit->writable
+                || mscpd_transfer_buffer_register(active_peer->transfer,
+                    connection.generation, read->buffer, read->length,
+                    MSCPD_TRANSFER_BUFFER_WRITE, &read->buffer_handle)
+                    != MSCPD_TRANSFER_OK) {
+                runtime->failed = true;
+                return;
+            }
+            read->buffer_registered = true;
+            /* REQ_DAT0 is the low-priority queue, with no fallback. */
+            if (mscpd_transfer_start_receive(active_peer->transfer,
+                connection.generation, info.local_connection, response_id,
+                read->buffer_handle, 0U, action->remote_buffer_name,
+                action->remote_buffer_offset, action->byte_count,
+                MSCPD_PPC_REQ_DAT0, runtime->now_ms, &read->transfer,
+                &request) != MSCPD_TRANSFER_OK) {
+                runtime->failed = true;
+                return;
+            }
+            read->transfer_started = true;
+            read->receiving = true;
+            if (!send_transfer_ppc(active_peer,
+                (struct mscpd_span){request.bytes, request.size},
+                true,
+                &read->waiting_sequence)) {
+                runtime->failed = true;
+                return;
+            }
+            read->packet_waiting = true;
+            ++active_peer->mscp_writes;
+            return;
+        }
+        memset(&job, 0, sizeof(job));
+        job.local_id = read_local_id(runtime, read);
+        job.generation.channel = active_peer->vc_generation;
+        job.generation.virtual_circuit = active_peer->vc_generation;
+        job.generation.connection = connection.generation;
+        job.generation.request = action->request.generation;
+        job.storage = unit->storage;
+        job.operation = sync ? MSCPD_STORAGE_JOB_SYNC : MSCPD_STORAGE_JOB_READ;
+        job.offset = action->storage_offset;
+        job.buffer = read->buffer;
+        job.length = read->length;
+        status = mscpd_storage_worker_submit(unit->worker, &job);
+        if (status != MSCPD_STORAGE_WORKER_OK) {
+            release_read(runtime, read);
+            runtime->failed = true;
+        } else if (!sync) {
+            ++active_peer->mscp_reads;
+        }
+        return;
+    }
+    case MSCPD_MSCP_ACTION_WRITE_STORAGE:
+    case MSCPD_MSCP_ACTION_ERASE_STORAGE: {
+        struct mscpd_storage_job job;
+        struct active_unit *unit = active_unit_from_wire(runtime, action->unit);
+        bool erase = action->type == MSCPD_MSCP_ACTION_ERASE_STORAGE;
+
+        read = read_from_request(runtime, action->request);
+        if (unit != NULL && erase && read == NULL && connection_valid
+            && action->request.slot < MSCPD_MSCP_TARGET_MAX_COMMANDS
+            && action->byte_count > 0U
+            && action->byte_count <= MSCPD_STORAGE_MAX_TRANSFER) {
+            read = allocate_read(runtime);
+            if (read == NULL) {
+                runtime->failed = true;
+                return;
+            }
+            memset(read, 0, sizeof(*read));
+            read->buffer = calloc(1U, action->byte_count);
+            if (read->buffer == NULL) {
+                runtime->failed = true;
+                return;
+            }
+            read->used = true;
+            read->request = action->request;
+            read->scs = connection;
+            read->length = action->byte_count;
+            read->peer = active_peer;
+            read->unit = unit;
+        }
+        if (unit == NULL || read == NULL || read->unit != unit || !unit->writable
+            || (!erase && !read->receiving) || read->transfer_started
+            || action->byte_count == 0U || action->byte_count > read->length
+            || (!erase && read->length != action->byte_count)) {
+            runtime->failed = true;
+            return;
+        }
+        memset(&job, 0, sizeof(job));
+        job.local_id = read_local_id(runtime, read);
+        job.generation.channel = read->peer->vc_generation;
+        job.generation.virtual_circuit = read->peer->vc_generation;
+        job.generation.connection = read->scs.generation;
+        job.generation.request = read->request.generation;
+        job.storage = unit->storage;
+        job.operation = action->verify ? MSCPD_STORAGE_JOB_WRITE_SYNC_VERIFY
+            : MSCPD_STORAGE_JOB_WRITE_SYNC;
+        job.offset = action->storage_offset;
+        job.buffer = read->buffer;
+        job.length = action->byte_count;
+        if (mscpd_storage_worker_submit(unit->worker, &job)
+            != MSCPD_STORAGE_WORKER_OK) {
+            runtime->failed = true;
+        }
+        return;
+    }
+    case MSCPD_MSCP_ACTION_READ_TRANSFER: {
+        struct mscpd_scs_connection_info info;
+        uint8_t final_message[MSCPD_SCS_WIRE_HARD_MAX];
+        size_t final_size = 0U;
+        uint32_t response_id;
+
+        read = read_from_request(runtime, action->request);
+        if (read == NULL || read->unit == NULL
+            || (uint16_t)(MSCPD_MSCP_SLUN | read->unit->unit_number)
+                != action->unit
+            || !connection_valid
+            || active_peer == NULL
+            || !mscpd_scs_session_connection_info(active_peer->scs,
+                connection, &info)
+            || action->remote_connection != info.local_connection
+            || mscpd_scs_session_prepare_reply_application(active_peer->scs,
+                connection,
+                (struct mscpd_span){action->message, action->message_size},
+                runtime->now_ms,
+                (struct mscpd_mut_span){final_message, sizeof(final_message)},
+                &final_size) != MSCPD_SCS_SESSION_OK
+            || mscpd_transfer_buffer_register(active_peer->transfer,
+                connection.generation, read->buffer, read->length,
+                MSCPD_TRANSFER_BUFFER_READ, &read->buffer_handle)
+                != MSCPD_TRANSFER_OK) {
+            runtime->failed = true;
+            return;
+        }
+        read->buffer_registered = true;
+        response_id = UINT32_C(0x90000000)
+            | ((action->request.generation & UINT32_C(0x00ffffff)) << 3U)
+            | action->request.slot;
+        if (response_id == 0U
+            || mscpd_transfer_start_send_with_message(active_peer->transfer,
+                connection.generation, info.local_connection, response_id,
+                read->buffer_handle, 0U, action->remote_buffer_name,
+                action->remote_buffer_offset, action->byte_count,
+                (struct mscpd_span){final_message, final_size}, runtime->now_ms,
+                &read->transfer) != MSCPD_TRANSFER_OK) {
+            runtime->failed = true;
+            return;
+        }
+        read->transfer_started = true;
+        if (mscpd_mscp_target_commit_read_end(runtime->mscp, read->request)
+                != MSCPD_MSCP_TARGET_OK
+            || !pump_read_transfers(active_peer)) {
+            runtime->failed = true;
+        }
+        return;
+    }
+    case MSCPD_MSCP_ACTION_CANCEL_STORAGE: {
+        struct mscpd_storage_generation generation;
+
+        read = read_from_request(runtime, action->request);
+        if (read == NULL || read->unit == NULL
+            || (uint16_t)(MSCPD_MSCP_SLUN | read->unit->unit_number)
+                != action->unit) {
+            runtime->failed = true;
+            return;
+        }
+        generation.channel = read->peer->vc_generation;
+        generation.virtual_circuit = read->peer->vc_generation;
+        generation.connection = read->scs.generation;
+        generation.request = read->request.generation;
+        (void)mscpd_storage_worker_cancel_queued(read->unit->worker,
+            read_local_id(runtime, read), &generation);
+        return;
+    }
+    case MSCPD_MSCP_ACTION_CANCEL_TRANSFER: {
+        struct mscpd_transfer_completion completion;
+
+        read = read_from_request(runtime, action->request);
+        if (read == NULL || read->unit == NULL
+            || (uint16_t)(MSCPD_MSCP_SLUN | read->unit->unit_number)
+                != action->unit
+            || !read->transfer_started
+            || mscpd_transfer_cancel(read->peer->transfer, read->transfer,
+                &completion) != MSCPD_TRANSFER_OK) {
+            runtime->failed = true;
+            return;
+        }
+        read->transfer_started = false;
+        if (mscpd_mscp_target_transfer_complete(runtime->mscp, read->request,
+            false, process_mscp_action, runtime) != MSCPD_MSCP_TARGET_OK) {
+            runtime->failed = true;
+        }
+        release_read(runtime, read);
+        return;
+    }
+    case MSCPD_MSCP_ACTION_FATAL:
+        runtime->failed = true;
+        return;
+    }
+}
+
+static void process_storage_completions(
+    struct active_runtime *runtime,
+    struct active_unit *unit
+)
+{
+    /* A long ERASE must not starve poll()/GTCMD even on a fast backend. */
+    for (size_t handled = 0U; handled < MSCPD_STORAGE_WORKER_MAX_JOBS; ++handled) {
+        struct mscpd_storage_completion completion;
+        enum mscpd_storage_worker_status status =
+            mscpd_storage_worker_take_completion(
+                unit->worker, &completion);
+        struct active_read *read;
+        struct mscpd_mscp_request_info info;
+        uint64_t slot_value;
+
+        if (status == MSCPD_STORAGE_WORKER_EMPTY
+            || status == MSCPD_STORAGE_WORKER_STOPPED) {
+            return;
+        }
+        if (status != MSCPD_STORAGE_WORKER_OK || completion.job.local_id == 0U) {
+            runtime->failed = true;
+            return;
+        }
+        slot_value = completion.job.local_id - 1U;
+        if (slot_value >= ACTIVE_IO_SLOTS) {
+            runtime->failed = true;
+            return;
+        }
+        read = &runtime->reads[(size_t)slot_value];
+        if (!read->used || read->peer == NULL || read->unit != unit
+            || completion.job.storage != unit->storage
+            || completion.job.generation.channel != read->peer->vc_generation
+            || completion.job.generation.virtual_circuit
+                != read->peer->vc_generation
+            || completion.job.generation.request != read->request.generation
+            || completion.job.generation.connection != read->scs.generation) {
+            runtime->failed = true;
+            return;
+        }
+        (void)printf("time_ms=%" PRIu64 " layer=storage peer=%zu unit=%u"
+            " action=completion"
+            " operation=%u request=%" PRIu32 "/%" PRIu32
+            " status=%s bytes=%" PRIu64 " errno=%d\n",
+            runtime->now_ms, read->peer->index,
+            (unsigned int)read->unit->unit_number,
+            (unsigned int)completion.job.operation,
+            read->request.slot, read->request.generation,
+            mscpd_storage_status_name(completion.result.status),
+            completion.result.bytes_transferred, completion.result.saved_errno);
+        if (!mscpd_mscp_target_request_info(runtime->mscp,
+            read->request, &info)) {
+            /* Host detach invalidated the MSCP request, but the running worker
+             * still owned the buffer. Completion only releases the tombstone. */
+            release_read(runtime, read);
+            continue;
+        }
+        if (mscpd_mscp_target_storage_complete(runtime->mscp, read->request,
+            &completion.result, process_mscp_action, runtime)
+            != MSCPD_MSCP_TARGET_OK || runtime->failed) {
+            runtime->failed = true;
+            return;
+        }
+        if (storage_result_requires_restart(&completion.result)) {
+            (void)fprintf(stderr,
+                "time_ms=%" PRIu64 " layer=storage unit=%u"
+                " action=backend_changed restart_required=1\n",
+                runtime->now_ms, (unsigned int)unit->unit_number);
+            runtime->failed = true;
+            return;
+        }
+        if (!mscpd_mscp_target_request_info(runtime->mscp, read->request, &info)) {
+            release_read(runtime, read);
+        }
+    }
+}
+
+static void process_tape_completions(
+    struct active_runtime *runtime,
+    struct active_tape_unit *unit
+)
+{
+    size_t handled;
+
+    for (handled = 0U; handled < MSCPD_TAPE_WORKER_MAX_JOBS; ++handled) {
+        struct mscpd_tape_completion completion;
+        enum mscpd_tape_worker_status status =
+            mscpd_tape_worker_take_completion(unit->worker, &completion);
+        struct active_tape_io *io;
+        struct mscpd_tmscp_request_info info;
+        uint64_t slot_value;
+
+        if (status == MSCPD_TAPE_WORKER_EMPTY
+            || status == MSCPD_TAPE_WORKER_STOPPED) {
+            return;
+        }
+        if (status != MSCPD_TAPE_WORKER_OK || completion.cancelled
+            || completion.job.local_id == 0U) {
+            runtime->failed = true;
+            return;
+        }
+        slot_value = completion.job.local_id - 1U;
+        if (slot_value >= MSCPD_TMSCP_TARGET_MAX_COMMANDS) {
+            runtime->failed = true;
+            return;
+        }
+        io = &runtime->tape_ios[(size_t)slot_value];
+        if (!io->used || io->peer == NULL || io->unit != unit
+            || completion.job.tape != unit->tape
+            || completion.job.generation.channel != io->peer->vc_generation
+            || completion.job.generation.request != io->request.generation
+            || completion.job.generation.connection != io->scs.generation) {
+            runtime->failed = true;
+            return;
+        }
+        (void)printf("time_ms=%" PRIu64 " layer=tape peer=%zu unit=%u"
+            " action=completion operation=%u request=%" PRIu32 "/%" PRIu32
+            " status=%s bytes=%" PRIu32 " errno=%d\n",
+            runtime->now_ms, io->peer->index,
+            (unsigned int)unit->unit_number,
+            (unsigned int)completion.job.operation,
+            io->request.slot, io->request.generation,
+            mscpd_tape_status_name(completion.result.status),
+            completion.result.bytes_transferred,
+            completion.result.saved_errno);
+        if (!mscpd_tmscp_target_request_info(runtime->tmscp,
+            io->request, &info)) {
+            release_tape_io(runtime, io);
+            continue;
+        }
+        if (mscpd_tmscp_target_tape_complete(runtime->tmscp, io->request,
+            &completion.result, process_tmscp_action, runtime)
+            != MSCPD_TMSCP_TARGET_OK || runtime->failed) {
+            runtime->failed = true;
+            return;
+        }
+        if (completion.result.status == MSCPD_TAPE_BACKEND_CHANGED) {
+            (void)fprintf(stderr,
+                "time_ms=%" PRIu64 " layer=tape unit=%u"
+                " action=backend_changed restart_required=1\n",
+                runtime->now_ms, (unsigned int)unit->unit_number);
+            runtime->failed = true;
+            return;
+        }
+        if (!mscpd_tmscp_target_request_info(runtime->tmscp,
+            io->request, &info)) {
+            release_tape_io(runtime, io);
+        }
+    }
+}
+
+static void finish_transfer(
+    struct active_runtime *runtime,
+    struct active_read *read,
+    bool success
+)
+{
+    struct active_peer *active_peer = read->peer;
+    struct mscpd_mscp_request_handle request = read->request;
+    struct mscpd_mscp_request_info info;
+
+    read->transfer_started = false;
+    read->packet_waiting = false;
+    if (active_peer == NULL) {
+        runtime->failed = true;
+        return;
+    }
+    if (read->receiving && read->buffer_registered && success) {
+        if (mscpd_transfer_buffer_unregister(active_peer->transfer,
+            read->buffer_handle)
+            != MSCPD_TRANSFER_OK) {
+            runtime->failed = true;
+            return;
+        }
+        read->buffer_registered = false;
+    }
+    if (mscpd_mscp_target_transfer_complete(runtime->mscp, request, success,
+        process_mscp_action, runtime) != MSCPD_MSCP_TARGET_OK) {
+        runtime->failed = true;
+    } else if (success && !read->receiving) {
+        ++active_peer->mscp_reads_completed;
+    }
+    /* After RET_DAT_LP, WRITE moves to the worker and still owns its buffer. */
+    if (!mscpd_mscp_target_request_info(runtime->mscp, request, &info)) {
+        release_read(runtime, read);
+    }
+}
+
+static void finish_tape_transfer(
+    struct active_runtime *runtime,
+    struct active_tape_io *io,
+    bool success
+)
+{
+    struct active_peer *active_peer = io->peer;
+    struct mscpd_tmscp_request_handle request = io->request;
+    struct mscpd_tmscp_request_info info;
+
+    io->transfer_started = false;
+    io->packet_waiting = false;
+    if (active_peer == NULL) {
+        runtime->failed = true;
+        return;
+    }
+    if (io->receiving && io->buffer_registered && success) {
+        if (mscpd_transfer_buffer_unregister(active_peer->transfer,
+            io->buffer_handle) != MSCPD_TRANSFER_OK) {
+            runtime->failed = true;
+            return;
+        }
+        io->buffer_registered = false;
+    }
+    if (mscpd_tmscp_target_transfer_complete(runtime->tmscp, request, success,
+        process_tmscp_action, runtime) != MSCPD_TMSCP_TARGET_OK) {
+        runtime->failed = true;
+    }
+    if (!mscpd_tmscp_target_request_info(runtime->tmscp, request, &info)) {
+        release_tape_io(runtime, io);
+    }
+}
+
+static void process_transfer_ack(struct active_peer *active_peer, uint32_t sequence)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    size_t index;
+
+    for (index = 0U; index < ACTIVE_IO_SLOTS; ++index) {
+        struct active_read *read = &runtime->reads[index];
+        struct mscpd_transfer_completion completion;
+        enum mscpd_transfer_status status;
+
+        if (!read->used || read->peer != active_peer || !read->transfer_started
+            || !read->packet_waiting
+            || read->waiting_sequence != sequence) {
+            continue;
+        }
+        read->packet_waiting = false;
+        if (read->receiving) {
+            /* ACK confirms REQ_DAT but does not complete receive processing. */
+            if (!pump_all_transfers(active_peer)) {
+                runtime->failed = true;
+            }
+            return;
+        }
+        status = mscpd_transfer_transmit_acked(active_peer->transfer,
+            read->scs.generation, sequence, &completion);
+        if (status == MSCPD_TRANSFER_OK) {
+            finish_transfer(runtime, read,
+                completion.status == MSCPD_TRANSFER_COMPLETE
+                    && completion.transferred == read->length);
+        } else {
+            runtime->failed = true;
+        }
+        break;
+    }
+    for (index = 0U; !runtime->failed
+        && index < MSCPD_TMSCP_TARGET_MAX_COMMANDS; ++index) {
+        struct active_tape_io *io = &runtime->tape_ios[index];
+        struct mscpd_transfer_completion completion;
+        enum mscpd_transfer_status status;
+
+        if (!io->used || io->peer != active_peer || !io->transfer_started
+            || !io->packet_waiting || io->waiting_sequence != sequence) {
+            continue;
+        }
+        io->packet_waiting = false;
+        if (io->receiving) {
+            if (!pump_all_transfers(active_peer)) {
+                runtime->failed = true;
+            }
+            return;
+        }
+        status = mscpd_transfer_transmit_acked(active_peer->transfer,
+            io->scs.generation, sequence, &completion);
+        if (status == MSCPD_TRANSFER_OK) {
+            finish_tape_transfer(runtime, io,
+                completion.status == MSCPD_TRANSFER_COMPLETE
+                    && completion.transferred == io->length);
+        } else {
+            runtime->failed = true;
+        }
+        break;
+    }
+    if (!runtime->failed && !pump_all_transfers(active_peer)) {
+        runtime->failed = true;
+    }
+}
+
+static void process_transfer_timeout(
+    void *context,
+    const struct mscpd_transfer_completion *completion
+)
+{
+    struct active_peer *active_peer = context;
+    struct active_runtime *runtime = active_peer->runtime;
+    struct active_read *read = read_from_transfer(active_peer,
+        completion->transfer);
+
+    if (read != NULL) {
+        finish_transfer(runtime, read, false);
+    } else {
+        struct active_tape_io *io = tape_io_from_transfer(active_peer,
+            completion->transfer);
+
+        if (io == NULL) {
+            runtime->failed = true;
+            return;
+        }
+        finish_tape_transfer(runtime, io, false);
+    }
+}
+
+static bool ppd_identity_accept(
+    struct active_peer *active_peer,
+    const struct mscpd_ppd_start *value
+)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    static const uint8_t zero[6];
+    size_t index;
+
+    if (value->protocol != 1U
+        || value->max_datagram != ACTIVE_PPD_MAX_DATAGRAM
+        || value->max_message != ACTIVE_PPD_MAX_MESSAGE
+        || memcmp(value->system_id, zero, sizeof(zero)) == 0
+        || memcmp(value->system_id, runtime->options.local_scs_system_id,
+            sizeof(value->system_id)) == 0) {
+        return false;
+    }
+    if (active_peer->scs_identity_known) {
+        if (memcmp(value->system_id, active_peer->remote_scs_system_id,
+                sizeof(value->system_id)) != 0) {
+            return false;
+        }
+        if (!active_peer->remote_ppd_incarnation_known
+            || active_peer->remote_ppd_incarnation
+                != value->software_incarnation) {
+            active_peer->remote_ppd_incarnation = value->software_incarnation;
+            active_peer->remote_ppd_incarnation_known = true;
+            active_peer->service_discovery_pending = 0U;
+            active_peer->service_discovery_deadline_ms = 0U;
+            active_peer->service_discovery_recovery_used = false;
+            (void)printf("time_ms=%" PRIu64
+                " layer=ppd peer=%zu action=remote_incarnation_updated\n",
+                runtime->now_ms, active_peer->index);
+        }
+        return true;
+    }
+    if (!runtime->options.discover_peers) {
+        return false;
+    }
+    for (index = 0U; index < runtime->peer_count; ++index) {
+        const struct active_peer *other = &runtime->peers[index];
+
+        if (other != active_peer && other->used && other->scs_identity_known
+            && memcmp(other->remote_scs_system_id, value->system_id,
+                sizeof(value->system_id)) == 0) {
+            return false;
+        }
+    }
+    memcpy(active_peer->remote_scs_system_id, value->system_id,
+        sizeof(active_peer->remote_scs_system_id));
+    active_peer->scs_identity_known = true;
+    active_peer->remote_ppd_incarnation = value->software_incarnation;
+    active_peer->remote_ppd_incarnation_known = true;
+    active_peer->service_discovery_recovery_used = false;
+    (void)printf("time_ms=%" PRIu64
+        " layer=ppd peer=%zu action=identity_learned\n",
+        runtime->now_ms, active_peer->index);
+    return true;
+}
+
+static void update_ppd_open(struct active_peer *active_peer)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+
+    if (!active_peer->ppd_opened && active_peer->ppd_start_received
+        && active_peer->ppd_stack_received && active_peer->ppd_ack_received) {
+        if (!active_peer->scs_identity_known || !attach_mscp_host(active_peer)) {
+            runtime->failed = true;
+            return;
+        }
+        active_peer->ppd_opened = true;
+        (void)printf("time_ms=%" PRIu64
+            " layer=ppd peer=%zu action=path_open role=HSC"
+            " hwtype=HS50 swtype=HSC\n",
+            runtime->now_ms, active_peer->index);
+        if ((runtime->options.scs_probe || runtime->options.mscp_enabled
+                || runtime->options.tmscp_enabled)
+            && mscpd_scs_session_channel_open(active_peer->scs,
+                active_peer->vc_generation, runtime->now_ms)
+                != MSCPD_SCS_SESSION_OK) {
+            runtime->failed = true;
+        }
+    }
+}
+
+static uint64_t scs_system_identity(const uint8_t value[6])
+{
+    return (uint64_t)id_low(value) | (uint64_t)id_high(value) << 32U;
+}
+
+static bool attach_mscp_host(struct active_peer *active_peer)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+
+    if (!runtime->options.mscp_enabled || active_peer->mscp_host_attached) {
+        return true;
+    }
+    if (mscpd_mscp_target_host_attach(runtime->mscp,
+        scs_system_identity(active_peer->remote_scs_system_id),
+        &active_peer->mscp_host) != MSCPD_MSCP_TARGET_OK) {
+        return false;
+    }
+    active_peer->mscp_host_attached = true;
+    return true;
+}
+
+static bool detach_mscp_host(struct active_peer *active_peer)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+
+    if (!runtime->options.mscp_enabled || !active_peer->mscp_host_attached) {
+        return true;
+    }
+    if (mscpd_mscp_target_host_detach(runtime->mscp, active_peer->mscp_host,
+        process_mscp_action, runtime) != MSCPD_MSCP_TARGET_OK) {
+        return false;
+    }
+    active_peer->mscp_host_attached = false;
+    memset(&active_peer->mscp_host, 0, sizeof(active_peer->mscp_host));
+    return true;
+}
+
+static struct active_peer *peer_from_tmscp_identity(
+    struct active_runtime *runtime,
+    uint64_t host_identity
+)
+{
+    size_t index;
+
+    for (index = 0U; index < runtime->peer_count; ++index) {
+        struct active_peer *active_peer = &runtime->peers[index];
+
+        if (active_peer->scs_identity_known
+            && scs_system_identity(active_peer->remote_scs_system_id)
+                == host_identity) {
+            return active_peer;
+        }
+    }
+    return NULL;
+}
+
+static struct mscpd_scs_handle connection_for_tmscp_action(
+    struct active_runtime *runtime,
+    struct active_peer *active_peer,
+    const struct mscpd_tmscp_action *action,
+    bool *valid
+)
+{
+    struct mscpd_scs_handle result = {0U, 0U};
+    struct active_tape_io *io = tape_io_from_request(runtime, action->request);
+
+    /* An asynchronous completion belongs to the SCS connection on which its
+     * command arrived.  A newer connection from the same host must not steal
+     * the reply while an old worker completion is still in flight. */
+    if (io != NULL && io->peer == active_peer) {
+        *valid = true;
+        return io->scs;
+    }
+    if (active_peer != NULL && active_peer->current_tmscp_connection_valid) {
+        *valid = true;
+        return active_peer->current_tmscp_connection;
+    }
+    *valid = false;
+    return result;
+}
+
+static enum mscpd_tape_operation tape_worker_operation(
+    enum mscpd_tmscp_tape_operation operation
+)
+{
+    switch (operation) {
+    case MSCPD_TMSCP_TAPE_WRITE_MARKS:
+        return MSCPD_TAPE_JOB_WRITE_MARKS;
+    case MSCPD_TMSCP_TAPE_SPACE_RECORDS:
+        return MSCPD_TAPE_JOB_SPACE_RECORDS;
+    case MSCPD_TMSCP_TAPE_SPACE_MARKS:
+        return MSCPD_TAPE_JOB_SPACE_MARKS;
+    case MSCPD_TMSCP_TAPE_REWIND:
+        return MSCPD_TAPE_JOB_REWIND;
+    case MSCPD_TMSCP_TAPE_ERASE:
+        return MSCPD_TAPE_JOB_ERASE;
+    case MSCPD_TMSCP_TAPE_SYNC:
+        return MSCPD_TAPE_JOB_SYNC;
+    case MSCPD_TMSCP_TAPE_UNLOAD:
+        return MSCPD_TAPE_JOB_UNLOAD;
+    default:
+        return MSCPD_TAPE_JOB_REWIND;
+    }
+}
+
+static void process_tmscp_action(
+    void *context,
+    const struct mscpd_tmscp_action *action
+)
+{
+    struct active_runtime *runtime = context;
+    struct active_peer *active_peer = peer_from_tmscp_identity(runtime,
+        action->host_identity);
+    struct active_tape_io *io;
+    struct active_tape_unit *unit;
+    struct mscpd_scs_handle connection;
+    bool connection_valid;
+
+    if (runtime->failed) {
+        return;
+    }
+    connection = connection_for_tmscp_action(runtime, active_peer, action,
+        &connection_valid);
+    (void)printf("time_ms=%" PRIu64
+        " layer=tmscp peer=%zu action=%u request=%" PRIu32 "/%" PRIu32
+        " bytes=%" PRIu32 "\n", runtime->now_ms,
+        active_peer == NULL ? ACTIVE_MAX_PEERS : active_peer->index,
+        (unsigned int)action->type, action->request.slot,
+        action->request.generation, action->byte_count);
+    switch (action->type) {
+    case MSCPD_TMSCP_ACTION_SEND_END:
+    case MSCPD_TMSCP_ACTION_TERMINATE:
+        if (active_peer == NULL || !connection_valid
+            || mscpd_scs_session_reply_application(active_peer->scs,
+                connection,
+                (struct mscpd_span){action->message, action->message_size},
+                runtime->now_ms, process_scs_action, active_peer)
+                != MSCPD_SCS_SESSION_OK) {
+            runtime->failed = true;
+            return;
+        }
+        if (action->type == MSCPD_TMSCP_ACTION_TERMINATE
+            && mscpd_scs_session_disconnect(active_peer->scs, connection, 0U,
+                runtime->now_ms, process_scs_action, active_peer)
+                != MSCPD_SCS_SESSION_OK) {
+            runtime->failed = true;
+        }
+        return;
+    case MSCPD_TMSCP_ACTION_READ_TAPE:
+    case MSCPD_TMSCP_ACTION_OPERATE_TAPE: {
+        struct mscpd_tape_job job;
+
+        unit = active_tape_unit_from_wire(runtime, action->unit);
+        if (unit == NULL || active_peer == NULL || !connection_valid) {
+            runtime->failed = true;
+            return;
+        }
+        io = allocate_tape_io(runtime);
+        if (io == NULL) {
+            runtime->failed = true;
+            return;
+        }
+        memset(io, 0, sizeof(*io));
+        if (action->type == MSCPD_TMSCP_ACTION_READ_TAPE) {
+            io->buffer = malloc(action->byte_count);
+            if (io->buffer == NULL) {
+                runtime->failed = true;
+                return;
+            }
+        }
+        io->used = true;
+        io->request = action->request;
+        io->scs = connection;
+        io->length = action->byte_count;
+        io->peer = active_peer;
+        io->unit = unit;
+        memset(&job, 0, sizeof(job));
+        job.local_id = tape_io_local_id(runtime, io);
+        job.generation.channel = active_peer->vc_generation;
+        job.generation.connection = connection.generation;
+        job.generation.request = action->request.generation;
+        job.tape = unit->tape;
+        job.operation = action->type == MSCPD_TMSCP_ACTION_READ_TAPE
+            ? MSCPD_TAPE_JOB_READ_RECORD
+            : tape_worker_operation(action->tape_operation);
+        job.buffer = io->buffer;
+        job.length = io->length;
+        job.count = action->count;
+        if (mscpd_tape_worker_submit(unit->worker, &job)
+            != MSCPD_TAPE_WORKER_OK) {
+            release_tape_io(runtime, io);
+            runtime->failed = true;
+        }
+        return;
+    }
+    case MSCPD_TMSCP_ACTION_WRITE_TRANSFER: {
+        struct mscpd_scs_connection_info info;
+        struct mscpd_transfer_packet request;
+        uint32_t response_id;
+
+        unit = active_tape_unit_from_wire(runtime, action->unit);
+        io = allocate_tape_io(runtime);
+        if (unit == NULL || io == NULL || active_peer == NULL
+            || !connection_valid || !unit->writable
+            || !mscpd_scs_session_connection_info(active_peer->scs,
+                connection, &info)
+            || action->remote_connection != info.local_connection) {
+            runtime->failed = true;
+            return;
+        }
+        memset(io, 0, sizeof(*io));
+        io->buffer = malloc(action->byte_count);
+        if (io->buffer == NULL) {
+            runtime->failed = true;
+            return;
+        }
+        io->used = true;
+        io->receiving = true;
+        io->request = action->request;
+        io->scs = connection;
+        io->length = action->byte_count;
+        io->peer = active_peer;
+        io->unit = unit;
+        if (mscpd_transfer_buffer_register(active_peer->transfer,
+            connection.generation, io->buffer, io->length,
+            MSCPD_TRANSFER_BUFFER_WRITE, &io->buffer_handle)
+            != MSCPD_TRANSFER_OK) {
+            runtime->failed = true;
+            return;
+        }
+        io->buffer_registered = true;
+        response_id = UINT32_C(0xb0000000)
+            | ((action->request.generation & UINT32_C(0x00ffffff)) << 3U)
+            | action->request.slot;
+        if (mscpd_transfer_start_receive(active_peer->transfer,
+            connection.generation, info.local_connection, response_id,
+            io->buffer_handle, 0U, action->remote_buffer_name,
+            action->remote_buffer_offset, action->byte_count,
+            MSCPD_PPC_REQ_DAT0, runtime->now_ms, &io->transfer, &request)
+                != MSCPD_TRANSFER_OK
+            || !send_transfer_ppc(active_peer,
+                (struct mscpd_span){request.bytes, request.size}, true,
+                &io->waiting_sequence)) {
+            runtime->failed = true;
+            return;
+        }
+        io->transfer_started = true;
+        io->packet_waiting = true;
+        return;
+    }
+    case MSCPD_TMSCP_ACTION_WRITE_TAPE: {
+        struct mscpd_tape_job job;
+
+        io = tape_io_from_request(runtime, action->request);
+        unit = active_tape_unit_from_wire(runtime, action->unit);
+        if (io == NULL || unit == NULL || io->unit != unit || !unit->writable
+            || !io->receiving || io->transfer_started
+            || action->byte_count != io->length) {
+            runtime->failed = true;
+            return;
+        }
+        memset(&job, 0, sizeof(job));
+        job.local_id = tape_io_local_id(runtime, io);
+        job.generation.channel = io->peer->vc_generation;
+        job.generation.connection = io->scs.generation;
+        job.generation.request = io->request.generation;
+        job.tape = unit->tape;
+        job.operation = MSCPD_TAPE_JOB_WRITE_RECORD;
+        job.buffer = io->buffer;
+        job.length = io->length;
+        if (mscpd_tape_worker_submit(unit->worker, &job)
+            != MSCPD_TAPE_WORKER_OK) {
+            runtime->failed = true;
+        }
+        return;
+    }
+    case MSCPD_TMSCP_ACTION_READ_TRANSFER: {
+        struct mscpd_scs_connection_info info;
+        uint8_t final_message[MSCPD_SCS_WIRE_HARD_MAX];
+        size_t final_size = 0U;
+        uint32_t response_id;
+
+        io = tape_io_from_request(runtime, action->request);
+        if (io == NULL || io->unit == NULL || active_peer == NULL
+            || io->peer != active_peer || !connection_valid
+            || !mscpd_scs_session_connection_info(active_peer->scs,
+                connection, &info)
+            || action->remote_connection != info.local_connection
+            || action->byte_count == 0U || action->byte_count > io->length
+            || mscpd_scs_session_prepare_reply_application(active_peer->scs,
+                connection,
+                (struct mscpd_span){action->message, action->message_size},
+                runtime->now_ms,
+                (struct mscpd_mut_span){final_message, sizeof(final_message)},
+                &final_size) != MSCPD_SCS_SESSION_OK
+            || mscpd_transfer_buffer_register(active_peer->transfer,
+                connection.generation, io->buffer, action->byte_count,
+                MSCPD_TRANSFER_BUFFER_READ, &io->buffer_handle)
+                != MSCPD_TRANSFER_OK) {
+            runtime->failed = true;
+            return;
+        }
+        io->buffer_registered = true;
+        io->length = action->byte_count;
+        response_id = UINT32_C(0xc0000000)
+            | ((action->request.generation & UINT32_C(0x00ffffff)) << 3U)
+            | action->request.slot;
+        if (mscpd_transfer_start_send_with_message(active_peer->transfer,
+            connection.generation, info.local_connection, response_id,
+            io->buffer_handle, 0U, action->remote_buffer_name,
+            action->remote_buffer_offset, action->byte_count,
+            (struct mscpd_span){final_message, final_size}, runtime->now_ms,
+            &io->transfer) != MSCPD_TRANSFER_OK) {
+            runtime->failed = true;
+            return;
+        }
+        io->transfer_started = true;
+        if (!pump_all_transfers(active_peer)) {
+            runtime->failed = true;
+        }
+        return;
+    }
+    default:
+        runtime->failed = true;
+        return;
+    }
+}
+
+static void process_scs_action(
+    void *context,
+    const struct mscpd_scs_action *action
+)
+{
+    struct active_peer *active_peer = context;
+    struct active_runtime *runtime = active_peer->runtime;
+
+    (void)printf("time_ms=%" PRIu64 " layer=scs peer=%zu action=%u service=%u"
+        " local=%" PRIu32 " remote=%" PRIu32 " status=%s\n",
+        runtime->now_ms, active_peer->index, (unsigned int)action->type,
+        (unsigned int)action->service, action->local_connection,
+        action->remote_connection, mscpd_scs_session_status_name(action->status));
+    if (action->type == MSCPD_SCS_ACTION_SEND) {
+        if (!send_scs(active_peer, action->bytes)) {
+            runtime->failed = true;
+        }
+    } else if (action->type == MSCPD_SCS_ACTION_DIRECTORY_PRESENT) {
+        service_discovery_present(active_peer, action->service);
+    } else if (action->type == MSCPD_SCS_ACTION_CONNECTED) {
+        if (action->service == MSCPD_SCS_SERVICE_DIRECTORY) {
+            ++active_peer->scs_directory_connections;
+        } else if (action->service == MSCPD_SCS_SERVICE_MSCP_DISK) {
+            if (active_peer->current_mscp_connection_valid
+                && (active_peer->current_mscp_connection.slot != action->handle.slot
+                    || active_peer->current_mscp_connection.generation
+                        != action->handle.generation)) {
+                runtime->failed = true;
+                return;
+            }
+            ++active_peer->scs_disk_connections;
+            active_peer->current_mscp_connection = action->handle;
+            active_peer->current_mscp_connection_valid = true;
+            service_discovery_connected(active_peer, action->service);
+        } else if (action->service == MSCPD_SCS_SERVICE_TMSCP_TAPE) {
+            if (active_peer->current_tmscp_connection_valid
+                && (active_peer->current_tmscp_connection.slot
+                        != action->handle.slot
+                    || active_peer->current_tmscp_connection.generation
+                        != action->handle.generation)) {
+                runtime->failed = true;
+                return;
+            }
+            ++active_peer->scs_tape_connections;
+            active_peer->current_tmscp_connection = action->handle;
+            active_peer->current_tmscp_connection_valid = true;
+            service_discovery_connected(active_peer, action->service);
+        }
+    } else if (action->type == MSCPD_SCS_ACTION_APPLICATION) {
+        ++active_peer->scs_applications;
+        if (runtime->options.mscp_enabled
+            && action->service == MSCPD_SCS_SERVICE_MSCP_DISK) {
+            enum mscpd_mscp_target_status status;
+            uint8_t opcode = action->bytes.size > 8U
+                ? action->bytes.data[8] & UINT8_C(0x3f) : 0U;
+
+            ++active_peer->mscp_commands;
+            (void)printf("time_ms=%" PRIu64
+                " layer=mscp peer=%zu action=command opcode=%s bytes=%zu\n",
+                runtime->now_ms, active_peer->index,
+                mscpd_mscp_opcode_name(opcode),
+                action->bytes.size);
+            active_peer->current_mscp_connection = action->handle;
+            active_peer->current_mscp_connection_valid = true;
+            status = mscpd_mscp_target_receive_host(runtime->mscp,
+                active_peer->mscp_host, action->bytes,
+                process_mscp_action, runtime);
+            if (status != MSCPD_MSCP_TARGET_OK) {
+                runtime->failed = true;
+            }
+        } else if (runtime->options.tmscp_enabled
+            && action->service == MSCPD_SCS_SERVICE_TMSCP_TAPE) {
+            enum mscpd_tmscp_target_status status;
+            uint8_t opcode = action->bytes.size > 8U
+                ? action->bytes.data[8] & UINT8_C(0x3f) : 0U;
+
+            ++active_peer->tmscp_commands;
+            (void)printf("time_ms=%" PRIu64
+                " layer=tmscp peer=%zu action=command opcode=%s bytes=%zu\n",
+                runtime->now_ms, active_peer->index,
+                mscpd_tmscp_opcode_name(opcode), action->bytes.size);
+            active_peer->current_tmscp_connection = action->handle;
+            active_peer->current_tmscp_connection_valid = true;
+            status = mscpd_tmscp_target_receive(runtime->tmscp,
+                scs_system_identity(active_peer->remote_scs_system_id),
+                action->bytes, process_tmscp_action, runtime);
+            if (status != MSCPD_TMSCP_TARGET_OK) {
+                runtime->failed = true;
+            }
+        } else if (mscpd_scs_session_release_application(active_peer->scs,
+            action->handle, runtime->now_ms, process_scs_action, active_peer)
+            != MSCPD_SCS_SESSION_OK) {
+            runtime->failed = true;
+        }
+    } else if (action->type == MSCPD_SCS_ACTION_DISCONNECTED
+        && runtime->options.mscp_enabled
+        && action->service == MSCPD_SCS_SERVICE_MSCP_DISK) {
+        active_peer->current_mscp_connection_valid = false;
+        if (!detach_mscp_host(active_peer)) {
+            runtime->failed = true;
+        } else if (!runtime->shutting_down && peer_failures_are_local(runtime)
+            && !attach_mscp_host(active_peer)) {
+            runtime->failed = true;
+        } else if (!runtime->shutting_down
+            && !peer_failures_are_local(runtime)) {
+            /* the single-peer runtime remains fail-closed. */
+            runtime->failed = true;
+        }
+    } else if (action->type == MSCPD_SCS_ACTION_DISCONNECTED
+        && action->service == MSCPD_SCS_SERVICE_TMSCP_TAPE) {
+        enum mscpd_tmscp_target_status status =
+            mscpd_tmscp_target_host_detach(runtime->tmscp,
+                scs_system_identity(active_peer->remote_scs_system_id));
+
+        active_peer->current_tmscp_connection_valid = false;
+        if (status == MSCPD_TMSCP_TARGET_BUSY) {
+            (void)fprintf(stderr,
+                "time_ms=%" PRIu64 " layer=tmscp peer=%zu"
+                " action=host_detach outstanding=1 restart_required=1\n",
+                runtime->now_ms, active_peer->index);
+            runtime->failed = true;
+        } else if (status != MSCPD_TMSCP_TARGET_OK) {
+            runtime->failed = true;
+        }
+    } else if (action->type == MSCPD_SCS_ACTION_CLOSE_CHANNEL) {
+        request_peer_channel_close(active_peer);
+    }
+}
+
+static bool tick_peer_scs(struct active_peer *active_peer)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    enum mscpd_scs_session_status status = mscpd_scs_session_tick(
+        active_peer->scs, active_peer->vc_generation, runtime->now_ms,
+        process_scs_action, active_peer);
+
+    if (status != MSCPD_SCS_SESSION_OK
+        && !(peer_failures_are_local(runtime)
+            && status == MSCPD_SCS_SESSION_PROTOCOL
+            && active_peer->channel_close_requested)) {
+        runtime->failed = true;
+        return false;
+    }
+    return service_peer_channel_close(active_peer);
+}
+
+static bool receive_connection_generation(
+    const struct active_peer *active_peer,
+    struct mscpd_span payload,
+    uint32_t *generation
+)
+{
+    const struct active_runtime *runtime;
+    struct mscpd_scs_block_descriptor descriptor;
+    struct mscpd_wire_error error;
+    uint32_t selected = 0U;
+    bool found = false;
+    size_t index;
+
+    if (active_peer == NULL || generation == NULL
+        || mscpd_scs_decode_block_descriptor(payload, &descriptor, &error)
+            != MSCPD_WIRE_OK) {
+        return false;
+    }
+    runtime = active_peer->runtime;
+    for (index = 0U; index < ACTIVE_IO_SLOTS; ++index) {
+        const struct active_read *read = &runtime->reads[index];
+        struct mscpd_scs_connection_info info;
+
+        if (!read->used || read->peer != active_peer || !read->receiving
+            || !read->transfer_started) {
+            continue;
+        }
+        if (!mscpd_scs_session_connection_info(active_peer->scs,
+                read->scs, &info)
+            || info.service != MSCPD_SCS_SERVICE_MSCP_DISK) {
+            return false;
+        }
+        if (info.local_connection != descriptor.local_connection) {
+            continue;
+        }
+        if (found && selected != read->scs.generation) {
+            return false;
+        }
+        selected = read->scs.generation;
+        found = true;
+    }
+    for (index = 0U; index < MSCPD_TMSCP_TARGET_MAX_COMMANDS; ++index) {
+        const struct active_tape_io *io = &runtime->tape_ios[index];
+        struct mscpd_scs_connection_info info;
+
+        if (!io->used || io->peer != active_peer || !io->receiving
+            || !io->transfer_started) {
+            continue;
+        }
+        if (!mscpd_scs_session_connection_info(active_peer->scs,
+                io->scs, &info)
+            || info.service != MSCPD_SCS_SERVICE_TMSCP_TAPE) {
+            return false;
+        }
+        if (info.local_connection != descriptor.local_connection) {
+            continue;
+        }
+        if (found && selected != io->scs.generation) {
+            return false;
+        }
+        selected = io->scs.generation;
+        found = true;
+    }
+    if (found) {
+        *generation = selected;
+    }
+    return found;
+}
+
+static void process_ppc(struct active_peer *active_peer, struct mscpd_span bytes)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    struct mscpd_ppc_view ppc;
+    struct mscpd_wire_error error;
+
+    /* NISCA may emit several cached deliveries in one callback batch. After a
+     * peer-local SCS failure they must no longer modify state. */
+    if (runtime->failed) {
+        return;
+    }
+    if (peer_failures_are_local(runtime)
+        && (active_peer->channel_close_requested
+            || mscpd_nisca_peer_channel_state(active_peer->peer)
+                == MSCPD_NISCA_CHANNEL_CLOSED)) {
+        return;
+    }
+    if (mscpd_ppc_decode(bytes, &ppc, &error) != MSCPD_WIRE_OK) {
+        request_peer_channel_close(active_peer);
+        return;
+    }
+    if (ppc.opcode == MSCPD_PPC_SNT_SEQ) {
+        enum mscpd_scs_session_status status;
+
+        if ((!runtime->options.scs_probe && !runtime->options.mscp_enabled
+                && !runtime->options.tmscp_enabled)
+            || !active_peer->ppd_opened) {
+            request_peer_channel_close(active_peer);
+            return;
+        }
+        status = mscpd_scs_session_receive(active_peer->scs,
+            active_peer->vc_generation, ppc.payload, runtime->now_ms,
+            process_scs_action, active_peer);
+        if (status != MSCPD_SCS_SESSION_OK) {
+            request_peer_channel_close(active_peer);
+        }
+        return;
+    }
+    if ((runtime->options.mscp_writable || runtime->options.tmscp_writable)
+        && (ppc.opcode == MSCPD_PPC_RET_DAT || ppc.opcode == MSCPD_PPC_RET_DAT_LP)) {
+        struct mscpd_transfer_completion completion;
+        uint32_t connection_generation;
+        bool duplicate;
+
+        if (!active_peer->ppd_opened
+            || !receive_connection_generation(active_peer, ppc.payload,
+                &connection_generation)
+            || mscpd_transfer_receive_segment(active_peer->transfer,
+                connection_generation, ppc.opcode,
+                ppc.payload, runtime->now_ms, &duplicate, &completion)
+                != MSCPD_TRANSFER_OK) {
+            request_peer_channel_close(active_peer);
+            return;
+        }
+        if (ppc.opcode == MSCPD_PPC_RET_DAT_LP && !duplicate) {
+            struct active_read *read = read_from_transfer(active_peer,
+                completion.transfer);
+
+            if (read != NULL && read->receiving) {
+                finish_transfer(runtime, read,
+                    completion.status == MSCPD_TRANSFER_COMPLETE
+                        && completion.transferred == read->length);
+                return;
+            }
+            {
+                struct active_tape_io *io = tape_io_from_transfer(active_peer,
+                    completion.transfer);
+
+                if (io != NULL && io->receiving) {
+                    finish_tape_transfer(runtime, io,
+                        completion.status == MSCPD_TRANSFER_COMPLETE
+                            && completion.transferred == io->length);
+                    return;
+                }
+                request_peer_channel_close(active_peer);
+                return;
+            }
+        }
+        return;
+    }
+    if (ppc.opcode != MSCPD_PPC_SNT_DG) {
+        ++active_peer->application_packets_ignored;
+        (void)printf("time_ms=%" PRIu64
+            " layer=ppd action=hold_without_sysap ppc=%s\n",
+            runtime->now_ms, mscpd_ppc_opcode_name(ppc.opcode));
+        return;
+    }
+    if (ppc.payload.size == 4U) {
+        if (mscpd_ppd_decode_ack(ppc.payload, &error) != MSCPD_WIRE_OK) {
+            request_peer_channel_close(active_peer);
+            return;
+        }
+        active_peer->ppd_ack_received = true;
+        (void)printf("time_ms=%" PRIu64 " layer=ppd action=receive type=ACK\n",
+            runtime->now_ms);
+    } else {
+        struct mscpd_ppd_start value;
+
+        if (mscpd_ppd_decode_start(ppc.payload, &value, &error) != MSCPD_WIRE_OK
+            || !ppd_identity_accept(active_peer, &value)) {
+            request_peer_channel_close(active_peer);
+            return;
+        }
+        if (value.type == MSCPD_PPD_START) {
+            active_peer->ppd_start_received = true;
+            (void)printf("time_ms=%" PRIu64
+                " layer=ppd action=receive type=START\n", runtime->now_ms);
+            if (!send_ppd(active_peer, MSCPD_PPD_STACK)) {
+                runtime->failed = true;
+            }
+        } else {
+            active_peer->ppd_stack_received = true;
+            (void)printf("time_ms=%" PRIu64
+                " layer=ppd action=receive type=STACK\n", runtime->now_ms);
+            if (!send_ppd(active_peer, MSCPD_PPD_ACK)) {
+                runtime->failed = true;
+            }
+        }
+    }
+    update_ppd_open(active_peer);
+}
+
+static void process_action(void *context, const struct mscpd_nisca_action *action)
+{
+    struct active_peer *active_peer = context;
+    struct active_runtime *runtime = active_peer->runtime;
+
+    (void)printf("time_ms=%" PRIu64 " layer=nisca peer=%zu"
+        " channel_generation=%" PRIu32
+        " vc_generation=%" PRIu32 " action=%s",
+        runtime->now_ms, active_peer->index, action->channel_generation,
+        action->vc_generation,
+        mscpd_nisca_action_name(action->type));
+    if (action->type == MSCPD_NISCA_ACTION_DROP
+        || action->type == MSCPD_NISCA_ACTION_CHANNEL_CLOSED) {
+        (void)printf(" reason=%s", mscpd_nisca_drop_reason_name(action->reason));
+    }
+    if (action->type == MSCPD_NISCA_ACTION_SEND_CC) {
+        (void)printf(" type=%s", mscpd_cc_type_name(action->cc_type));
+    }
+    (void)printf("\n");
+    if (action->type == MSCPD_NISCA_ACTION_SEND_CC) {
+        if (!send_cc(active_peer, action->cc_type, false)) {
+            runtime->failed = true;
+        }
+    } else if (action->type == MSCPD_NISCA_ACTION_CHANNEL_OPENED) {
+        active_peer->channel_close_requested = false;
+        active_peer->channel_opened = true;
+        active_peer->vc_generation = action->vc_generation;
+        if (active_peer->scs_identity_known && !attach_mscp_host(active_peer)) {
+            runtime->failed = true;
+            return;
+        }
+        if ((runtime->options.scs_probe || runtime->options.mscp_enabled
+                || runtime->options.tmscp_enabled)
+            && !send_ppd(active_peer, MSCPD_PPD_START)) {
+            runtime->failed = true;
+        }
+    } else if (action->type == MSCPD_NISCA_ACTION_SEND_ACK) {
+        if (!send_tr(active_peer, (struct mscpd_span){NULL, 0U},
+            ACTIVE_TR_ACK_EXT, action->sequence, 0U,
+            mscpd_nisca_peer_receive_last_accepted(active_peer->peer), "ACK")) {
+            runtime->failed = true;
+        }
+    } else if (action->type == MSCPD_NISCA_ACTION_TRANSMIT_ACKED) {
+        if (data_transfer_enabled(runtime)) {
+            process_transfer_ack(active_peer, action->sequence);
+        }
+    } else if (action->type == MSCPD_NISCA_ACTION_DELIVER_PPC) {
+        process_ppc(active_peer, action->bytes);
+    } else if (action->type == MSCPD_NISCA_ACTION_RETRANSMIT) {
+        struct mscpd_nisca_envelope envelope;
+        struct mscpd_nisca_tr15 tr;
+        struct mscpd_wire_error error;
+
+        /* A retransmission preserves SEQ/PPC, refreshes ACK, and sets
+         * RSVP|REXMT|ACK. The frame is already cached and its SCS credit was charged. */
+        if (mscpd_nisca_decode_envelope(action->bytes, &envelope, &error)
+                != MSCPD_WIRE_OK
+            || envelope.body_kind != MSCPD_NISCA_BODY_TR
+            || mscpd_nisca_decode_tr15(envelope.body, &tr, &error) != MSCPD_WIRE_OK
+            || tr.message_sequence != action->sequence
+            || !send_tr(active_peer, tr.ppc,
+                (uint8_t)(tr.flags | ACTIVE_TR_RETRANSMIT_FLAGS),
+                mscpd_nisca_peer_receive_acknowledgement(active_peer->peer),
+                action->sequence,
+                mscpd_nisca_peer_receive_last_accepted(active_peer->peer),
+                "RETRANSMIT")) {
+            runtime->failed = true;
+        }
+    } else if (action->type == MSCPD_NISCA_ACTION_CHANNEL_CLOSED) {
+        active_peer->channel_close_requested = false;
+        active_peer->service_discovery_pending = 0U;
+        active_peer->service_discovery_deadline_ms = 0U;
+        if (runtime->options.scs_probe || runtime->options.mscp_enabled
+            || runtime->options.tmscp_enabled) {
+            mscpd_scs_session_channel_closed(active_peer->scs,
+                active_peer->vc_generation, process_scs_action, active_peer);
+        }
+        active_peer->channel_opened = false;
+        active_peer->ppd_start_received = false;
+        active_peer->ppd_stack_received = false;
+        active_peer->ppd_ack_received = false;
+        active_peer->ppd_opened = false;
+        active_peer->current_mscp_connection_valid = false;
+        active_peer->current_tmscp_connection_valid = false;
+        if (!runtime->shutting_down && !peer_failures_are_local(runtime)) {
+            runtime->failed = true;
+        }
+    }
+}
+
+static bool initialise_transport(
+    struct active_peer *active_peer,
+    const uint8_t remote_ethernet[6],
+    const uint8_t remote_system_id[6]
+)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    uint8_t random[8];
+    uint16_t channel_sequence;
+
+    if (!random_bytes(random, sizeof(random))) {
+        (void)fprintf(stderr, "Random source unavailable\n");
+        return false;
+    }
+    channel_sequence = (uint16_t)((uint16_t)random[0]
+        | (uint16_t)((uint16_t)random[1] << 8U));
+    if (channel_sequence == 0U) {
+        channel_sequence = 1U;
+    }
+    memset(&active_peer->transport_config, 0,
+        sizeof(active_peer->transport_config));
+    active_peer->transport_config.group = runtime->options.group;
+    memcpy(active_peer->transport_config.local_ethernet,
+        runtime->options.local_ethernet, 6U);
+    memcpy(active_peer->transport_config.remote_ethernet,
+        remote_ethernet, 6U);
+    memcpy(active_peer->transport_config.local_system_id,
+        runtime->options.local_system_id, 6U);
+    memcpy(active_peer->transport_config.remote_system_id,
+        remote_system_id, 6U);
+    active_peer->transport_config.authorization_required = true;
+    memcpy(active_peer->transport_config.authorization,
+        runtime->authorization, 8U);
+    active_peer->transport_config.local_channel_sequence = channel_sequence;
+    active_peer->transport_config.initial_transmit_sequence =
+        1U;
+    active_peer->transport_config.initial_receive_sequence = 1U;
+    active_peer->transport_config.receive_cache = 31U;
+    active_peer->transport_config.transmit_cache = 31U;
+    active_peer->transport_config.maximum_retransmits = 30U;
+    active_peer->transport_config.hello_delay_ms =
+        ((uint32_t)random[6] | (uint32_t)random[7] << 8U) % 1000U + 1U;
+    active_peer->transport_config.handshake_timeout_ms = 5000U;
+    active_peer->transport_config.listen_timeout_ms = 8000U;
+    active_peer->transport_config.delayed_ack_ms = 100U;
+    active_peer->transport_config.retransmit_initial_ms = 2000U;
+    active_peer->transport_config.retransmit_maximum_ms = 3000U;
+    active_peer->transport_config.maximum_frame_bytes = ACTIVE_FRAME_BYTES;
+    active_peer->ppd_incarnation = (uint64_t)random[0]
+        | (uint64_t)random[1] << 8U | (uint64_t)random[2] << 16U
+        | (uint64_t)random[3] << 24U | (uint64_t)random[4] << 32U
+        | (uint64_t)random[5] << 40U | (uint64_t)random[6] << 48U
+        | (uint64_t)random[7] << 56U;
+    if (active_peer->ppd_incarnation == 0U) {
+        active_peer->ppd_incarnation = 1U;
+    }
+    memset(random, 0, sizeof(random));
+    if (!mscpd_nisca_config_valid(&active_peer->transport_config)) {
+        (void)fprintf(stderr, "Generated transport configuration invalid\n");
+        return false;
+    }
+    if (mscpd_nisca_peer_create(&active_peer->transport_config,
+        &active_peer->peer)
+        != MSCPD_NISCA_OK) {
+        (void)fprintf(stderr, "Transport peer allocation failed\n");
+        return false;
+    }
+    return true;
+}
+
+static bool initialise_transfer_runtime(struct active_runtime *runtime)
+{
+    size_t index;
+
+    for (index = 0U; index < runtime->peer_count; ++index) {
+        struct mscpd_transfer_config config = mscpd_transfer_target_ro_config();
+
+        if (mscpd_transfer_engine_create(&config,
+            &runtime->peers[index].transfer) != MSCPD_TRANSFER_OK) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void destroy_transfer_runtime(struct active_runtime *runtime)
+{
+    size_t index;
+
+    for (index = 0U; index < runtime->peer_count; ++index) {
+        mscpd_transfer_engine_destroy(runtime->peers[index].transfer);
+        runtime->peers[index].transfer = NULL;
+    }
+}
+
+static void destroy_mscp_runtime(struct active_runtime *runtime)
+{
+    size_t index;
+
+    for (index = 0U; index < runtime->unit_count; ++index) {
+        struct active_unit *unit = &runtime->units[index];
+
+        if (unit->worker != NULL) {
+            struct mscpd_storage_completion completion;
+            enum mscpd_storage_worker_status status;
+            int saved_error = 0;
+
+            status = mscpd_storage_worker_stop(unit->worker, &saved_error);
+            if (status == MSCPD_STORAGE_WORKER_OK) {
+                do {
+                    status = mscpd_storage_worker_take_completion(
+                        unit->worker, &completion);
+                } while (status == MSCPD_STORAGE_WORKER_OK);
+            }
+            if (status != MSCPD_STORAGE_WORKER_STOPPED
+                || mscpd_storage_worker_destroy(&unit->worker)
+                    != MSCPD_STORAGE_WORKER_OK) {
+                (void)fprintf(stderr,
+                    "Unit %u worker cleanup failed: %d\n",
+                    (unsigned int)unit->unit_number, saved_error);
+                runtime->failed = true;
+            }
+        }
+    }
+    for (index = 0U; index < ACTIVE_IO_SLOTS; ++index) {
+        if (runtime->reads[index].used) {
+            release_read(runtime, &runtime->reads[index]);
+        }
+    }
+    mscpd_mscp_target_destroy(runtime->mscp);
+    runtime->mscp = NULL;
+    for (index = 0U; index < runtime->unit_count; ++index) {
+        if (runtime->units[index].storage != NULL
+            && runtime->units[index].worker == NULL) {
+            (void)mscpd_storage_close(&runtime->units[index].storage);
+        }
+    }
+    runtime->unit_count = 0U;
+}
+
+static bool initialise_mscp_runtime(struct active_runtime *runtime)
+{
+    struct mscpd_mscp_target_config target_config =
+        mscpd_mscp_target_config_init(runtime->options.local_scs_system_id,
+            runtime->options.allocation_class);
+    int saved_error = 0;
+
+    for (size_t index = 0U; index < runtime->options.unit_count; ++index) {
+        const struct active_unit_option *option = &runtime->options.units[index];
+        struct active_unit *unit = &runtime->units[index];
+        const struct mscpd_storage_config config = {
+            .type = option->backend_type,
+            .path = option->path,
+            .mode = option->writable ? MSCPD_STORAGE_READ_WRITE
+                : MSCPD_STORAGE_READ_ONLY,
+            .block_size = MSCPD_STORAGE_BLOCK_SIZE
+        };
+        struct mscpd_storage_result result = mscpd_storage_open_config(
+            &config, &unit->storage);
+
+        if (result.status != MSCPD_STORAGE_OK) {
+            (void)fprintf(stderr, "Unit %u backend rejected: %s\n",
+                (unsigned int)option->unit_number,
+                mscpd_storage_status_name(result.status));
+            destroy_mscp_runtime(runtime);
+            return false;
+        }
+        runtime->unit_count = index + 1U;
+        unit->unit_number = option->unit_number;
+        unit->writable = option->writable;
+        if (mscpd_storage_info(unit->storage, &unit->info).status
+                != MSCPD_STORAGE_OK
+            || !mscpd_mscp_target_config_add_unit_with_media(&target_config,
+                unit->unit_number, unit->info.maximum_lbn, unit->writable,
+                unit->info.media_type == MSCPD_STORAGE_MEDIA_REMOVABLE)) {
+            (void)fprintf(stderr, "Unit %u configuration rejected\n",
+                (unsigned int)unit->unit_number);
+            destroy_mscp_runtime(runtime);
+            return false;
+        }
+        for (size_t previous = 0U; previous < index; ++previous) {
+            if (mscpd_storage_same_identity(
+                    &runtime->units[previous].info, &unit->info)) {
+                (void)fprintf(stderr, "Unit %u duplicates another backend\n",
+                    (unsigned int)unit->unit_number);
+                destroy_mscp_runtime(runtime);
+                return false;
+            }
+        }
+    }
+    target_config.maximum_hosts = (uint8_t)runtime->peer_limit;
+    if (mscpd_mscp_target_create(&target_config, &runtime->mscp)
+        != MSCPD_MSCP_TARGET_OK) {
+        destroy_mscp_runtime(runtime);
+        return false;
+    }
+    for (size_t index = 0U; index < runtime->peer_count; ++index) {
+        if (!attach_mscp_host(&runtime->peers[index])) {
+            (void)fprintf(stderr, "MSCP peer initialization rejected\n");
+            destroy_mscp_runtime(runtime);
+            return false;
+        }
+    }
+    for (size_t index = 0U; index < runtime->unit_count; ++index) {
+        struct active_unit *unit = &runtime->units[index];
+
+        if (mscpd_storage_worker_start(unit->storage,
+                MSCPD_STORAGE_WORKER_MAX_JOBS, &unit->worker,
+                &saved_error) != MSCPD_STORAGE_WORKER_OK) {
+            (void)fprintf(stderr,
+                "Unit %u worker initialization rejected: %d\n",
+                (unsigned int)unit->unit_number, saved_error);
+            destroy_mscp_runtime(runtime);
+            return false;
+        }
+    }
+    for (size_t index = 0U; index < runtime->unit_count; ++index) {
+        const struct active_unit *unit = &runtime->units[index];
+
+        (void)printf("layer=storage backend=%s media_type=%s mode=%s"
+            " action=open blocks=%" PRIu64
+            " maximum_lbn=%" PRIu32 " unit=$%u$DUA%u media=DUX00"
+            " capabilities=0x%08" PRIx32
+            " lane=per-backend queue_capacity=%u\n",
+            mscpd_storage_backend_type_name(unit->info.type),
+            mscpd_storage_media_type_name(unit->info.media_type),
+            unit->writable ? "write-sync" : "read-only",
+            unit->info.block_count, unit->info.maximum_lbn,
+            (unsigned int)runtime->options.allocation_class,
+            (unsigned int)unit->unit_number,
+            unit->info.capabilities,
+            (unsigned int)MSCPD_STORAGE_WORKER_MAX_JOBS);
+    }
+    return true;
+}
+
+static void destroy_tmscp_runtime(struct active_runtime *runtime)
+{
+    size_t index;
+
+    for (index = 0U; index < runtime->tape_count; ++index) {
+        struct active_tape_unit *unit = &runtime->tapes[index];
+
+        if (unit->worker != NULL) {
+            struct mscpd_tape_completion completion;
+            enum mscpd_tape_worker_status status;
+            int saved_error = 0;
+
+            status = mscpd_tape_worker_stop(unit->worker, &saved_error);
+            if (status == MSCPD_TAPE_WORKER_OK) {
+                do {
+                    status = mscpd_tape_worker_take_completion(
+                        unit->worker, &completion);
+                } while (status == MSCPD_TAPE_WORKER_OK);
+            }
+            if (status != MSCPD_TAPE_WORKER_STOPPED
+                || mscpd_tape_worker_destroy(&unit->worker)
+                    != MSCPD_TAPE_WORKER_OK) {
+                (void)fprintf(stderr,
+                    "Tape unit %u worker cleanup failed: %d\n",
+                    (unsigned int)unit->unit_number, saved_error);
+                runtime->failed = true;
+            }
+        }
+    }
+    for (index = 0U; index < MSCPD_TMSCP_TARGET_MAX_COMMANDS; ++index) {
+        if (runtime->tape_ios[index].used) {
+            release_tape_io(runtime, &runtime->tape_ios[index]);
+        }
+    }
+    mscpd_tmscp_target_destroy(runtime->tmscp);
+    runtime->tmscp = NULL;
+    for (index = 0U; index < runtime->tape_count; ++index) {
+        if (runtime->tapes[index].tape != NULL
+            && mscpd_tape_close(&runtime->tapes[index].tape).status
+                != MSCPD_TAPE_OK) {
+            runtime->failed = true;
+        }
+    }
+    runtime->tape_count = 0U;
+}
+
+static bool initialise_tmscp_runtime(struct active_runtime *runtime)
+{
+    struct mscpd_tmscp_target_config target_config =
+        mscpd_tmscp_target_config_init(runtime->options.local_scs_system_id,
+            runtime->options.allocation_class);
+    size_t index;
+    int saved_error = 0;
+
+    for (index = 0U; index < runtime->options.tape_count; ++index) {
+        const struct active_tape_option *option = &runtime->options.tapes[index];
+        struct active_tape_unit *unit = &runtime->tapes[index];
+        const struct mscpd_tape_config config = {
+            .path = option->path,
+            .mode = option->writable
+                ? MSCPD_TAPE_READ_WRITE : MSCPD_TAPE_READ_ONLY
+        };
+        struct mscpd_tape_result result = mscpd_tape_open(&config, &unit->tape);
+
+        if (result.status != MSCPD_TAPE_OK) {
+            (void)fprintf(stderr, "Tape unit %u backend rejected: %s\n",
+                (unsigned int)option->unit_number,
+                mscpd_tape_status_name(result.status));
+            destroy_tmscp_runtime(runtime);
+            return false;
+        }
+        runtime->tape_count = index + 1U;
+        unit->unit_number = option->unit_number;
+        unit->writable = option->writable;
+        result = mscpd_tape_probe(unit->tape, &unit->info);
+        if ((result.status != MSCPD_TAPE_OK
+                && result.status != MSCPD_TAPE_NO_MEDIA)
+            || !mscpd_tmscp_target_config_add_unit(&target_config,
+                unit->unit_number, unit->writable,
+                result.status == MSCPD_TAPE_OK && unit->info.media_present,
+                unit->info.write_protected)) {
+            (void)fprintf(stderr, "Tape unit %u configuration rejected: %s\n",
+                (unsigned int)unit->unit_number,
+                mscpd_tape_status_name(result.status));
+            destroy_tmscp_runtime(runtime);
+            return false;
+        }
+        for (size_t previous = 0U; previous < index; ++previous) {
+            if (runtime->tapes[previous].info.device == unit->info.device) {
+                (void)fprintf(stderr,
+                    "Tape unit %u duplicates another backend\n",
+                    (unsigned int)unit->unit_number);
+                destroy_tmscp_runtime(runtime);
+                return false;
+            }
+        }
+    }
+    if (mscpd_tmscp_target_create(&target_config, &runtime->tmscp)
+        != MSCPD_TMSCP_TARGET_OK) {
+        destroy_tmscp_runtime(runtime);
+        return false;
+    }
+    for (index = 0U; index < runtime->tape_count; ++index) {
+        struct active_tape_unit *unit = &runtime->tapes[index];
+
+        if (mscpd_tape_worker_start(unit->tape,
+            MSCPD_TAPE_WORKER_MAX_JOBS, &unit->worker, &saved_error)
+            != MSCPD_TAPE_WORKER_OK) {
+            (void)fprintf(stderr,
+                "Tape unit %u worker initialization rejected: %d\n",
+                (unsigned int)unit->unit_number, saved_error);
+            destroy_tmscp_runtime(runtime);
+            return false;
+        }
+    }
+    for (index = 0U; index < runtime->tape_count; ++index) {
+        const struct active_tape_unit *unit = &runtime->tapes[index];
+
+        (void)printf("layer=tape backend=tape-device mode=%s action=open"
+            " unit=$%u$MUA%u media_present=%u write_protected=%u"
+            " device=%" PRIu64 " lane=per-backend queue_capacity=%u\n",
+            unit->writable ? "read-write" : "read-only",
+            (unsigned int)runtime->options.allocation_class,
+            (unsigned int)unit->unit_number,
+            unit->info.media_present ? 1U : 0U,
+            unit->info.write_protected ? 1U : 0U,
+            unit->info.device,
+            (unsigned int)MSCPD_TAPE_WORKER_MAX_JOBS);
+    }
+    return true;
+}
+
+static void system_id_bytes(uint32_t low, uint16_t high, uint8_t output[6])
+{
+    output[0] = (uint8_t)low;
+    output[1] = (uint8_t)(low >> 8U);
+    output[2] = (uint8_t)(low >> 16U);
+    output[3] = (uint8_t)(low >> 24U);
+    output[4] = (uint8_t)high;
+    output[5] = (uint8_t)(high >> 8U);
+}
+
+static bool address_is_zero(const uint8_t value[6])
+{
+    static const uint8_t zero[6];
+
+    return memcmp(value, zero, sizeof(zero)) == 0;
+}
+
+static bool discovery_destination_valid(
+    const struct active_runtime *runtime,
+    const struct mscpd_nisca_envelope *envelope
+)
+{
+    uint8_t group_address[6];
+    uint8_t destination_system[6];
+
+    system_id_bytes(envelope->dx.destination_low,
+        envelope->dx.destination_high, destination_system);
+    mscpd_nisca_group_address(runtime->options.group, group_address);
+    return (memcmp(envelope->destination_mac, group_address, 6U) == 0
+            && memcmp(destination_system, group_address, 6U) == 0)
+        || (memcmp(envelope->destination_mac,
+                runtime->options.local_ethernet, 6U) == 0
+            && memcmp(destination_system,
+                runtime->options.local_system_id, 6U) == 0);
+}
+
+static struct active_peer *discover_peer(
+    struct active_runtime *runtime,
+    const struct mscpd_nisca_envelope *envelope
+)
+{
+    struct mscpd_nisca_cc15 cc;
+    struct mscpd_wire_error error;
+    struct mscpd_scs_session_config scs_config;
+    struct mscpd_transfer_config transfer_config;
+    struct active_peer *active_peer;
+    uint8_t remote_system_id[6];
+    size_t index;
+
+    if (!runtime->options.discover_peers
+        || envelope->dx.group != runtime->options.group
+        || envelope->body_kind != MSCPD_NISCA_BODY_CC
+        || !discovery_destination_valid(runtime, envelope)
+        || address_is_zero(envelope->source_mac)
+        || (envelope->source_mac[0] & UINT8_C(1)) != 0U
+        || memcmp(envelope->source_mac, runtime->options.local_ethernet, 6U) == 0
+        || mscpd_nisca_decode_cc15(envelope->body, &cc, &error) != MSCPD_WIRE_OK
+        || (cc.type != MSCPD_CC_HELLO && cc.type != MSCPD_CC_START)
+        || cc.major != 1U || (cc.minor != 5U && cc.minor != 6U)
+        || cc.eco != 0U) {
+        return NULL;
+    }
+    system_id_bytes(envelope->dx.source_low, envelope->dx.source_high,
+        remote_system_id);
+    if (address_is_zero(remote_system_id)
+        || memcmp(remote_system_id, runtime->options.local_system_id, 6U) == 0
+        || runtime->peer_count >= runtime->peer_limit) {
+        return NULL;
+    }
+    for (index = 0U; index < runtime->peer_count; ++index) {
+        const struct active_peer *other = &runtime->peers[index];
+
+        if (memcmp(other->transport_config.remote_ethernet,
+                envelope->source_mac, 6U) == 0
+            || memcmp(other->transport_config.remote_system_id,
+                remote_system_id, 6U) == 0) {
+            return NULL;
+        }
+    }
+    if (mscpd_packet_allow_remote(runtime->packet, envelope->source_mac)
+        != MSCPD_PACKET_OK) {
+        return NULL;
+    }
+    active_peer = &runtime->peers[runtime->peer_count];
+    memset(active_peer, 0, sizeof(*active_peer));
+    active_peer->runtime = runtime;
+    active_peer->index = runtime->peer_count;
+    active_peer->used = true;
+    if (!initialise_transport(active_peer, envelope->source_mac,
+            remote_system_id)) {
+        active_peer->used = false;
+        runtime->failed = true;
+        return NULL;
+    }
+    scs_config = mscpd_scs_target_ro_config(runtime->options.local_scs_system_id);
+    if (!runtime->options.mscp_enabled
+        && (runtime->options.tmscp_probe || runtime->options.tmscp_enabled)
+        && !mscpd_scs_session_config_disable_disk(&scs_config)) {
+        mscpd_nisca_peer_destroy(active_peer->peer);
+        active_peer->peer = NULL;
+        active_peer->used = false;
+        runtime->failed = true;
+        return NULL;
+    }
+    if ((runtime->options.tmscp_probe || runtime->options.tmscp_enabled)
+        && !mscpd_scs_session_config_enable_tape(&scs_config)) {
+        mscpd_nisca_peer_destroy(active_peer->peer);
+        active_peer->peer = NULL;
+        active_peer->used = false;
+        runtime->failed = true;
+        return NULL;
+    }
+    if (mscpd_scs_session_create(&scs_config, &active_peer->scs)
+        != MSCPD_SCS_SESSION_OK) {
+        mscpd_nisca_peer_destroy(active_peer->peer);
+        active_peer->peer = NULL;
+        active_peer->used = false;
+        runtime->failed = true;
+        return NULL;
+    }
+    transfer_config = mscpd_transfer_target_ro_config();
+    if ((runtime->options.mscp_enabled || runtime->options.tmscp_enabled)
+        && mscpd_transfer_engine_create(&transfer_config,
+            &active_peer->transfer) != MSCPD_TRANSFER_OK) {
+        mscpd_scs_session_destroy(active_peer->scs);
+        active_peer->scs = NULL;
+        mscpd_nisca_peer_destroy(active_peer->peer);
+        active_peer->peer = NULL;
+        active_peer->used = false;
+        runtime->failed = true;
+        return NULL;
+    }
+    ++runtime->peer_count;
+    (void)printf("time_ms=%" PRIu64
+        " layer=nisca action=peer_discovered peer=%zu active_peers=%zu"
+        " peer_limit=%zu\n",
+        runtime->now_ms, active_peer->index, runtime->peer_count,
+        runtime->peer_limit);
+    return active_peer;
+}
+
+static bool dynamic_link_update_allowed(
+    const struct active_runtime *runtime,
+    const struct active_peer *active_peer,
+    const struct mscpd_nisca_envelope *envelope
+)
+{
+    struct mscpd_nisca_cc15 cc;
+    struct mscpd_wire_error error;
+
+    if (!runtime->options.discover_peers
+        || envelope->body_kind != MSCPD_NISCA_BODY_CC
+        || !discovery_destination_valid(runtime, envelope)
+        || address_is_zero(envelope->source_mac)
+        || (envelope->source_mac[0] & UINT8_C(1)) != 0U
+        || memcmp(envelope->source_mac, runtime->options.local_ethernet, 6U) == 0
+        || mscpd_nisca_decode_cc15(envelope->body, &cc, &error) != MSCPD_WIRE_OK
+        || cc.major != 1U || (cc.minor != 5U && cc.minor != 6U)
+        || cc.eco != 0U) {
+        return false;
+    }
+    if (cc.type == MSCPD_CC_HELLO) {
+        /* OpenVMS may begin boot with the adapter's hardware address and then
+         * switch the Ethernet source to its NI address. Its HELLO retains the
+         * hardware address in LAN_ADDRESS, linking the two L2 locators to the
+         * already discovered DX system identity. */
+        return memcmp(cc.lan_address,
+            active_peer->transport_config.remote_ethernet, 6U) == 0;
+    }
+    return (cc.type == MSCPD_CC_START || cc.type == MSCPD_CC_VERF)
+        && (cc.flags & MSCPD_NISCA_CC_FLAG_AUTHORIZE) != 0U
+        && memcmp(cc.authorization, runtime->authorization,
+            sizeof(runtime->authorization)) == 0;
+}
+
+static bool update_dynamic_link_address(
+    struct active_runtime *runtime,
+    struct active_peer *active_peer,
+    const struct mscpd_nisca_envelope *envelope
+)
+{
+    uint8_t previous[6];
+    bool restart_channel;
+    size_t index;
+
+    if (memcmp(envelope->source_mac,
+            active_peer->transport_config.remote_ethernet, 6U) == 0) {
+        return true;
+    }
+    if (!dynamic_link_update_allowed(runtime, active_peer, envelope)) {
+        return false;
+    }
+    for (index = 0U; index < runtime->peer_count; ++index) {
+        if (&runtime->peers[index] != active_peer
+            && memcmp(runtime->peers[index].transport_config.remote_ethernet,
+                envelope->source_mac, 6U) == 0) {
+            return false;
+        }
+    }
+    memcpy(previous, active_peer->transport_config.remote_ethernet,
+        sizeof(previous));
+    restart_channel = mscpd_nisca_peer_channel_state(active_peer->peer)
+        != MSCPD_NISCA_CHANNEL_CLOSED;
+    if (mscpd_packet_rebind_remote(runtime->packet, previous,
+            envelope->source_mac) != MSCPD_PACKET_OK) {
+        return false;
+    }
+    if (!mscpd_nisca_peer_rebind_remote_ethernet(active_peer->peer,
+            envelope->source_mac)) {
+        (void)mscpd_packet_rebind_remote(runtime->packet,
+            envelope->source_mac, previous);
+        return false;
+    }
+    memcpy(active_peer->transport_config.remote_ethernet,
+        envelope->source_mac, 6U);
+    ++active_peer->link_address_updates;
+    if (restart_channel) {
+        ++active_peer->link_address_restarts;
+        if (mscpd_nisca_peer_close(active_peer->peer,
+                process_action, active_peer) != MSCPD_NISCA_OK) {
+            runtime->failed = true;
+            return false;
+        }
+    }
+    (void)printf("time_ms=%" PRIu64
+        " layer=nisca action=link_address_updated peer=%zu count=%" PRIu64
+        " channel_restarted=%u restart_count=%" PRIu64 "\n",
+        runtime->now_ms, active_peer->index,
+        active_peer->link_address_updates, restart_channel ? 1U : 0U,
+        active_peer->link_address_restarts);
+    return true;
+}
+
+static struct active_peer *route_frame(
+    struct active_runtime *runtime,
+    struct mscpd_span frame
+)
+{
+    struct mscpd_nisca_envelope envelope;
+    struct mscpd_wire_error error;
+    size_t index;
+
+    if (mscpd_nisca_decode_envelope(frame, &envelope, &error) == MSCPD_WIRE_OK) {
+        for (index = 0U; index < runtime->peer_count; ++index) {
+            const uint8_t *system_id =
+                runtime->peers[index].transport_config.remote_system_id;
+
+            if (envelope.dx.source_low == id_low(system_id)
+                && envelope.dx.source_high == id_high(system_id)) {
+                (void)update_dynamic_link_address(runtime,
+                    &runtime->peers[index], &envelope);
+                return &runtime->peers[index];
+            }
+        }
+        if (runtime->options.discover_peers) {
+            return discover_peer(runtime, &envelope);
+        }
+    }
+    /* A malformed frame is still routed to a known MAC so its transport
+     * context records the exact drop reason. A malformed frame from an
+     * unknown source never creates a dynamic peer slot. */
+    if (frame.data != NULL && frame.size >= MSCPD_ETHERNET_HEADER_SIZE) {
+        for (index = 0U; index < runtime->peer_count; ++index) {
+            if (memcmp(frame.data + 6U,
+                runtime->peers[index].transport_config.remote_ethernet,
+                6U) == 0) {
+                return &runtime->peers[index];
+            }
+        }
+    }
+    return NULL;
+}
+
+static bool runtime_busy(const struct active_runtime *runtime)
+{
+    size_t index;
+
+    for (index = 0U; index < runtime->peer_count; ++index) {
+        if (mscpd_nisca_peer_tx_cached(runtime->peers[index].peer) != 0U
+            || ((runtime->options.mscp_enabled || runtime->options.tmscp_enabled)
+                && mscpd_transfer_active(runtime->peers[index].transfer) != 0U)) {
+            return true;
+        }
+    }
+    if (runtime->options.mscp_enabled
+        && mscpd_mscp_target_outstanding(runtime->mscp) != 0U) {
+        return true;
+    }
+    if (runtime->options.tmscp_enabled
+        && mscpd_tmscp_target_outstanding(runtime->tmscp) != 0U) {
+        return true;
+    }
+    for (index = 0U; index < ACTIVE_IO_SLOTS; ++index) {
+        if (runtime->reads[index].used) {
+            return true;
+        }
+    }
+    for (index = 0U; index < MSCPD_TMSCP_TARGET_MAX_COMMANDS; ++index) {
+        if (runtime->tape_ios[index].used) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool all_probe_peers_done(const struct active_runtime *runtime)
+{
+    size_t index;
+
+    for (index = 0U; index < runtime->peer_count; ++index) {
+        if (runtime->peers[index].scs_applications == 0U
+            || mscpd_nisca_peer_tx_cached(runtime->peers[index].peer) != 0U) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool all_channel_peers_done(
+    const struct active_runtime *runtime,
+    uint64_t elapsed
+)
+{
+    size_t index;
+
+    for (index = 0U; index < runtime->peer_count; ++index) {
+        if (!runtime->peers[index].channel_opened) {
+            return elapsed >= runtime->options.duration_ms;
+        }
+    }
+    return true;
+}
+
+static bool peer_acceptance_satisfied(
+    const struct active_runtime *runtime,
+    const struct active_peer *active_peer
+)
+{
+    if (runtime->options.mscp_enabled) {
+        return active_peer->ppd_opened
+            && active_peer->scs_directory_connections != 0U
+            && active_peer->scs_disk_connections != 0U
+            && active_peer->mscp_reads_completed != 0U
+            && (!runtime->options.mscp_writable
+                || active_peer->mscp_writes_completed != 0U)
+            && (!runtime->options.tmscp_enabled
+                || (active_peer->scs_tape_connections != 0U
+                    && active_peer->tmscp_commands != 0U))
+            && mscpd_nisca_peer_tx_cached(active_peer->peer) == 0U;
+    }
+    if (runtime->options.tmscp_enabled) {
+        return active_peer->ppd_opened
+            && active_peer->scs_directory_connections != 0U
+            && active_peer->scs_tape_connections != 0U
+            && active_peer->tmscp_commands != 0U
+            && mscpd_nisca_peer_tx_cached(active_peer->peer) == 0U;
+    }
+    if (runtime->options.scs_probe) {
+        return active_peer->ppd_opened
+            && active_peer->scs_directory_connections != 0U
+            && (runtime->options.tmscp_probe
+                ? active_peer->scs_tape_connections != 0U
+                : active_peer->scs_disk_connections != 0U)
+            && active_peer->scs_applications != 0U
+            && mscpd_nisca_peer_tx_cached(active_peer->peer) == 0U;
+    }
+    return active_peer->channel_opened;
+}
+
+static void destroy_peer_protocols(struct active_runtime *runtime)
+{
+    size_t index;
+
+    for (index = 0U; index < runtime->peer_count; ++index) {
+        mscpd_scs_session_destroy(runtime->peers[index].scs);
+        runtime->peers[index].scs = NULL;
+        mscpd_nisca_peer_destroy(runtime->peers[index].peer);
+        runtime->peers[index].peer = NULL;
+    }
+}
+
+int main(int argc, char **argv)
+{
+    struct active_runtime runtime;
+    struct mscpd_scs_session_config scs_config;
+    struct mscpd_packet_config packet_config;
+    struct mscpd_packet_counters packet_counters;
+    uint8_t frame[ACTIVE_FRAME_BYTES];
+    uint8_t group_address[6];
+    uint8_t interface_mac[6];
+    uint64_t start_ms = 0U;
+    uint64_t next_hello_ms = 0U;
+    size_t outstanding_before_cleanup = 0U;
+    size_t tape_outstanding_before_cleanup = 0U;
+    size_t online_hosts_before_cleanup = 0U;
+    struct mscpd_shutdown shutdown = {0};
+    bool success = false;
+    size_t index;
+
+    memset(&runtime, 0, sizeof(runtime));
+    (void)setvbuf(stdout, NULL, _IOLBF, 0U);
+    if (!parse_options(argc, argv, &runtime.options)) {
+        usage(argv[0]);
+        return EXIT_FAILURE;
+    }
+    if (runtime.options.validate_config_only) {
+        (void)printf("config_valid=1 peer_mode=%s peers=%zu peer_limit=%zu"
+            " disk_units=%zu tape_units=%zu network_opened=0 image_opened=0\n",
+            runtime.options.discover_peers ? "cluster" : "static",
+            runtime.options.remote_count, runtime.options.maximum_peers,
+            runtime.options.unit_count, runtime.options.tape_count);
+        return EXIT_SUCCESS;
+    }
+    if (runtime.options.preflight_config) {
+        if (!preflight_runtime_backends(&runtime.options)) {
+            (void)fprintf(stderr, "Runtime backends rejected\n");
+            return EXIT_FAILURE;
+        }
+        (void)printf("config_valid=1 files_valid=1 peer_mode=%s peers=%zu"
+            " peer_limit=%zu disk_units=%zu tape_units=%zu"
+            " network_opened=0 image_checked=1 image_opened=0\n",
+            runtime.options.discover_peers ? "cluster" : "static",
+            runtime.options.remote_count, runtime.options.maximum_peers,
+            runtime.options.unit_count, runtime.options.tape_count);
+        return EXIT_SUCCESS;
+    }
+    runtime.peer_count = runtime.options.remote_count;
+    runtime.peer_limit = runtime.options.maximum_peers;
+    for (index = 0U; index < runtime.peer_count; ++index) {
+        runtime.peers[index].runtime = &runtime;
+        runtime.peers[index].index = index;
+        runtime.peers[index].used = true;
+        memcpy(runtime.peers[index].remote_scs_system_id,
+            runtime.options.remote_scs_system_id[index], 6U);
+        runtime.peers[index].scs_identity_known = true;
+    }
+    if (!read_cluster_password(runtime.options.cluster_password_path,
+        runtime.authorization)) {
+        (void)fprintf(stderr, "Cluster password file rejected\n");
+        goto cleanup;
+    }
+    memset(&packet_config, 0, sizeof(packet_config));
+    packet_config.mode = MSCPD_PACKET_ACTIVE;
+    packet_config.interface_name = runtime.options.interface_name;
+    mscpd_nisca_group_address(runtime.options.group, group_address);
+    memcpy(packet_config.multicast_address, group_address, 6U);
+    packet_config.dynamic_remote_registration = runtime.options.discover_peers;
+    if (!runtime.options.discover_peers) {
+        packet_config.allowed_remote_count = runtime.peer_count;
+        for (index = 0U; index < runtime.peer_count; ++index) {
+            memcpy(packet_config.allowed_remote_addresses[index],
+                runtime.options.remote_ethernet[index], 6U);
+        }
+    }
+    packet_config.receive_buffer_bytes = UINT32_C(1024) * UINT32_C(1024);
+    packet_config.active_identity_complete = true;
+    packet_config.active_confirmed = runtime.options.active_confirmed;
+    if (mscpd_packet_open(&packet_config, &runtime.packet) != MSCPD_PACKET_OK) {
+        (void)fprintf(stderr, "Active AF_PACKET open rejected: %s\n",
+            strerror(errno));
+        goto cleanup;
+    }
+    if (!mscpd_packet_local_address(runtime.packet, interface_mac)
+        || !resolve_local_identity(&runtime.options, interface_mac)) {
+        (void)fprintf(stderr, "Local interface identity rejected\n");
+        goto cleanup;
+    }
+    scs_config = mscpd_scs_target_ro_config(runtime.options.local_scs_system_id);
+    if (!runtime.options.mscp_enabled
+        && (runtime.options.tmscp_probe || runtime.options.tmscp_enabled)
+        && !mscpd_scs_session_config_disable_disk(&scs_config)) {
+        (void)fprintf(stderr, "MSCP listener configuration rejected\n");
+        goto cleanup;
+    }
+    if ((runtime.options.tmscp_probe || runtime.options.tmscp_enabled)
+        && !mscpd_scs_session_config_enable_tape(&scs_config)) {
+        (void)fprintf(stderr, "TMSCP listener configuration rejected\n");
+        goto cleanup;
+    }
+    for (index = 0U; index < runtime.peer_count; ++index) {
+        if (!initialise_transport(&runtime.peers[index],
+                runtime.options.remote_ethernet[index],
+                runtime.options.remote_system_id[index])
+            || ((runtime.options.scs_probe || runtime.options.mscp_enabled
+                    || runtime.options.tmscp_enabled)
+                && mscpd_scs_session_create(&scs_config,
+                    &runtime.peers[index].scs) != MSCPD_SCS_SESSION_OK)) {
+            (void)fprintf(stderr, "Peer %zu initialization rejected\n", index);
+            goto cleanup;
+        }
+    }
+    if ((runtime.options.mscp_enabled || runtime.options.tmscp_enabled)
+        && !initialise_transfer_runtime(&runtime)) {
+        (void)fprintf(stderr, "Transfer runtime initialization rejected\n");
+        goto cleanup;
+    }
+    if (runtime.options.mscp_enabled && !initialise_mscp_runtime(&runtime)) {
+        goto cleanup;
+    }
+    if (runtime.options.tmscp_enabled && !initialise_tmscp_runtime(&runtime)) {
+        goto cleanup;
+    }
+    if (!monotonic_ms(&start_ms)) {
+        (void)fprintf(stderr, "Monotonic clock unavailable\n");
+        goto cleanup;
+    }
+    runtime.now_ms = start_ms;
+    (void)printf("time_ms=%" PRIu64 " layer=packet mode=active action=start"
+        " profile=cmdnas-hsc node=%s group=%u peer_mode=%s peers=%zu"
+        " peer_limit=%zu duration_ms=%" PRIu32
+        " run_forever=%u\n",
+        start_ms, runtime.options.node_name, (unsigned int)runtime.options.group,
+        runtime.options.discover_peers ? "cluster" : "static",
+        runtime.peer_count, runtime.peer_limit, runtime.options.duration_ms,
+        runtime.options.run_forever ? 1U : 0U);
+    for (index = 0U; index < runtime.peer_count; ++index) {
+        (void)printf("time_ms=%" PRIu64 " layer=nisca action=peer_ready"
+            " peer=%zu channel=%u\n", start_ms, index,
+            (unsigned int)runtime.peers[index].transport_config
+                .local_channel_sequence);
+    }
+    if (signal(SIGINT, request_stop) == SIG_ERR
+        || signal(SIGTERM, request_stop) == SIG_ERR
+        || !send_group_hello(&runtime)) {
+        runtime.failed = true;
+    }
+    next_hello_ms = deadline_after_ms(start_ms, UINT32_C(3000));
+    while (!runtime.failed) {
+        struct pollfd descriptors[ACTIVE_POLL_DESCRIPTORS];
+        nfds_t descriptor_count = 1U;
+        uint64_t elapsed = runtime.now_ms - start_ms;
+        int ready;
+
+        if (runtime.options.mscp_enabled || runtime.options.tmscp_enabled
+            || stop_requested) {
+            bool requested = stop_requested
+                || (!runtime.options.run_forever
+                    && elapsed >= runtime.options.duration_ms);
+            bool busy = runtime_busy(&runtime);
+            bool was_requested = shutdown.requested;
+            enum mscpd_shutdown_action shutdown_action = mscpd_shutdown_step(
+                &shutdown, requested, runtime.now_ms, busy);
+
+            if (!was_requested && shutdown.requested) {
+                (void)printf("time_ms=%" PRIu64 " layer=shutdown action=drain"
+                    " timeout_ms=%" PRIu32 " busy=%u\n", runtime.now_ms,
+                    MSCPD_SHUTDOWN_DRAIN_MS, busy ? 1U : 0U);
+            }
+            if (shutdown_action == MSCPD_SHUTDOWN_TIMEOUT
+                || shutdown_action == MSCPD_SHUTDOWN_INVALID) {
+                runtime.failed = true;
+                break;
+            }
+            if (shutdown_action == MSCPD_SHUTDOWN_DONE) {
+                break;
+            }
+        } else if (runtime.options.scs_probe) {
+            if (elapsed >= runtime.options.duration_ms
+                || all_probe_peers_done(&runtime)) {
+                break;
+            }
+        } else if (all_channel_peers_done(&runtime, elapsed)) {
+            break;
+        }
+
+        descriptors[0].fd = mscpd_packet_fd(runtime.packet);
+        descriptors[0].events = POLLIN;
+        descriptors[0].revents = 0;
+        if (runtime.options.mscp_enabled) {
+            for (size_t unit_index = 0U;
+                unit_index < runtime.unit_count; ++unit_index) {
+                descriptors[descriptor_count].fd =
+                    mscpd_storage_worker_notification_fd(
+                        runtime.units[unit_index].worker);
+                descriptors[descriptor_count].events = POLLIN;
+                descriptors[descriptor_count].revents = 0;
+                ++descriptor_count;
+            }
+        }
+        if (runtime.options.tmscp_enabled) {
+            for (size_t tape_index = 0U;
+                tape_index < runtime.tape_count; ++tape_index) {
+                descriptors[descriptor_count].fd =
+                    mscpd_tape_worker_notification_fd(
+                        runtime.tapes[tape_index].worker);
+                descriptors[descriptor_count].events = POLLIN;
+                descriptors[descriptor_count].revents = 0;
+                ++descriptor_count;
+            }
+        }
+        ready = poll(descriptors, descriptor_count, 50);
+        if (ready < 0 && errno != EINTR) {
+            runtime.failed = true;
+        }
+        if (ready > 0
+            && (descriptors[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            runtime.failed = true;
+        }
+        if (ready > 0 && (descriptors[0].revents & POLLIN) != 0) {
+            for (size_t received = 0U; received < 64U; ++received) {
+                struct mscpd_packet_rx rx;
+                enum mscpd_packet_status packet_status = mscpd_packet_receive(
+                    runtime.packet, frame, sizeof(frame), &rx);
+
+                if (packet_status == MSCPD_PACKET_AGAIN) {
+                    break;
+                }
+                if (packet_status == MSCPD_PACKET_OK) {
+                    struct active_peer *active_peer = route_frame(&runtime,
+                        (struct mscpd_span){frame, rx.length});
+
+                    if (active_peer == NULL) {
+                        ++runtime.unrouted_frames;
+                        continue;
+                    }
+                    (void)mscpd_nisca_peer_receive_frame(active_peer->peer,
+                        (struct mscpd_span){frame, rx.length}, false,
+                        runtime.now_ms, process_action, active_peer);
+                    if (runtime.failed
+                        || !service_peer_channel_close(active_peer)) {
+                        break;
+                    }
+                } else if (packet_status != MSCPD_PACKET_OWN_OUTGOING
+                    && packet_status != MSCPD_PACKET_TRUNCATED) {
+                    runtime.failed = true;
+                    break;
+                }
+            }
+        }
+        if (ready > 0 && runtime.options.mscp_enabled) {
+            for (size_t unit_index = 0U;
+                unit_index < runtime.unit_count; ++unit_index) {
+                struct pollfd *descriptor = &descriptors[unit_index + 1U];
+
+                if ((descriptor->revents
+                    & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                    runtime.failed = true;
+                    break;
+                }
+                if ((descriptor->revents & POLLIN) != 0) {
+                    process_storage_completions(&runtime,
+                        &runtime.units[unit_index]);
+                    if (runtime.failed) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (ready > 0 && runtime.options.tmscp_enabled) {
+            size_t descriptor_offset = 1U + runtime.unit_count;
+
+            for (size_t tape_index = 0U;
+                tape_index < runtime.tape_count; ++tape_index) {
+                struct pollfd *descriptor =
+                    &descriptors[descriptor_offset + tape_index];
+
+                if ((descriptor->revents
+                    & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+                    runtime.failed = true;
+                    break;
+                }
+                if ((descriptor->revents & POLLIN) != 0) {
+                    process_tape_completions(&runtime,
+                        &runtime.tapes[tape_index]);
+                    if (runtime.failed) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (runtime.failed || !monotonic_ms(&runtime.now_ms)) {
+            runtime.failed = true;
+            break;
+        }
+        for (index = 0U; index < runtime.peer_count; ++index) {
+            struct active_peer *active_peer = &runtime.peers[index];
+            enum mscpd_nisca_status nisca_status;
+
+            nisca_status = mscpd_nisca_peer_tick(active_peer->peer, runtime.now_ms,
+                process_action, active_peer);
+            if (nisca_status != MSCPD_NISCA_OK) {
+                runtime.failed = true;
+                break;
+            }
+            if ((runtime.options.scs_probe || runtime.options.mscp_enabled
+                    || runtime.options.tmscp_enabled)
+                && active_peer->ppd_opened && !tick_peer_scs(active_peer)) {
+                break;
+            }
+            if (runtime.options.mscp_enabled || runtime.options.tmscp_enabled) {
+                (void)mscpd_transfer_tick(active_peer->transfer, runtime.now_ms,
+                    process_transfer_timeout, active_peer);
+            }
+            if (runtime.failed || !tick_service_discovery(active_peer)) {
+                break;
+            }
+            if (runtime.failed || !service_peer_channel_close(active_peer)) {
+                break;
+            }
+        }
+        if (!runtime.failed && runtime.options.mscp_writable
+            && mscpd_mscp_target_outstanding(runtime.mscp) != 0U
+            && mscpd_mscp_target_pump(runtime.mscp,
+                process_mscp_action, &runtime) != MSCPD_MSCP_TARGET_OK) {
+            runtime.failed = true;
+        }
+        if (runtime.now_ms >= next_hello_ms) {
+            if (!send_group_hello(&runtime)) {
+                runtime.failed = true;
+            }
+            next_hello_ms = deadline_after_ms(runtime.now_ms, UINT32_C(3000));
+        }
+    }
+
+    if (runtime.options.mscp_enabled) {
+        outstanding_before_cleanup =
+            mscpd_mscp_target_outstanding(runtime.mscp);
+        for (index = 0U; index < runtime.peer_count; ++index) {
+            if (runtime.peers[index].mscp_host_attached
+                && mscpd_mscp_target_host_online(runtime.mscp,
+                    runtime.peers[index].mscp_host)) {
+                ++online_hosts_before_cleanup;
+            }
+        }
+    }
+    if (runtime.options.tmscp_enabled) {
+        tape_outstanding_before_cleanup =
+            mscpd_tmscp_target_outstanding(runtime.tmscp);
+    }
+    runtime.shutting_down = true;
+    for (index = 0U; index < runtime.peer_count; ++index) {
+        struct active_peer *active_peer = &runtime.peers[index];
+
+        if (active_peer->channel_opened) {
+            if (runtime.options.scs_probe || runtime.options.mscp_enabled
+                || runtime.options.tmscp_enabled) {
+                mscpd_scs_session_channel_closed(active_peer->scs,
+                    active_peer->vc_generation, process_scs_action, active_peer);
+            }
+            (void)send_cc(active_peer, MSCPD_CC_BYE, false);
+        }
+    }
+    memset(&packet_counters, 0, sizeof(packet_counters));
+    mscpd_packet_get_counters(runtime.packet, &packet_counters);
+    (void)printf("time_ms=%" PRIu64 " layer=packet mode=active action=stop"
+        " peers=%zu failed=%u received=%" PRIu64 " own_outgoing=%" PRIu64
+        " sent=%" PRIu64 " unrouted=%" PRIu64 "\n", runtime.now_ms,
+        runtime.peer_count, runtime.failed ? 1U : 0U, packet_counters.received,
+        packet_counters.own_outgoing, packet_counters.sent,
+        runtime.unrouted_frames);
+    success = !runtime.failed && outstanding_before_cleanup == 0U
+        && tape_outstanding_before_cleanup == 0U;
+    for (index = 0U; index < runtime.peer_count; ++index) {
+        struct active_peer *active_peer = &runtime.peers[index];
+        struct mscpd_nisca_counters nisca_counters;
+
+        memset(&nisca_counters, 0, sizeof(nisca_counters));
+        mscpd_nisca_peer_get_counters(active_peer->peer, &nisca_counters);
+        (void)printf("time_ms=%" PRIu64 " layer=peer action=stop peer=%zu"
+            " channel_opened=%u ppd_opened=%u sent_cc=%" PRIu64
+            " sent_tr=%" PRIu64 " ignored_sysap=%" PRIu64
+            " directory_connections=%" PRIu64 " disk_connections=%" PRIu64
+            " tape_connections=%" PRIu64
+            " applications=%" PRIu64 " commands=%" PRIu64
+            " tape_commands=%" PRIu64
+            " reads=%" PRIu64 " reads_completed=%" PRIu64
+            " writes=%" PRIu64 " writes_completed=%" PRIu64
+            " write_refusals=%" PRIu64 " link_address_updates=%" PRIu64
+            " link_address_restarts=%" PRIu64
+            " service_discovery_restarts=%" PRIu64
+            " tx_cached=%zu tx_window=%zu tx_window_max=%zu"
+            " tx_window_high=%" PRIu64 " retransmits=%" PRIu64
+            " drops=%" PRIu64 "\n",
+            runtime.now_ms, index, active_peer->channel_opened ? 1U : 0U,
+            active_peer->ppd_opened ? 1U : 0U, active_peer->sent_cc,
+            active_peer->sent_tr, active_peer->application_packets_ignored,
+            active_peer->scs_directory_connections,
+            active_peer->scs_disk_connections,
+            active_peer->scs_tape_connections, active_peer->scs_applications,
+            active_peer->mscp_commands, active_peer->tmscp_commands,
+            active_peer->mscp_reads,
+            active_peer->mscp_reads_completed, active_peer->mscp_writes,
+            active_peer->mscp_writes_completed,
+            active_peer->mscp_write_refusals,
+            active_peer->link_address_updates,
+            active_peer->link_address_restarts,
+            active_peer->service_discovery_restarts,
+            mscpd_nisca_peer_tx_cached(active_peer->peer),
+            mscpd_nisca_peer_transmit_window(active_peer->peer),
+            mscpd_nisca_peer_maximum_transmit_window(active_peer->peer),
+            nisca_counters.transmit_window_high_water,
+            nisca_counters.retransmitted,
+            nisca_counters.frames_invalid + nisca_counters.frames_wrong_group
+                + nisca_counters.frames_wrong_source
+                + nisca_counters.frames_wrong_destination);
+        if (!runtime.options.run_forever) {
+            success = success && peer_acceptance_satisfied(&runtime, active_peer);
+        }
+    }
+    if (runtime.options.mscp_enabled) {
+        for (index = 0U; index < runtime.unit_count; ++index) {
+            const struct active_unit *unit = &runtime.units[index];
+            struct mscpd_storage_worker_info info;
+
+            if (mscpd_storage_worker_get_info(unit->worker, &info)
+                != MSCPD_STORAGE_WORKER_OK) {
+                success = false;
+                continue;
+            }
+            (void)printf("time_ms=%" PRIu64 " layer=storage action=lane_stop"
+                " unit=%u capacity=%u outstanding=%u queued=%u"
+                " queue_high_water=%u running=%u accepting=%u\n",
+                runtime.now_ms, (unsigned int)unit->unit_number,
+                (unsigned int)info.capacity,
+                (unsigned int)info.outstanding,
+                (unsigned int)info.queued,
+                (unsigned int)info.queue_high_water,
+                info.running ? 1U : 0U, info.accepting ? 1U : 0U);
+            success = success && info.outstanding == 0U && info.queued == 0U
+                && !info.running;
+        }
+        (void)printf("time_ms=%" PRIu64 " layer=mscp action=stop"
+            " outstanding=%zu outstanding_before_cleanup=%zu"
+            " online_hosts_before_cleanup=%zu\n",
+            runtime.now_ms, mscpd_mscp_target_outstanding(runtime.mscp),
+            outstanding_before_cleanup, online_hosts_before_cleanup);
+    }
+    if (runtime.options.tmscp_enabled) {
+        for (index = 0U; index < runtime.tape_count; ++index) {
+            const struct active_tape_unit *unit = &runtime.tapes[index];
+            struct mscpd_tape_worker_info info;
+
+            if (mscpd_tape_worker_get_info(unit->worker, &info)
+                != MSCPD_TAPE_WORKER_OK) {
+                success = false;
+                continue;
+            }
+            (void)printf("time_ms=%" PRIu64 " layer=tape action=lane_stop"
+                " unit=%u capacity=%u outstanding=%u queued=%u"
+                " queue_high_water=%u running=%u accepting=%u\n",
+                runtime.now_ms, (unsigned int)unit->unit_number,
+                (unsigned int)info.capacity,
+                (unsigned int)info.outstanding,
+                (unsigned int)info.queued,
+                (unsigned int)info.queue_high_water,
+                info.running ? 1U : 0U, info.accepting ? 1U : 0U);
+            success = success && info.outstanding == 0U && info.queued == 0U
+                && !info.running;
+        }
+        (void)printf("time_ms=%" PRIu64 " layer=tmscp action=stop"
+            " outstanding=%zu outstanding_before_cleanup=%zu\n",
+            runtime.now_ms, mscpd_tmscp_target_outstanding(runtime.tmscp),
+            tape_outstanding_before_cleanup);
+    }
+
+cleanup:
+    mscpd_packet_close(runtime.packet);
+    runtime.packet = NULL;
+    if (runtime.options.tmscp_enabled) {
+        destroy_tmscp_runtime(&runtime);
+    }
+    if (runtime.options.mscp_enabled) {
+        destroy_mscp_runtime(&runtime);
+    }
+    if (runtime.options.mscp_enabled || runtime.options.tmscp_enabled) {
+        destroy_transfer_runtime(&runtime);
+    }
+    destroy_peer_protocols(&runtime);
+    clear_secret(runtime.authorization, sizeof(runtime.authorization));
+    return success ? EXIT_SUCCESS : EXIT_FAILURE;
+}

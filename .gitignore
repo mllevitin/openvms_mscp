@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+# Created by mlevitin & Codex.
+
+/build/
+/build-*/
+/cmake-build-*/
+/dist/
+/configs/local.*
+/.idea/
+/.codex/
+/.aws/
+/input/
+/work/
+/state/
+/captures/
+/evidence/
+__pycache__/
+*.pyc
+*.pcap
+*.pcapng
+*.img
+*.secret
+.env
+.env.*

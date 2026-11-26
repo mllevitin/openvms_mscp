@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+# Created by mlevitin & Codex.
+
+name: mscpd-powerpc-build
+services:
+  package:
+    build:
+      context: .
+      target: powerpc-package
+    network_mode: none
+    command: ["/bin/sh", "-ec", "cp /out/*.tar.gz /artifacts/"]
+    volumes:
+      - type: bind
+        source: ./dist/powerpc
+        target: /artifacts
+        bind:
+          create_host_path: false

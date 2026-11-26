@@ -1,0 +1,248 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Created by mlevitin & Codex.
+ */
+
+#include "mscpd/config/yaml.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static unsigned int checks;
+static unsigned int failures;
+
+#define CHECK(condition) do { \
+    ++checks; \
+    if (!(condition)) { \
+        ++failures; \
+        (void)fprintf(stderr, "FAIL %s:%d: %s\n", \
+            __FILE__, __LINE__, #condition); \
+    } \
+} while (0)
+
+static const char current_config[] =
+    "version: 1\n"
+    "network:\n"
+    "  interface: enp1s0\n"
+    "  group: 42\n"
+    "  accept_cluster_peers: 3\n"
+    "  scs_system_id: '34:12:00:00:00:00'\n"
+    "authorization: {password_file: /etc/mscpd/cluster-password}\n"
+    "controller:\n"
+    "  profile: cmdnas-hsc\n"
+    "  node_name: HSC001\n"
+    "  allocation_class: 17\n"
+    "devices:\n"
+    "  - service: mscp\n"
+    "    unit: 1\n"
+    "    access: read-write\n"
+    "    backend: {type: file-image, path: /var/lib/mscpd/unit1.img}\n"
+    "  - {service: mscp, unit: 2, access: read-only, backend: {type: block-device, path: /dev/disk/by-id/wwn-test}}\n";
+
+static const char all_types_config[] =
+    "version: 1\n"
+    "network: {interface: en0, group: 42, accept_cluster_peers: 8}\n"
+    "authorization: {password_file: /etc/mscpd/password}\n"
+    "controller: {profile: cmdnas-hsc, node_name: HSC001, allocation_class: 1}\n"
+    "devices:\n"
+    "  - {service: mscp, unit: 1, access: read-write, backend: {type: file-image, path: /var/lib/mscpd/unit1.img}}\n"
+    "  - {service: mscp, unit: 9, access: read-only, backend: {type: optical-device, path: /dev/cdrom}}\n"
+    "  - {service: tmscp, unit: 0, access: read-only, backend: {type: tape-device, path: /dev/tape/by-id/test-nst}}\n";
+
+static enum mscpd_config_status load(
+    const char *text,
+    struct mscpd_config *config,
+    struct mscpd_config_error *error
+)
+{
+    return mscpd_config_load_text(text, strlen(text), config, error);
+}
+
+static void expect_failure(const char *text, enum mscpd_config_status expected)
+{
+    struct mscpd_config config;
+    struct mscpd_config_error error;
+    enum mscpd_config_status status = load(text, &config, &error);
+
+    CHECK(status == expected);
+    CHECK(error.status == expected);
+    CHECK(error.message[0] != '\0');
+}
+
+static void test_current_config(void)
+{
+    struct mscpd_config config;
+    struct mscpd_config_error error;
+
+    CHECK(load(current_config, &config, &error) == MSCPD_CONFIG_OK);
+    CHECK(config.version == 1U);
+    CHECK(strcmp(config.interface_name, "enp1s0") == 0);
+    CHECK(config.group == 42U);
+    CHECK(config.maximum_peers == 3U);
+    CHECK(config.scs_system_id_explicit);
+    CHECK(config.scs_system_id[0] == 0x34U);
+    CHECK(config.scs_system_id[1] == 0x12U);
+    CHECK(strcmp(config.password_file, "/etc/mscpd/cluster-password") == 0);
+    CHECK(strcmp(config.controller_profile, "cmdnas-hsc") == 0);
+    CHECK(strcmp(config.node_name, "HSC001") == 0);
+    CHECK(config.allocation_class == 17U);
+    CHECK(config.device_count == 2U);
+    CHECK(config.devices[0].service == MSCPD_CONFIG_SERVICE_MSCP);
+    CHECK(config.devices[0].unit == 1U);
+    CHECK(config.devices[0].access == MSCPD_CONFIG_ACCESS_READ_WRITE);
+    CHECK(config.devices[0].backend == MSCPD_CONFIG_BACKEND_FILE_IMAGE);
+    CHECK(strcmp(config.devices[0].path, "/var/lib/mscpd/unit1.img") == 0);
+    CHECK(config.devices[1].unit == 2U);
+    CHECK(config.devices[1].access == MSCPD_CONFIG_ACCESS_READ_ONLY);
+    CHECK(config.devices[1].backend == MSCPD_CONFIG_BACKEND_BLOCK_DEVICE);
+    CHECK(mscpd_config_validate_runtime(&config, &error) == MSCPD_CONFIG_OK);
+}
+
+static void test_reserved_types(void)
+{
+    struct mscpd_config config;
+    struct mscpd_config_error error;
+
+    CHECK(load(all_types_config, &config, &error) == MSCPD_CONFIG_OK);
+    CHECK(!config.scs_system_id_explicit);
+    CHECK(config.device_count == 3U);
+    CHECK(config.devices[0].backend == MSCPD_CONFIG_BACKEND_FILE_IMAGE);
+    CHECK(config.devices[1].backend == MSCPD_CONFIG_BACKEND_OPTICAL_DEVICE);
+    CHECK(config.devices[2].service == MSCPD_CONFIG_SERVICE_TMSCP);
+    CHECK(config.devices[2].backend == MSCPD_CONFIG_BACKEND_TAPE_DEVICE);
+    CHECK(mscpd_config_validate_runtime(&config, &error) == MSCPD_CONFIG_OK);
+    CHECK(error.status == MSCPD_CONFIG_OK);
+}
+
+static void test_rejections(void)
+{
+    static const char duplicate_version[] =
+        "version: 1\nversion: 1\nnetwork: {}\n";
+    static const char alias[] =
+        "version: &v 1\nnetwork: *v\n";
+    static const char tag[] =
+        "version: !!int 1\n";
+    static const char multiple[] =
+        "---\nversion: 1\n---\nversion: 1\n";
+    static const char unknown[] =
+        "version: 1\nunknown: true\n";
+    static const char malformed[] =
+        "version: [1\n";
+    static const char duplicate_nested[] =
+        "version: 1\nnetwork: {interface: en0, interface: en1}\n";
+    static const char bad_optical[] =
+        "version: 1\nnetwork: {interface: en0, group: 42, accept_cluster_peers: 1}\n"
+        "authorization: {password_file: /x}\n"
+        "controller: {profile: cmdnas-hsc, node_name: HSC1, allocation_class: 1}\n"
+        "devices: [{service: mscp, unit: 1, access: read-write, backend: {type: optical-device, path: /dev/cdrom}}]\n";
+    static const char bad_tape_service[] =
+        "version: 1\nnetwork: {interface: en0, group: 42, accept_cluster_peers: 1}\n"
+        "authorization: {password_file: /x}\n"
+        "controller: {profile: cmdnas-hsc, node_name: HSC1, allocation_class: 1}\n"
+        "devices: [{service: mscp, unit: 1, access: read-only, backend: {type: tape-device, path: /dev/nst0}}]\n";
+    static const char bad_tmscp_backend[] =
+        "version: 1\nnetwork: {interface: en0, group: 42, accept_cluster_peers: 1}\n"
+        "authorization: {password_file: /x}\n"
+        "controller: {profile: cmdnas-hsc, node_name: HSC1, allocation_class: 1}\n"
+        "devices: [{service: tmscp, unit: 0, access: read-only, backend: {type: block-device, path: /dev/sda}}]\n";
+    static const char duplicate_unit[] =
+        "version: 1\nnetwork: {interface: en0, group: 42, accept_cluster_peers: 1}\n"
+        "authorization: {password_file: /x}\n"
+        "controller: {profile: cmdnas-hsc, node_name: HSC1, allocation_class: 1}\n"
+        "devices:\n"
+        " - {service: mscp, unit: 1, access: read-only, backend: {type: file-image, path: /a}}\n"
+        " - {service: mscp, unit: 1, access: read-only, backend: {type: file-image, path: /b}}\n";
+    static const char relative_path[] =
+        "version: 1\nnetwork: {interface: en0, group: 42, accept_cluster_peers: 1}\n"
+        "authorization: {password_file: relative}\n"
+        "controller: {profile: cmdnas-hsc, node_name: HSC1, allocation_class: 1}\n"
+        "devices: []\n";
+    char nul_text[] = {'v', 'e', 'r', '\0', 's'};
+    char *too_large = malloc(MSCPD_CONFIG_MAX_FILE_BYTES + 1U);
+    struct mscpd_config config;
+    struct mscpd_config_error error;
+
+    expect_failure(duplicate_version, MSCPD_CONFIG_SCHEMA);
+    expect_failure(alias, MSCPD_CONFIG_SCHEMA);
+    expect_failure(tag, MSCPD_CONFIG_SCHEMA);
+    expect_failure(multiple, MSCPD_CONFIG_SCHEMA);
+    expect_failure(unknown, MSCPD_CONFIG_SCHEMA);
+    expect_failure(malformed, MSCPD_CONFIG_SYNTAX);
+    expect_failure(duplicate_nested, MSCPD_CONFIG_SCHEMA);
+    expect_failure(bad_optical, MSCPD_CONFIG_SCHEMA);
+    expect_failure(bad_tape_service, MSCPD_CONFIG_SCHEMA);
+    expect_failure(bad_tmscp_backend, MSCPD_CONFIG_SCHEMA);
+    expect_failure(duplicate_unit, MSCPD_CONFIG_SCHEMA);
+    expect_failure(relative_path, MSCPD_CONFIG_SCHEMA);
+    CHECK(mscpd_config_load_text(nul_text, sizeof(nul_text), &config, &error)
+        == MSCPD_CONFIG_SYNTAX);
+    CHECK(too_large != NULL);
+    if (too_large != NULL) {
+        memset(too_large, 'x', MSCPD_CONFIG_MAX_FILE_BYTES + 1U);
+        CHECK(mscpd_config_load_text(too_large,
+            MSCPD_CONFIG_MAX_FILE_BYTES + 1U, &config, &error)
+            == MSCPD_CONFIG_TOO_LARGE);
+        free(too_large);
+    }
+}
+
+static bool write_all(int descriptor, const char *bytes, size_t length)
+{
+    size_t done = 0U;
+
+    while (done < length) {
+        ssize_t count = write(descriptor, bytes + done, length - done);
+
+        if (count < 0 && errno == EINTR) {
+            continue;
+        }
+        if (count <= 0) {
+            return false;
+        }
+        done += (size_t)count;
+    }
+    return true;
+}
+
+static void test_file_loading(void)
+{
+    char directory[] = "/tmp/mscpd-yaml-test-XXXXXX";
+    char path[256];
+    char link_path[256];
+    struct mscpd_config config;
+    struct mscpd_config_error error;
+    int descriptor;
+
+    CHECK(mkdtemp(directory) != NULL);
+    CHECK(snprintf(path, sizeof(path), "%s/config.yaml", directory) > 0);
+    CHECK(snprintf(link_path, sizeof(link_path), "%s/link.yaml", directory) > 0);
+    descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    CHECK(descriptor >= 0);
+    if (descriptor >= 0) {
+        CHECK(write_all(descriptor, current_config, strlen(current_config)));
+        CHECK(close(descriptor) == 0);
+        CHECK(mscpd_config_load_file(path, &config, &error) == MSCPD_CONFIG_OK);
+        CHECK(symlink(path, link_path) == 0);
+        CHECK(mscpd_config_load_file(link_path, &config, &error)
+            == MSCPD_CONFIG_IO);
+        CHECK(unlink(link_path) == 0);
+        CHECK(unlink(path) == 0);
+    }
+    CHECK(rmdir(directory) == 0);
+}
+
+int main(void)
+{
+    test_current_config();
+    test_reserved_types();
+    test_rejections();
+    test_file_loading();
+    (void)printf("YAML config checks=%u failures=%u\n", checks, failures);
+    return failures == 0U ? EXIT_SUCCESS : EXIT_FAILURE;
+}

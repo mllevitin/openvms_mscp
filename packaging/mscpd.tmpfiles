@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Created by mlevitin & Codex.
+
+d /etc/mscpd 0750 root mscpd -
+d /var/lib/mscpd 0700 mscpd mscpd -

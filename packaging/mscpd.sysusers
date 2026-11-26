@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+# Created by mlevitin & Codex.
+
+u mscpd - "Standalone Ethernet MSCP server" /var/lib/mscpd /usr/sbin/nologin

@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: Apache-2.0
+# Created by mlevitin & Codex.
+
+[Unit]
+Description=Standalone Ethernet MSCP server
+Documentation=file://@CMAKE_INSTALL_FULL_DOCDIR@/OPERATIONS.md
+After=network.target
+ConditionPathExists=/etc/mscpd/mscpd.yaml
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=simple
+User=mscpd
+Group=mscpd
+SupplementaryGroups=disk cdrom tape
+ExecStartPre=@CMAKE_INSTALL_FULL_SBINDIR@/mscpd-nisca-active --config /etc/mscpd/mscpd.yaml --preflight-config --preflight-wait-ms 15000
+ExecStart=@CMAKE_INSTALL_FULL_SBINDIR@/mscpd-nisca-active --config /etc/mscpd/mscpd.yaml
+KillSignal=SIGTERM
+TimeoutStopSec=30
+TimeoutStartSec=60
+Restart=on-failure
+RestartSec=5
+UMask=0077
+CapabilityBoundingSet=CAP_NET_RAW
+AmbientCapabilities=CAP_NET_RAW
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/etc/mscpd /var/lib/mscpd
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictAddressFamilies=AF_PACKET
+SystemCallArchitectures=native
+RemoveIPC=true
+LimitNOFILE=64
+TasksMax=16
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mscpd
+
+[Install]
+WantedBy=multi-user.target

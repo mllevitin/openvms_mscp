@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+# Created by mlevitin & Codex.
+
+# Systemd override for an explicitly approved writable image only.
+[Service]
+ReadOnlyPaths=
+ReadOnlyPaths=/etc/mscpd
+ReadWritePaths=/var/lib/mscpd

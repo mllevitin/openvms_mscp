@@ -1,0 +1,132 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Created by mlevitin & Codex. -->
+
+# Architecture
+
+`mscpd` presents OpenVMS clients with an HSC-compatible storage controller
+over Ethernet. Linux owns the backing devices. OpenVMS owns Files-11
+metadata, mounts, and cluster-wide filesystem coordination. The daemon
+participates as a storage endpoint and runs outside cluster membership.
+
+## Layers and responsibilities
+
+| Layer | Implementation | Responsibility |
+| --- | --- | --- |
+| Ethernet | [`src/net/`](../src/net/) | Bind Linux AF_PACKET to the configured interface, receive and send raw frames, and route traffic to transport peers. |
+| NISCA | [`src/nisca/`](../src/nisca/) | Group discovery, channel establishment, acknowledgement, sequencing, retransmission, and timers. |
+| PPD | [`src/net/active_main.c`](../src/net/active_main.c) and [`src/wire/scs.c`](../src/wire/scs.c) | Establish a path, exchange node identities and limits, and track the remote software incarnation. |
+| SCS | [`src/scs/`](../src/scs/) and [`src/transfer/`](../src/transfer/) | Directory registration and queries, service connections, credits, and segmented block transfer. |
+| MSCP and TMSCP | [`src/mscp/`](../src/mscp/) and [`src/tmscp/`](../src/tmscp/) | Track unit state and access, validate requests, dispatch I/O, and translate completion into protocol status. |
+| Local storage | [`src/storage/`](../src/storage/), [`src/tape/`](../src/tape/), and [`src/daemon/`](../src/daemon/) | Open and claim backends, check identity and capacity, perform I/O, and notify the event loop of completions. |
+
+The [wire codecs](../src/wire/) use explicit byte-order helpers, fixed-width
+integers, and checked bounds. Linux and OpenVMS may have different CPU byte
+orders and ABIs. Frame parsing and serialization are independent of host
+structure layout, pointer size, and alignment.
+
+## Process and thread model
+
+The installed unit launches two invocations in sequence. A short-lived
+preflight process verifies the configuration, password file, and backends
+before exiting. The long-running process opens its own descriptors and brings
+the controller online. Both run under the same service account.
+
+The active daemon runs one event loop and one worker thread per configured
+backend. The event loop owns transport channels, SCS connections, credits,
+command slots, and timers. It polls the Ethernet socket and worker notification
+descriptors. Workers perform blocking file, block, optical, or tape I/O. Each
+worker returns a typed completion through its queue and signals the event
+loop through a pipe. The event loop alone sends protocol replies. A slow
+backend can hold up its own queue while other backend workers continue.
+
+The passive diagnostic executable decodes observed Ethernet frames without
+advertising a controller. The wire decoder works on supplied byte vectors
+without opening an Ethernet interface.
+
+## Controller and connection lifecycle
+
+1. Load YAML and derive the authorization value from the configured password
+   file. Open the selected Ethernet interface, resolve the logical controller
+   identity, and initialize the configured storage units and workers.
+2. Send NISCA group announcements. Valid traffic is associated with a bounded
+   peer pool. NISCA establishes a channel and PPD confirms the path and
+   remote SCS identity. Channel state and remote node identity are kept
+   separately so a node can reconnect.
+3. Answer SCS directory queries for the enabled disk and tape services. The
+   client opens its service connection and enumerates units. The target
+   processes unit status, online, and access commands before normal data I/O.
+4. On disconnect, retire the old connection generation and its transfers.
+   Completions belonging to an old generation may release their resources
+   without completing a request on a new path.
+
+The default dynamic profile keeps known node identities for the lifetime of
+the process. An accepted change of a peer's Ethernet address can reopen its
+path without creating another node identity. When a directory response
+advertises a service and the corresponding connection fails to appear, the
+controller can retry that peer's path once per remote PPD incarnation. The
+current policy uses a 90-second timer and waits for the daemon to become idle.
+
+## Data and completion paths
+
+```text
+OpenVMS client
+  Ethernet / NISCA / PPD / SCS
+    MSCP disk target  -> per-device worker -> image, block device, or CD-ROM
+    TMSCP tape target -> per-device worker -> non-rewinding tape device
+```
+
+**Disk reads.** The target validates the unit, access state, byte count, and
+logical block range. The backend reads the requested bytes. The event loop
+then sends the data through the SCS block-transfer engine and completes the
+command. Request state and its buffer stay valid until the relevant
+worker and transport stages are finished.
+
+**Disk writes.** The target validates write access, requests the data from the
+client, and waits for the receive transfer to finish. Only then does it submit
+the local write. A normal successful write uses exact I/O followed by
+`fdatasync`. When comparison is requested, the backend verifies the written
+bytes. A lost connection or reply can leave the client uncertain whether the
+write reached storage. The protocol path does not guarantee exactly-once
+execution or survival through physical power loss.
+
+**Tape operations.** Each tape unit has an exclusive owner because the drive
+has one physical position. One worker serializes record I/O, file marks, and
+position changes. Read data is returned through the same SCS transfer
+machinery as disk data. A disconnect during an operation can leave position
+or completion uncertain. In this case the daemon can require a restart
+instead of repeating the operation automatically.
+
+**Shared disks.** Multiple nodes in one cluster can use a disk unit. Access
+state is tracked per host. The daemon retains one handle and worker per
+backend. The clients coordinate updates to Files-11 through their own
+cluster services.
+
+## Resource ownership and errors
+
+- YAML permits eight devices total and up to eight peer slots. The MSCP and
+  TMSCP targets each have eight command slots. Per-device queues allow up to
+  eight disk jobs or four tape jobs. A normal data transfer is bounded to
+  1 MiB.
+- Requests, SCS connections, and transfers carry generation information
+  to reject stale completions. An in-flight worker keeps its buffer until
+  it returns, even when the remote request has been retired.
+- File images use an exclusive cooperative lock. Fixed block devices use
+  an exclusive open and check capacity and device identity. Arrange exclusive
+  use at the host level, including by other programs that ignore locks.
+- A changed optical disc invalidates that unit's media state. Reopen the
+  daemon after dismounting and checking the replacement media. A changed
+  block or tape backend can require a new process. Device nodes are chosen
+  from the configured paths.
+- The main loop runs periodic transport and transfer checks. When stopping
+  it attempts to drain pending work, closes paths, joins device workers,
+  then releases their backends. A blocked kernel I/O can outlast the
+  network drain timer. See [stopping and maintenance](OPERATIONS.md#stopping-and-maintenance).
+
+The module boundaries allow tests to substitute time, frame delivery, and
+backend results independently. The automated suite covers codecs, state
+machines, storage operations, mixed backends, and service configuration.
+Compatibility with a particular OpenVMS release also depends on live
+discovery and I/O on that client. The [README](../README.md) lists tested
+client platforms.
+The [project history](HISTORY.md) describes the hardware tests and the
+decisions that shaped this design.

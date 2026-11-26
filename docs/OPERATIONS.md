@@ -1,0 +1,144 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Created by mlevitin & Codex. -->
+
+# Operations guide
+
+## Build and install
+
+Use a Linux toolchain with C11, POSIX threads, and Linux UAPI headers.
+The build requires 8-bit bytes and 64-bit file offsets. CMake 3.16 or newer
+builds the daemon, the passive diagnostic tool, and the offline wire decoder.
+The source tree includes the YAML parser.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+python3 -m unittest discover -s tests
+DESTDIR="$PWD/build/stage" cmake --install build
+```
+
+Inspect the staging tree before installing its contents on a host. It
+contains the binaries, systemd unit, sysusers and tmpfiles definitions,
+configuration examples, and documentation. Build a binary TGZ with
+`cpack --config build/CPackConfig.cmake -B dist`. On a system without CMake,
+use `sh tools/test_native_cc.sh build/native-cc`, then
+`sh tools/stage_fallback_install.sh build/native-cc "$PWD/build/stage" /usr`.
+The [README](../README.md#toolchain-requirements) lists all build tools and
+the [Docker build targets](../README.md#docker-build) for native testing
+and PPC32 big-endian package export.
+See [Docker Compose](COMPOSE.md) to export a package or run the x64 service in a container.
+
+## First configuration
+
+1. Install the staged files or binary package. If your packaging workflow
+   does not apply the shipped sysusers and tmpfiles definitions, apply them
+   with `sudo systemd-sysusers mscpd.conf` and
+   `sudo systemd-tmpfiles --create mscpd.conf`. The unit expects the
+   `mscpd` account and the supplementary groups `disk`, `cdrom`,
+   and `tape` to exist.
+2. Use the [service configuration example](../configs/mscpd-service.yaml.example)
+   to create `/etc/mscpd/mscpd.yaml`. Set the cluster Ethernet interface,
+   group, controller name, and allocation class. Review the
+   [configuration reference](CONFIGURATION.md) for the supported fields.
+3. Prepare a dedicated file image with known contents or an explicitly
+   selected device. Start in read-only mode. Verify that no other daemon,
+   mount, or storage service owns the backend. The example names two images,
+   so either supply both or remove the second entry.
+4. Install the cluster password file at the path selected in the YAML
+   configuration. Use mode `0600` and give ownership to `mscpd`. For an
+   initial install from an administrator-controlled local file, use
+   `sudo install -o mscpd -g mscpd -m 0600 /secure/cluster-password /etc/mscpd/cluster-password`.
+   Keep secret values out of command-line arguments and shared logs.
+5. Verify that the service account can traverse the configuration and image
+   directories and open the selected backends. Group permissions for physical
+   devices still have to allow the requested operation. The unit grants
+   `CAP_NET_RAW` to the service and limits network sockets to AF_PACKET.
+
+Use a trusted cluster Ethernet segment. Before enabling a newly configured
+controller, check for identity and unit-name collisions in the cluster.
+
+## Validate and start
+
+With the programs installed under `/usr/sbin`, run these commands after
+installing the configuration and storage:
+
+```sh
+sudo -u mscpd /usr/sbin/mscpd-nisca-active --config /etc/mscpd/mscpd.yaml --validate-config-only
+sudo -u mscpd /usr/sbin/mscpd-nisca-active --config /etc/mscpd/mscpd.yaml --preflight-config
+sudo systemctl daemon-reload
+sudo systemctl start mscpd.service
+sudo systemctl status mscpd.service
+journalctl -u mscpd.service -b
+```
+
+The first diagnostic validates configuration syntax and supported fields.
+The second checks the password file and attempts to open each backend
+without opening the network. The service repeats preflight before launch
+with a 15-second readiness window. It retries eligible transient failures,
+such as a missing or busy block device, within that window. The direct
+preflight command checks host permissions. The packaged preflight also
+runs within the unit's systemd restrictions.
+
+From OpenVMS, use `SHOW CLUSTER` and `SHOW DEVICE/FULL` to confirm discovery
+and that the expected MSCP or TMSCP unit belongs to the controller. Start
+with a controlled read from a known volume. Once the expected controller is
+visible and I/O works, enable startup if desired with
+`sudo systemctl enable mscpd.service`.
+
+## Enabling writes
+
+Set `access: read-write` only for the intended unit and use media dedicated
+to the cluster. The default unit mounts `/var/lib/mscpd` read-only inside its
+systemd sandbox. For writable files in that directory, review the
+[example drop-in](../packaging/mscpd-write.conf.example) and place it under
+`/etc/systemd/system/mscpd.service.d/`. The example keeps `/etc/mscpd`
+read-only and opens `/var/lib/mscpd` for writes, subject to its ordinary
+Linux permissions. Reload systemd and apply the change using the stop and
+start procedure below. An optical backend always remains read-only.
+
+OpenVMS coordinates Files-11 access within the cluster. Keep the backing
+storage unavailable to other writers. A file image's cooperative lock
+depends on other processes honoring it. A writable tape remains exclusive
+to one OpenVMS owner at a time. See the [write completion path](ARCHITECTURE.md#data-and-completion-paths)
+for the durability and recovery boundaries.
+
+## Stopping and maintenance
+
+1. Quiesce clients and dismount all affected units on OpenVMS.
+2. Stop with `sudo systemctl stop mscpd.service`.
+3. Check `systemctl status mscpd.service` and the journal. Verify that the
+   daemon has exited and released its devices before copying an image,
+   changing device mappings, or handing media to another process.
+4. Make the configuration or storage changes, then validate, run preflight,
+   start the service, and rediscover the same units from OpenVMS.
+
+The daemon attempts a five-second network drain. The systemd unit allows
+30 seconds for service stop, including cleanup. Blocked kernel I/O can
+hold a worker beyond the network drain. Treat a timeout or cleanup error as
+an incomplete stop. Inspect the kernel log and whether the daemon still owns
+the device before touching the backend. Shutdown status alone may miss a
+late cleanup error in the current implementation.
+
+For a planned upgrade, keep a copy of the previous package and configuration,
+quiesce the clients, and check the new build with preflight before opening
+the volumes again. Copy or back up disk images only after confirming
+the old process has released them. Recover uncertain writes or tape
+position from the OpenVMS client and the media state.
+
+## Troubleshooting
+
+| Symptom | Checks |
+| --- | --- |
+| Configuration rejected | Run `--validate-config-only` and inspect the reported field, line, or schema error. |
+| Password or backend fails preflight | Check path, mode, directory traversal, device type, and ownership. If the direct check passes and the service fails, inspect the unit's sandbox and supplementary groups. |
+| Service runs but the controller is absent | Check the selected interface, cluster group and password, the controller's identity, and available peer slots. Raw Ethernet access needs `CAP_NET_RAW`. |
+| Controller is visible but a unit is absent | Check the configured service, unit number, allocation class, and OpenVMS SCS connection. Confirm that the intended unit opened at startup. |
+| A write is rejected | Check the YAML access mode, Linux permissions, the systemd write drop-in when required, and physical write protection. |
+| A drive changes media or disappears | Check device identity and the relevant Linux driver messages. Dismount when possible. Use a new daemon process after confirming the path and intended medium. |
+| A tape command loses its connection | Check the tape owner and current media position. An interrupted motion or write can require restart and position recovery before normal I/O resumes. |
+
+The active process logs layer, action, peer, unit, and completion information
+where available. Preserve host-local logs for diagnosis. Review any capture
+before sharing it, since wire traffic can include authorization fields and
+storage data.

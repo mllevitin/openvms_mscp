@@ -1,0 +1,103 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Created by mlevitin & Codex. -->
+
+# Configuration reference
+
+The packaged service reads `/etc/mscpd/mscpd.yaml`. A direct launch can
+select another file with `mscpd-nisca-active --config /absolute/path.yaml`.
+The daemon reads the file at launch. To apply changes, stop and start the
+service using the [operations guide](OPERATIONS.md).
+
+## YAML format
+
+Version 1 accepts one YAML document up to 64 KiB. Use a mapping with
+`version`, `network`, `authorization`, `controller`, and `devices`.
+All five keys are required. Unknown or duplicate keys, anchors, aliases,
+explicit tags, and directives are rejected. Write numbers as decimal digits.
+String values are case-sensitive unless noted below. Required fields have no
+default. The file paths in this document are examples.
+
+### Network and controller identity
+
+| Key | Required | Accepted values and effect |
+| --- | --- | --- |
+| `version` | Yes | `1` selects the only supported configuration schema. |
+| `network.interface` | Yes | Name of the Linux interface carrying cluster Ethernet traffic. The parser accepts up to 63 bytes and the OS applies its own interface name limit. The daemon binds to the selected interface and reads its Ethernet MAC. |
+| `network.group` | Yes | NISCA cluster group number, 1–65279. It must match the target cluster. |
+| `network.accept_cluster_peers` | Yes | Size of the dynamic peer pool, 1–8. Reserve room for every expected member identity. A reconnection of a known node reuses its slot. The current process retains slots for departed identities. |
+| `network.scs_system_id` | No | Six hexadecimal octets in wire order, separated by colons. At least one of the first two octets must be nonzero. By default the last two octets of the interface MAC are used as the first two SCS octets and the remaining four are zero. For example, a MAC ending in `34:12` gives `34:12:00:00:00:00`. Use an override when the default would collide, is invalid, or must remain stable across adapter changes. |
+| `controller.profile` | Yes | `cmdnas-hsc` selects the standalone HSC-compatible controller profile. |
+| `controller.node_name` | Yes | PPD controller name, 1–7 uppercase ASCII letters, digits, dollar signs, or underscores. Choose a unique name within the cluster. |
+| `controller.allocation_class` | Yes | Allocation class, 1–255. It contributes to the cluster-wide device name. For example, class 17 and disk unit 1 give `$17$DUA1:`. Check names for collisions before starting the service. |
+
+The Ethernet source MAC comes from `network.interface`. An explicit SCS ID
+changes the controller's logical identity, while the NIC retains its MAC. YAML
+uses dynamic peer discovery. Static remote address triplets are available only
+in the direct diagnostic CLI.
+
+### Authorization
+
+`authorization.password_file` is required and takes one absolute path.
+Use a regular file owned by the daemon account with mode `0600`. The daemon
+rejects a symbolic link at the password path and any group or other permission
+bits. Use the cluster password as plain text, 1–31 characters from
+`A–Z`, `a–z`, `0–9`, `$`, and `_`. Lowercase ASCII is normalized
+to uppercase. A final LF or CRLF is removed. Store the value only in this
+file and ensure the account running the daemon can traverse its parent
+directories. For the installed unit, use `/etc/mscpd/cluster-password`.
+
+### Devices and backends
+
+`devices` contains 1–8 entries total. Every entry has these required fields:
+
+| Key | Accepted values and effect |
+| --- | --- |
+| `service` | `mscp` for random-access disk or optical storage, `tmscp` for sequential tape. A peer can connect to a service when the configuration includes at least one device for that service. |
+| `unit` | 1–255 for MSCP. 0–255 for TMSCP. Each `service` and `unit` pair must be unique. |
+| `access` | `read-only` or `read-write`. Optical devices require `read-only`. Write permission also depends on the Linux file or device, the service sandbox, and any physical write protection. |
+| `backend.type` | The explicit backend type from the table below. The daemon selects a backend using this field. |
+| `backend.path` | Absolute path to the image or device. The parser accepts a path of up to 4095 bytes. Back each unit with a separate storage object. Two names for the same underlying object do not represent independent devices. |
+
+| Type | Service | Path and prerequisites |
+| --- | --- | --- |
+| `file-image` | MSCP | An existing regular file with positive size aligned to 512 bytes. The daemon presents the file as an opaque disk image. |
+| `block-device` | MSCP | A Linux block device with fixed media, including a disk or an FC LUN exposed by Linux. Use an administrator-selected stable path such as a `/dev/disk/by-id/` alias. The daemon checks device identity and claims the device at open. |
+| `optical-device` | MSCP | A Linux optical block device, for example `/dev/sr0`. Insert a readable disc before startup. The backend uses Linux CD-ROM status and media-change interfaces. |
+| `tape-device` | TMSCP | A non-rewinding Linux tape character device, for example `/dev/nst0` or a stable `-nst` alias. The drive may start empty if its driver can open it and report the media status. Tape position is shared by the hardware, so only one client owns a tape unit at a time. |
+
+For writable disk images under systemd, install the opt-in drop-in described
+in [enabling writes](OPERATIONS.md#enabling-writes). The same on-wire access
+rules apply when launching the daemon directly.
+
+## Complete examples
+
+- [Read-only systemd profile with two file images](../configs/mscpd-service.yaml.example)
+- [Mixed disk, optical, and tape template](../configs/mscpd.yaml.example)
+
+Start from the read-only profile. Remove an entire device entry if its
+backend is absent. In the mixed template, replace placeholder paths with
+actual local paths. Uncomment the optical entry only when the drive and
+disc are available. On Linux, confirm the exact identity and type of each
+storage device before serving it to a client.
+
+## Validation and diagnostic CLI
+
+| Invocation | Effect |
+| --- | --- |
+| `--config FILE --validate-config-only` | Loads YAML and validates the schema and runtime settings. It leaves the network, password file, and storage backends unopened. |
+| `--config FILE --preflight-config` | Checks the password file and opens, checks, and releases the configured backends. It leaves the network unopened. |
+| `--config FILE --preflight-config --preflight-wait-ms N` | Retries eligible readiness failures for up to 1–60,000 ms. Without this flag, preflight makes one attempt. The packaged unit requests 15,000 ms. |
+| `--config FILE` | Starts the controller with dynamic peer discovery and runs until stopped. |
+
+Validation and preflight are mutually exclusive. The YAML form accepts only
+the extra flags listed above. Use the direct diagnostic CLI separately when
+you need a bounded run, a probe, or static peers.
+
+| Direct CLI setting | Arguments |
+| --- | --- |
+| Interface and identity | `--interface IFACE`, `--group N`, `--node-name NAME`, `--controller-profile cmdnas-hsc`, `--cluster-password-file /PATH`. Use `--scs-system-id ID` for an explicit SCS identity. |
+| Peer selection | Use `--accept-cluster-peers N` for dynamic discovery, or supply the full static triplet `--remote-mac`, `--remote-system`, `--remote-scs-system`. For a second peer, supply the corresponding `--remote2-*` triplet. MAC, NISCA system ID, and SCS system ID are distinct fields. |
+| Lifetime | Use `--run-forever` or `--duration-ms N` with 1–3,600,000 ms. Active diagnostics require `--active-confirmed`. |
+| Probes | `--scs-probe` checks SCS. `--tmscp-probe` advertises the tape service for connection diagnostics. Use YAML to attach a tape backend. |
+| Disk exports | Select `--mscp-read-only` or `--mscp-read-write` with `--allocation-class N`. The single-image flags are `--read-only-image` and `--writable-image`. The numbered flags take `UNIT:/ABS/PATH` and include `--read-only-unit`, `--writable-unit`, `--read-only-block-unit`, `--writable-block-unit`, and `--read-only-optical-unit`. Use one of the two forms. A read-write profile requires at least one writable unit. |
+| Non-network diagnostics | `--validate-config-only`, `--preflight-config`, and `--preflight-wait-ms N` apply as described above. |

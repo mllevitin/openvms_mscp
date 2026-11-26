@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+# Created by mlevitin & Codex.
+
+name: mscpd-x64
+services:
+  package:
+    profiles: [build]
+    platform: linux/amd64
+    build:
+      context: .
+      target: native-package
+    network_mode: none
+    command: ["/bin/sh", "-ec", "cp /out/*.tar.gz /artifacts/"]
+    volumes:
+      - type: bind
+        source: ./dist/native
+        target: /artifacts
+        bind:
+          create_host_path: false
+
+  mscpd:
+    platform: linux/amd64
+    build:
+      context: .
+      target: x64-runtime
+    network_mode: host
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    stop_grace_period: 30s
+    volumes:
+      - type: bind
+        source: ${MSCPD_CONFIG_DIR:-/etc/mscpd}
+        target: /etc/mscpd
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${MSCPD_DATA_DIR:-/var/lib/mscpd}
+        target: /var/lib/mscpd
+        bind:
+          create_host_path: false
