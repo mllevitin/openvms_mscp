@@ -109,6 +109,8 @@ static void push_completion_locked(
 
     worker->completions[tail] = *completion;
     ++worker->completion_count;
+    /* Publish the readiness byte before a consumer can take this completion. */
+    notify_reactor(worker);
 }
 
 static struct mscpd_storage_job pop_work_locked(struct mscpd_storage_worker *worker)
@@ -155,7 +157,6 @@ static void cancel_remaining_locked(struct mscpd_storage_worker *worker)
         };
 
         push_completion_locked(worker, &completion);
-        notify_reactor(worker);
     }
 }
 
@@ -188,7 +189,6 @@ static void *worker_main(void *argument)
         worker->running = false;
         push_completion_locked(worker, &completion);
         (void)pthread_mutex_unlock(&worker->mutex);
-        notify_reactor(worker);
     }
 }
 
@@ -346,7 +346,6 @@ enum mscpd_storage_worker_status mscpd_storage_worker_cancel_queued(
             completion.result.saved_errno = 0;
             push_completion_locked(worker, &completion);
             (void)pthread_mutex_unlock(&worker->mutex);
-            notify_reactor(worker);
             return MSCPD_STORAGE_WORKER_OK;
         }
     }
@@ -374,8 +373,8 @@ enum mscpd_storage_worker_status mscpd_storage_worker_take_completion(
     worker->completion_head = (worker->completion_head + 1U) % worker->capacity;
     --worker->completion_count;
     --worker->outstanding;
-    (void)pthread_mutex_unlock(&worker->mutex);
     consume_notification(worker);
+    (void)pthread_mutex_unlock(&worker->mutex);
     return MSCPD_STORAGE_WORKER_OK;
 }
 

@@ -1387,6 +1387,9 @@ static void test_worker_backend_lanes(struct test_environment *environment)
         == MSCPD_STORAGE_WORKER_OK);
     CHECK(mscpd_storage_worker_stop(second_worker, &saved_error)
         == MSCPD_STORAGE_WORKER_OK);
+    CHECK(poll(&blocked_descriptor, 1U, 0) == 0);
+    blocked_descriptor.fd = mscpd_storage_worker_notification_fd(second_worker);
+    CHECK(poll(&blocked_descriptor, 1U, 0) == 0);
     CHECK(mscpd_storage_worker_destroy(&first_worker)
         == MSCPD_STORAGE_WORKER_OK);
     CHECK(mscpd_storage_worker_destroy(&second_worker)

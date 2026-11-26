@@ -472,6 +472,7 @@ static void test_worker(void)
         == MSCPD_TAPE_WORKER_OK);
     CHECK(mscpd_tape_worker_take_completion(worker, &completion)
         == MSCPD_TAPE_WORKER_STOPPED);
+    CHECK(poll(&descriptor, 1U, 0) == 0);
     CHECK(mscpd_tape_worker_destroy(&worker) == MSCPD_TAPE_WORKER_OK);
     CHECK(worker == NULL);
     CHECK(mscpd_tape_close(&tape).status == MSCPD_TAPE_OK);
