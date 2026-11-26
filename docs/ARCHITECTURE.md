@@ -103,8 +103,14 @@ cluster services.
 
 ## Resource ownership and errors
 
-- YAML permits eight devices total and up to eight peer slots. The MSCP and
-  TMSCP targets each have eight command slots. Per-device queues allow up to
+- YAML permits eight devices total and up to eight peer slots. The controller
+  grants each disk connection `controller.mscp_credits` incoming SCS credits
+  (default 8). It reserves space for that many command headers per configured
+  peer. With the default grant, two clients can have sixteen disk commands
+  awaiting replies. A READ whose end message has been committed can still
+  occupy an execution slot until its final transport ACK. Waiting commands
+  consume no I/O buffers. The disk target has eight execution slots, and
+  the tape target has its own eight command slots. Per-device queues allow up to
   eight disk jobs or four tape jobs. A normal data transfer is bounded to
   1 MiB.
 - Requests, SCS connections, and transfers carry generation information

@@ -36,6 +36,9 @@ controller:
   # MSCP allocation class used in cluster-wide device names, range 1..255.
   allocation_class: 1
 
+  # Initial SCS credits per MSCP disk connection (2..128, default 8).
+  mscp_credits: 8
+
 # List of 1..8 devices. Each service/unit pair must be unique. The packaged
 # service reaches explicit block-device paths through normal Linux group
 # permissions; it does not scan /dev or select a device automatically.

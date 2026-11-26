@@ -62,6 +62,7 @@ struct mscpd_config {
     char controller_profile[32];
     char node_name[MSCPD_CONFIG_NODE_NAME_SIZE];
     uint8_t allocation_class;
+    uint16_t mscp_credits;
     struct mscpd_config_device devices[MSCPD_CONFIG_MAX_DEVICES];
     size_t device_count;
 };

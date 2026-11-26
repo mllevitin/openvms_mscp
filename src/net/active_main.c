@@ -8,6 +8,7 @@
 #include "mscpd/daemon/tape_worker.h"
 #include "mscpd/daemon/shutdown.h"
 #include "mscpd/mscp/target.h"
+#include "mscpd/mscp/limits.h"
 #include "mscpd/nisca/authorization.h"
 #include "mscpd/nisca/transport.h"
 #include "mscpd/scs/session.h"
@@ -3695,6 +3696,26 @@ static void destroy_mscp_runtime(struct active_runtime *runtime)
     runtime->unit_count = 0U;
 }
 
+static uint16_t disk_connection_credits(const struct active_options *options)
+{
+    return options->loaded_config.mscp_credits != 0U
+        ? options->loaded_config.mscp_credits : MSCPD_MSCP_CREDITS_DEFAULT;
+}
+
+static struct mscpd_scs_session_config active_scs_config(
+    const struct active_options *options
+)
+{
+    struct mscpd_scs_session_config config =
+        mscpd_scs_target_ro_config(options->local_scs_system_id);
+
+    config.disk.initial_credit = disk_connection_credits(options);
+    if (config.maximum_credit < config.disk.initial_credit) {
+        config.maximum_credit = config.disk.initial_credit;
+    }
+    return config;
+}
+
 static bool initialise_mscp_runtime(struct active_runtime *runtime)
 {
     struct mscpd_mscp_target_config target_config =
@@ -3746,6 +3767,7 @@ static bool initialise_mscp_runtime(struct active_runtime *runtime)
         }
     }
     target_config.maximum_hosts = (uint8_t)runtime->peer_limit;
+    target_config.credits_per_host = disk_connection_credits(&runtime->options);
     if (mscpd_mscp_target_create(&target_config, &runtime->mscp)
         != MSCPD_MSCP_TARGET_OK) {
         destroy_mscp_runtime(runtime);
@@ -4017,7 +4039,7 @@ static struct active_peer *discover_peer(
         runtime->failed = true;
         return NULL;
     }
-    scs_config = mscpd_scs_target_ro_config(runtime->options.local_scs_system_id);
+    scs_config = active_scs_config(&runtime->options);
     if (!runtime->options.mscp_enabled
         && (runtime->options.tmscp_probe || runtime->options.tmscp_enabled)
         && !mscpd_scs_session_config_disable_disk(&scs_config)) {
@@ -4390,7 +4412,7 @@ int main(int argc, char **argv)
         (void)fprintf(stderr, "Local interface identity rejected\n");
         goto cleanup;
     }
-    scs_config = mscpd_scs_target_ro_config(runtime.options.local_scs_system_id);
+    scs_config = active_scs_config(&runtime.options);
     if (!runtime.options.mscp_enabled
         && (runtime.options.tmscp_probe || runtime.options.tmscp_enabled)
         && !mscpd_scs_session_config_disable_disk(&scs_config)) {
@@ -4623,7 +4645,7 @@ int main(int argc, char **argv)
                 break;
             }
         }
-        if (!runtime.failed && runtime.options.mscp_writable
+        if (!runtime.failed && runtime.options.mscp_enabled
             && mscpd_mscp_target_outstanding(runtime.mscp) != 0U
             && mscpd_mscp_target_pump(runtime.mscp,
                 process_mscp_action, &runtime) != MSCPD_MSCP_TARGET_OK) {

@@ -4,6 +4,7 @@
 
 #include "mscpd/mscp/target.h"
 
+#include "mscpd/mscp/limits.h"
 #include "mscpd/wire/mscp.h"
 
 #include <stdlib.h>
@@ -82,17 +83,19 @@ struct target_unit {
 struct mscpd_mscp_target {
     struct mscpd_mscp_target_config config;
     struct target_unit units[MSCPD_MSCP_TARGET_MAX_UNITS];
+    bool serialise_commands;
     bool dispatching;
     size_t outstanding;
     size_t queued;
+    struct host_state hosts[MSCPD_MSCP_ACCESS_MAX_HOSTS];
+    struct request requests[MSCPD_MSCP_TARGET_MAX_COMMANDS];
     struct {
         struct mscpd_mscp_host_handle host;
+        uint32_t reference;
         uint16_t unit;
         size_t size;
         uint8_t bytes[MSCPD_MSCP_TARGET_MESSAGE_MAX];
-    } queue[MSCPD_MSCP_TARGET_MAX_COMMANDS];
-    struct host_state hosts[MSCPD_MSCP_ACCESS_MAX_HOSTS];
-    struct request requests[MSCPD_MSCP_TARGET_MAX_COMMANDS];
+    } queue[];
 };
 
 static uint64_t identifier_from_system(
@@ -124,6 +127,7 @@ struct mscpd_mscp_target_config mscpd_mscp_target_config_init(
     memset(&config, 0, sizeof(config));
     config.maximum_commands = MSCPD_MSCP_TARGET_MAX_COMMANDS;
     config.maximum_hosts = 1U;
+    config.credits_per_host = MSCPD_MSCP_CREDITS_DEFAULT;
     config.allocation_class = allocation_class;
     config.controller_timeout = 20U;
     config.controller_identifier = identifier_from_system(system_id, 4U, 1U);
@@ -205,6 +209,9 @@ bool mscpd_mscp_target_config_valid(const struct mscpd_mscp_target_config *confi
 
     if (config == NULL || config->maximum_commands == 0U
         || config->maximum_commands > MSCPD_MSCP_TARGET_MAX_COMMANDS
+        || (config->credits_per_host != 0U
+            && config->credits_per_host < MSCPD_MSCP_CREDITS_MIN)
+        || config->credits_per_host > MSCPD_MSCP_CREDITS_MAX
         || config->maximum_hosts == 0U
         || config->maximum_hosts > MSCPD_MSCP_ACCESS_MAX_HOSTS
         || config->allocation_class == 0U || config->unit_count == 0U
@@ -235,18 +242,29 @@ enum mscpd_mscp_target_status mscpd_mscp_target_create(
 )
 {
     struct mscpd_mscp_target *target;
+    uint16_t credits;
+    size_t waiting_slots;
 
     if (result == NULL || !mscpd_mscp_target_config_valid(config)) {
         return MSCPD_MSCP_TARGET_INVALID;
     }
     *result = NULL;
-    target = calloc(1U, sizeof(*target));
+    /* At most one disk connection per host. Each queued message holds its
+     * incoming SCS credit until a reply is prepared or sent. */
+    credits = config->credits_per_host != 0U
+        ? config->credits_per_host : MSCPD_MSCP_CREDITS_DEFAULT;
+    waiting_slots = (size_t)config->maximum_hosts * credits;
+    target = calloc(1U, sizeof(*target) + waiting_slots * sizeof(target->queue[0]));
     if (target == NULL) {
         return MSCPD_MSCP_TARGET_CAPACITY;
     }
     target->config = *config;
+    target->config.credits_per_host = credits;
     for (size_t index = 0U; index < config->unit_count; ++index) {
         target->units[index].config = config->units[index];
+        if (config->units[index].writable) {
+            target->serialise_commands = true;
+        }
         if (mscpd_mscp_unit_access_create(config->maximum_hosts,
             &target->units[index].access) != MSCPD_MSCP_ACCESS_OK) {
             while (index != 0U) {
@@ -424,16 +442,9 @@ static struct target_unit *find_next_unit(
     return NULL;
 }
 
-static bool target_has_writable_units(const struct mscpd_mscp_target *target)
+static size_t execution_limit(const struct mscpd_mscp_target *target)
 {
-    size_t index;
-
-    for (index = 0U; index < target->config.unit_count; ++index) {
-        if (target->units[index].config.writable) {
-            return true;
-        }
-    }
-    return false;
+    return target->serialise_commands ? 1U : target->config.maximum_commands;
 }
 
 static bool put_header(
@@ -968,15 +979,9 @@ static void handle_gtcmd(
         progress = request->progress;
     } else {
         for (size_t index = 0U; index < target->queued; ++index) {
-            uint32_t reference = 0U;
-            uint16_t unit = 0U;
-            struct mscpd_span pending = {target->queue[index].bytes,
-                target->queue[index].size};
-
-            (void)mscpd_wire_read_le32(pending, 0U, &reference);
-            (void)mscpd_wire_read_le16(pending, 4U, &unit);
             if (host_equal(target->queue[index].host, host)
-                && reference == target_reference && unit == command->header.unit) {
+                && target->queue[index].reference == target_reference
+                && target->queue[index].unit == command->header.unit) {
                 progress = UINT32_MAX;
                 break;
             }
@@ -1192,28 +1197,40 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
         return MSCPD_MSCP_TARGET_OK;
     }
     unit = find_unit(target, command.header.unit);
-    if (target_has_writable_units(target) && unit_ordered(opcode)
-        && !target->dispatching) {
+    if (!target->dispatching && unit_ordered(opcode)
+        && (target->serialise_commands || opcode == MSCP_OP_READ)) {
         struct mscpd_mscp_request_handle duplicate;
+        size_t awaiting_reply = 0U;
 
         if (find_command(target, host, command.header.unit,
                 command.header.command_reference, &duplicate) != NULL) {
             return MSCPD_MSCP_TARGET_PROTOCOL;
         }
-        for (size_t index = 0U; index < target->queued; ++index) {
-            uint32_t reference = 0U;
-            (void)mscpd_wire_read_le32((struct mscpd_span){target->queue[index].bytes,
-                target->queue[index].size}, 0U, &reference);
-            if (host_equal(target->queue[index].host, host)
-                && reference == command.header.command_reference) {
-                return MSCPD_MSCP_TARGET_PROTOCOL;
+        for (size_t index = 0U; index < target->config.maximum_commands; ++index) {
+            const struct request *request = &target->requests[index];
+
+            /* A READ end returns credit before its final transport ACK. */
+            if (request->used && !request->end_committed
+                && host_equal(request->host, host)) {
+                ++awaiting_reply;
             }
         }
-        if (target->outstanding != 0U || target->queued != 0U) {
-            if (target->outstanding + target->queued >= target->config.maximum_commands
-                || raw.size > sizeof(target->queue[0].bytes)) {
+        for (size_t index = 0U; index < target->queued; ++index) {
+            if (host_equal(target->queue[index].host, host)) {
+                ++awaiting_reply;
+                if (target->queue[index].reference == command.header.command_reference) {
+                    return MSCPD_MSCP_TARGET_PROTOCOL;
+                }
+            }
+        }
+        if (awaiting_reply >= target->config.credits_per_host) {
+            return MSCPD_MSCP_TARGET_CAPACITY;
+        }
+        if (target->queued != 0U || target->outstanding >= execution_limit(target)) {
+            if (raw.size > sizeof(target->queue[0].bytes)) {
                 return MSCPD_MSCP_TARGET_CAPACITY;
             }
+            target->queue[target->queued].reference = command.header.command_reference;
             target->queue[target->queued].size = raw.size;
             target->queue[target->queued].host = host;
             target->queue[target->queued].unit = command.header.unit;
@@ -1323,7 +1340,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
         if (unit == NULL) {
             basic_end(&emitted, command.header.command_reference,
                 command.header.unit, opcode, MSCP_ST_OFFLN, 12U);
-        } else if (unit_has_work(target, command.header.unit)) {
+        } else if (!target->dispatching && unit_has_work(target, command.header.unit)) {
+            /* Only commands preceding AVAIL can keep the unit busy. */
             return MSCPD_MSCP_TARGET_BAD_STATE;
         } else {
             /* MD_SPNDW releases the unit; a file image has no spindle.
@@ -1409,7 +1427,7 @@ enum mscpd_mscp_target_status mscpd_mscp_target_pump(
     if (target == NULL || action == NULL || target->dispatching) {
         return MSCPD_MSCP_TARGET_INVALID;
     }
-    while (target->outstanding == 0U && target->queued != 0U) {
+    while (target->queued != 0U && target->outstanding < execution_limit(target)) {
         uint8_t bytes[MSCPD_MSCP_TARGET_MESSAGE_MAX];
         struct mscpd_mscp_host_handle host = target->queue[0].host;
         size_t size = target->queue[0].size;

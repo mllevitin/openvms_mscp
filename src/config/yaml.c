@@ -3,6 +3,7 @@
  */
 
 #include "mscpd/config/yaml.h"
+#include "mscpd/mscp/limits.h"
 
 #include <yaml.h>
 
@@ -34,7 +35,8 @@ enum network_field {
 enum controller_field {
     CONTROLLER_PROFILE = 1U << 0,
     CONTROLLER_NODE = 1U << 1,
-    CONTROLLER_CLASS = 1U << 2
+    CONTROLLER_CLASS = 1U << 2,
+    CONTROLLER_CREDITS = 1U << 3
 };
 
 enum device_field {
@@ -467,6 +469,13 @@ static bool parse_controller(
                 goto invalid;
             }
             config->allocation_class = (uint8_t)number;
+        } else if (strcmp(key, "mscp_credits") == 0) {
+            if (!set_unique(&fields, CONTROLLER_CREDITS)
+                || !scalar_u32(value, MSCPD_MSCP_CREDITS_MIN,
+                    MSCPD_MSCP_CREDITS_MAX, &number)) {
+                goto invalid;
+            }
+            config->mscp_credits = (uint16_t)number;
         } else {
             set_error(error, MSCPD_CONFIG_SCHEMA, 0U,
                 "unknown controller field '%s'", key);
@@ -479,7 +488,7 @@ invalid:
             "invalid or duplicate controller field '%s'", key);
         return false;
     }
-    if (fields != required) {
+    if ((fields & required) != required) {
         set_error(error, MSCPD_CONFIG_SCHEMA, 0U,
             "required controller fields are missing");
         return false;
@@ -825,6 +834,7 @@ enum mscpd_config_status mscpd_config_load_text(
         return MSCPD_CONFIG_SYNTAX;
     }
     memset(config, 0, sizeof(*config));
+    config->mscp_credits = MSCPD_MSCP_CREDITS_DEFAULT;
     valid = parse_document(&document, config, error);
     yaml_document_delete(&document);
     yaml_parser_delete(&parser);

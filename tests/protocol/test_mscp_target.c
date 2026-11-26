@@ -718,6 +718,31 @@ static void test_writable_order(void)
     mscpd_mscp_target_destroy(target);
 }
 
+static void test_queued_available(void)
+{
+    struct action_log log;
+    struct mscpd_mscp_target *target = new_writable(&log);
+    struct mscpd_storage_result result = {MSCPD_STORAGE_OK, 0U, 0};
+    struct mscpd_mscp_request_handle flush;
+
+    writable_command(target, &log, 100U, 0x13U, 0U);
+    flush = log.actions[0].request;
+    writable_command(target, &log, 101U, 0x08U, 0U);
+    CHECK(log.count == 0U);
+    writable_command(target, &log, 102U, 0x09U, 0U);
+    CHECK(log.count == 0U);
+    CHECK(mscpd_mscp_target_storage_complete(target, flush, &result,
+        record_action, &log) == MSCPD_MSCP_TARGET_OK);
+    log.count = 0U;
+    CHECK(mscpd_mscp_target_pump(target, record_action, &log) == MSCPD_MSCP_TARGET_OK);
+    CHECK(log.count == 2U);
+    CHECK(decode_end(&log.actions[0]).header.command_reference == 101U);
+    CHECK(decode_end(&log.actions[0]).header.modifier_status == 0U);
+    CHECK(decode_end(&log.actions[1]).header.command_reference == 102U);
+    CHECK(target_online(target));
+    mscpd_mscp_target_destroy(target);
+}
+
 static void test_writable_failures(void)
 {
     const enum mscpd_storage_status statuses[] = {MSCPD_STORAGE_IO,
@@ -1188,6 +1213,7 @@ int main(void)
     test_end_ownership();
     test_available_spindown();
     test_writable_order();
+    test_queued_available();
     test_writable_failures();
     test_writable_abort_and_epoch();
     test_writable_bounds();

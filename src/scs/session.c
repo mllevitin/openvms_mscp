@@ -3,6 +3,7 @@
  */
 
 #include "mscpd/scs/session.h"
+#include "mscpd/mscp/limits.h"
 
 #include "mscpd/wire/scs.h"
 
@@ -82,7 +83,7 @@ struct mscpd_scs_session_config mscpd_scs_target_ro_config(
 
     memset(&config, 0, sizeof(config));
     config.maximum_connections = MSCPD_SCS_CONNECTION_HARD_MAX;
-    config.maximum_credit = MSCPD_SCS_CREDIT_HARD_MAX;
+    config.maximum_credit = MSCPD_SCS_CREDIT_DEFAULT_MAX;
     config.maximum_message = MSCPD_SCS_MESSAGE_HARD_MAX;
     config.handshake_timeout_ms = MSCPD_SCS_CONTROL_WATCHDOG_MS;
     config.initial_local_connection = UINT32_C(0x00010001);
@@ -95,7 +96,7 @@ struct mscpd_scs_session_config mscpd_scs_target_ro_config(
 
     config.disk.service = MSCPD_SCS_SERVICE_MSCP_DISK;
     memcpy(config.disk.process, disk_process_name, sizeof(config.disk.process));
-    config.disk.initial_credit = 8U;
+    config.disk.initial_credit = MSCPD_MSCP_CREDITS_DEFAULT;
     config.disk.minimum_credit = 1U;
     memcpy(config.disk.required_connection_data, disk_connect_data_prefix,
         sizeof(disk_connect_data_prefix) - 1U);
@@ -616,8 +617,13 @@ static bool credit_add_valid(
     uint16_t credit
 )
 {
-    return credit <= session->config.maximum_credit
-        && connection->send_credit <= session->config.maximum_credit - credit;
+    /* A disk client can grant reply credits in every command of a burst.
+     * Those credits belong to the client and consume no local request slots. */
+    uint32_t total = (uint32_t)connection->send_credit + credit;
+    uint32_t limit = connection->service == MSCPD_SCS_SERVICE_MSCP_DISK
+        ? UINT16_MAX : session->config.maximum_credit;
+
+    return credit <= session->config.maximum_credit && total <= limit;
 }
 
 static enum mscpd_scs_session_status send_application_internal(

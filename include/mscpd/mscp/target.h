@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Execution slots with generation-tagged handles. Waiting commands have no handle. */
 #define MSCPD_MSCP_TARGET_MAX_COMMANDS 8U
 #define MSCPD_MSCP_TARGET_MAX_UNITS 8U
 #define MSCPD_MSCP_TARGET_MAX_UNIT_NUMBER UINT16_C(255)
@@ -66,13 +67,14 @@ struct mscpd_mscp_unit_config {
 };
 
 struct mscpd_mscp_target_config {
-    uint8_t maximum_commands;
+    uint8_t maximum_commands; /* Concurrent execution slots. */
     uint8_t maximum_hosts;
     uint8_t allocation_class;
     uint8_t unit_count;
     uint16_t controller_timeout;
     uint64_t controller_identifier;
     struct mscpd_mscp_unit_config units[MSCPD_MSCP_TARGET_MAX_UNITS];
+    uint16_t credits_per_host; /* Zero selects the default disk connection grant. */
 };
 
 struct mscpd_mscp_action {
@@ -156,9 +158,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
     mscpd_mscp_action_fn action,
     void *action_context
 );
-/* the reactor starts a storage command only
- * after the previous command releases its resources. The FIFO is currently
- * shared by all configured units. Immediate commands bypass it. */
+/* Dispatch waiting commands in arrival order as execution slots become free.
+ * A target with writable units executes one ordered command at a time. */
 enum mscpd_mscp_target_status mscpd_mscp_target_pump(
     struct mscpd_mscp_target *target,
     mscpd_mscp_action_fn action,

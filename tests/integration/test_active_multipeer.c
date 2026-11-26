@@ -385,6 +385,7 @@ static void open_disk_connection(
         remote_connection, 10U, 2U, "V5.0");
     receive_scs(active_peer, bytes, size);
     CHECK(latest_accept(first, &accept));
+    CHECK(accept.common.credit == config->disk.initial_credit);
     size = encode_control(response, MSCPD_SCS_ACCP_RSP,
         accept.minimum_credit, MSCPD_SCS_STNORMAL,
         accept.common.source_connection, accept.common.destination_connection);
@@ -729,7 +730,7 @@ static void test_dynamic_peer_discovery(void)
     destroy_peer_protocols(&runtime);
 }
 
-static void initialise_runtime(struct active_runtime *runtime)
+static void initialise_runtime_with_credits(struct active_runtime *runtime, uint16_t credits)
 {
     static const uint8_t remote_mac[2][6] = {
         {0x02U, 0U, 0U, 0U, 0U, 2U},
@@ -761,10 +762,12 @@ static void initialise_runtime(struct active_runtime *runtime)
     memcpy(runtime->options.local_ethernet, "\x02\x00\x00\x00\x00\x01", 6U);
     memcpy(runtime->options.local_system_id, "\x11\x00\x00\x00\x00\x00", 6U);
     memcpy(runtime->options.local_scs_system_id, "\x21\x00\x00\x00\x00\x00", 6U);
-    scs_config = mscpd_scs_target_ro_config(runtime->options.local_scs_system_id);
+    runtime->options.loaded_config.mscp_credits = credits;
+    scs_config = active_scs_config(&runtime->options);
     target_config = mscpd_mscp_target_ro_config(
         runtime->options.local_scs_system_id, 223U, 4095U);
     target_config.maximum_hosts = 2U;
+    target_config.credits_per_host = disk_connection_credits(&runtime->options);
     target_config.units[0].writable = true;
     CHECK(mscpd_mscp_target_config_add_unit(&target_config, 7U, 4095U, false));
     CHECK(mscpd_mscp_target_create(&target_config, &runtime->mscp)
@@ -790,6 +793,75 @@ static void initialise_runtime(struct active_runtime *runtime)
     }
 }
 
+static void initialise_runtime(struct active_runtime *runtime)
+{
+    initialise_runtime_with_credits(runtime, 0U);
+}
+
+static void read_at_full_credit(struct active_runtime *runtime, uint16_t credits)
+{
+    struct mscpd_scs_connection_info connections[2];
+    struct pollfd worker = {
+        mscpd_storage_worker_notification_fd(runtime->units[0].worker), POLLIN, 0
+    };
+    uint8_t command[36];
+    uint8_t application[MSCPD_SCS_WIRE_HARD_MAX];
+    struct mscpd_mut_span body = {command, sizeof(command)};
+
+    for (size_t h = 0U; h < 2U; ++h) {
+        struct active_peer *peer = &runtime->peers[h];
+
+        CHECK(mscpd_scs_session_connection_info(peer->scs,
+            peer->current_mscp_connection, &connections[h]));
+        CHECK(connections[h].peer_credit_available == credits);
+        acknowledge_all_transmitted(peer);
+    }
+    for (uint32_t i = 0U; i < credits; ++i) {
+        for (size_t h = 0U; h < 2U; ++h) {
+            struct mscpd_scs_connection_info *info = &connections[h];
+            size_t size;
+
+            mscp_command(command, i + 10U, UINT16_C(0x4007), 0x21U);
+            CHECK(mscpd_wire_write_le32(body, 12U, MSCPD_STORAGE_BLOCK_SIZE) == MSCPD_WIRE_OK);
+            CHECK(mscpd_wire_write_le32(body, 20U, 1U) == MSCPD_WIRE_OK);
+            CHECK(mscpd_wire_write_le32(body, 24U, info->local_connection) == MSCPD_WIRE_OK);
+            size = encode_application(application, sizeof(application), info->local_connection,
+                info->remote_connection, command, sizeof(command));
+            receive_scs(&runtime->peers[h], application, size);
+        }
+    }
+    CHECK(mscpd_mscp_target_outstanding(runtime->mscp) == 2U * credits);
+    for (size_t h = 0U; h < 2U; ++h) {
+        struct active_peer *peer = &runtime->peers[h];
+        CHECK(mscpd_scs_session_connection_info(peer->scs,
+            peer->current_mscp_connection, &connections[h]));
+        CHECK(connections[h].peer_credit_available == 0U);
+    }
+    for (size_t i = 0U; i < 2U * credits; ++i) {
+        struct active_peer *peer = &runtime->peers[i % 2U];
+        int ready = poll(&worker, 1U, 1000);
+
+        CHECK(ready == 1);
+        if (ready != 1 || runtime->failed) {
+            return;
+        }
+        captured_count = 0U;
+        process_storage_completions(runtime, &runtime->units[0]);
+        acknowledge_all_transmitted(peer);
+        CHECK(mscpd_mscp_target_pump(runtime->mscp, process_mscp_action, runtime)
+            == MSCPD_MSCP_TARGET_OK);
+        CHECK(mscpd_mscp_target_outstanding(runtime->mscp) == 2U * credits - i - 1U);
+    }
+    for (size_t h = 0U; h < 2U; ++h) {
+        struct active_peer *peer = &runtime->peers[h];
+        CHECK(mscpd_scs_session_connection_info(peer->scs,
+            peer->current_mscp_connection, &connections[h]));
+        CHECK(connections[h].peer_credit_available == credits);
+        CHECK(connections[h].delivered_unreleased == 0U);
+    }
+    CHECK(!runtime->failed);
+}
+
 static void test_active_multipeer(void)
 {
     struct active_runtime runtime;
@@ -812,7 +884,7 @@ static void test_active_multipeer(void)
     int unit7_fd = mkstemp(unit7_path);
     int saved_error = 0;
 
-    initialise_runtime(&runtime);
+    initialise_runtime_with_credits(&runtime, 128U);
     memset(pattern, 0x7c, sizeof(pattern));
     CHECK(unit7_fd >= 0);
     if (unit7_fd < 0) {
@@ -861,7 +933,8 @@ static void test_active_multipeer(void)
     CHECK(runtime.peers[0].vc_generation != 0U
         && runtime.peers[1].vc_generation != 0U);
 
-    scs_config = mscpd_scs_target_ro_config(runtime.options.local_scs_system_id);
+    scs_config = active_scs_config(&runtime.options);
+    CHECK(scs_config.disk.initial_credit == 128U);
     open_disk_connection(&runtime.peers[0], &scs_config, UINT32_C(0xf3000006));
     open_disk_connection(&runtime.peers[1], &scs_config, UINT32_C(0xf4000006));
     CHECK(runtime.peers[0].current_mscp_connection.slot
@@ -931,6 +1004,10 @@ static void test_active_multipeer(void)
         CHECK(!unit7_io->used);
     }
 
+    end = send_mscp_command(&runtime.peers[1], 5U, UINT16_C(0x4007), 0x09U);
+    CHECK(end.header.modifier_status == 0U);
+    read_at_full_credit(&runtime, scs_config.disk.initial_credit);
+
     old_io = allocate_read(&runtime);
     CHECK(old_io != NULL);
     if (old_io == NULL) {
@@ -971,7 +1048,7 @@ static void test_active_multipeer(void)
         runtime.peers[1].mscp_host));
     end = send_mscp_command(&runtime.peers[1], 7U, UINT16_C(0x4001), 0x03U);
     CHECK(end.header.modifier_status == 0U);
-    CHECK(runtime.peers[1].mscp_commands == 3U);
+    CHECK(runtime.peers[1].mscp_commands == 4U + scs_config.disk.initial_credit);
 
 cleanup:
     runtime.shutting_down = true;
