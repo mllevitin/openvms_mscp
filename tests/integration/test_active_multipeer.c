@@ -878,6 +878,109 @@ static void read_at_full_credit(struct active_runtime *runtime, uint16_t credits
     CHECK(!runtime->failed);
 }
 
+static void send_without_reply_credit(struct active_peer *peer,
+    const struct mscpd_scs_connection_info *info, const uint8_t body[36])
+{
+    uint8_t message[MSCPD_SCS_WIRE_HARD_MAX];
+    size_t size = encode_application(message, sizeof(message), info->local_connection,
+        info->remote_connection, body, 36U);
+    CHECK(mscpd_wire_write_le16((struct mscpd_mut_span){message, size}, 6U, 0U) == MSCPD_WIRE_OK);
+    receive_scs(peer, message, size);
+}
+
+static void grant_reply_credit(struct active_peer *peer,
+    const struct mscpd_scs_connection_info *info, uint16_t credit)
+{
+    uint8_t message[MSCPD_SCS_CONTROL_MAX_SIZE];
+    size_t size = encode_control(message, MSCPD_SCS_CR_REQ, 0U, 0U,
+        info->local_connection, info->remote_connection);
+    CHECK(mscpd_wire_write_le16((struct mscpd_mut_span){message, size}, 6U, credit)
+        == MSCPD_WIRE_OK);
+    receive_scs(peer, message, size);
+}
+
+static void test_delayed_reply_credits(struct active_peer *peer)
+{
+    struct mscpd_scs_connection_info info;
+    uint8_t body[36];
+    const uint16_t count = 64U;
+
+    acknowledge_all_transmitted(peer);
+    captured_count = 0U;
+    CHECK(mscpd_scs_session_connection_info(peer->scs, peer->current_mscp_connection, &info));
+    uint16_t initial = info.send_credit;
+    CHECK(initial > 0U && initial < count);
+    for (uint32_t i = 0U; i < count; ++i) {
+        mscp_command(body, 200U + i, UINT16_C(0x4007), 0x03U);
+        send_without_reply_credit(peer, &info, body);
+        if (peer->runtime->failed) {
+            return;
+        }
+    }
+    CHECK(mscpd_scs_session_connection_info(peer->scs, peer->current_mscp_connection, &info));
+    CHECK(info.send_credit == 0U && info.delivered_unreleased == count - initial);
+    acknowledge_all_transmitted(peer);
+    CHECK(runtime_busy(peer->runtime) && peer->waiting_outputs == (size_t)(count - initial));
+    grant_reply_credit(peer, &info, count);
+    acknowledge_all_transmitted(peer);
+    CHECK(mscpd_scs_session_connection_info(peer->scs, peer->current_mscp_connection, &info));
+    CHECK(info.delivered_unreleased == 0U && info.send_credit == initial);
+    size_t replies = 0U;
+    for (size_t i = 0U; i < captured_count; ++i) {
+        struct mscpd_scs_message scs;
+        struct mscpd_mscp_message end;
+        struct mscpd_wire_error error;
+        if (decode_captured_scs(i, &scs) && scs.type == MSCPD_SCS_APPL_MSG) {
+            CHECK(mscpd_mscp_decode(scs.body, &end, &error) == MSCPD_WIRE_OK);
+            CHECK(end.is_end && end.header.command_reference == 200U + replies);
+            CHECK(scs.credit == 1U);
+            ++replies;
+        }
+    }
+    CHECK(replies == count);
+}
+
+static void test_waiting_read_reply(struct active_peer *peer, bool abort_read)
+{
+    struct active_runtime *runtime = peer->runtime;
+    struct mscpd_scs_connection_info info;
+    struct pollfd worker = {
+        mscpd_storage_worker_notification_fd(runtime->units[0].worker), POLLIN, 0
+    };
+    uint8_t command[36];
+    struct mscpd_mut_span body = {command, sizeof(command)};
+    const uint16_t replies = abort_read ? 2U : 1U;
+    captured_count = 0U;
+    CHECK(mscpd_scs_session_connection_info(peer->scs, peer->current_mscp_connection, &info));
+    for (uint32_t i = 0U; i < info.send_credit; ++i) {
+        mscp_command(command, 300U + i, UINT16_C(0x4007), 0x03U);
+        send_without_reply_credit(peer, &info, command);
+    }
+    acknowledge_all_transmitted(peer);
+    mscp_command(command, 400U, UINT16_C(0x4007), 0x21U);
+    CHECK(mscpd_wire_write_le32(body, 12U, MSCPD_STORAGE_BLOCK_SIZE) == MSCPD_WIRE_OK);
+    CHECK(mscpd_wire_write_le32(body, 20U, 1U) == MSCPD_WIRE_OK);
+    CHECK(mscpd_wire_write_le32(body, 24U, info.local_connection) == MSCPD_WIRE_OK);
+    send_without_reply_credit(peer, &info, command);
+    CHECK(poll(&worker, 1U, 1000) == 1);
+    process_storage_completions(runtime, &runtime->units[0]);
+    CHECK(!runtime->failed && peer->waiting_outputs == 1U);
+    CHECK(mscpd_mscp_target_outstanding(runtime->mscp) == 1U);
+    if (abort_read) {
+        mscp_command(command, 401U, UINT16_C(0x4007), 0x01U);
+        CHECK(mscpd_wire_write_le32(body, 12U, 400U) == MSCPD_WIRE_OK);
+        send_without_reply_credit(peer, &info, command);
+        CHECK(mscpd_mscp_target_outstanding(runtime->mscp) == 0U);
+        CHECK(peer->waiting_outputs == 2U);
+    }
+    grant_reply_credit(peer, &info, replies);
+    acknowledge_all_transmitted(peer);
+    CHECK(mscpd_scs_session_connection_info(peer->scs, peer->current_mscp_connection, &info));
+    CHECK(info.delivered_unreleased == 0U && info.send_credit == 0U);
+    CHECK(mscpd_mscp_target_outstanding(runtime->mscp) == 0U);
+    CHECK(!runtime->failed && peer->waiting_outputs == 0U);
+}
+
 /* Leave a WRITE waiting for its payload. The caller can exercise a second
  * disk before returning this PPC data segment to the first disk. */
 static bool hold_unit1_write(
@@ -1094,6 +1197,12 @@ static void test_active_multipeer(void)
     end = send_mscp_command(&runtime.peers[1], 5U, UINT16_C(0x4007), 0x09U);
     CHECK(end.header.modifier_status == 0U);
     read_at_full_credit(&runtime, scs_config.disk.initial_credit);
+    test_delayed_reply_credits(&runtime.peers[0]);
+    test_waiting_read_reply(&runtime.peers[0], false);
+    test_waiting_read_reply(&runtime.peers[0], true);
+    if (runtime.failed) {
+        goto cleanup;
+    }
 
     old_io = allocate_read(&runtime);
     CHECK(old_io != NULL);
@@ -1120,13 +1229,16 @@ static void test_active_multipeer(void)
     release_read(&runtime, old_io);
     release_read(&runtime, new_io);
 
+    mscp_command(read_command, 402U, UINT16_C(0x4007), 0x03U);
+    send_without_reply_credit(&runtime.peers[0], &info0, read_command);
+    CHECK(runtime.peers[0].waiting_outputs == 1U);
     old_host = runtime.peers[0].mscp_host;
     memset(&closed, 0, sizeof(closed));
     closed.type = MSCPD_NISCA_ACTION_CHANNEL_CLOSED;
     closed.vc_generation = runtime.peers[0].vc_generation;
     process_action(&runtime.peers[0], &closed);
     CHECK(!runtime.failed);
-    CHECK(!runtime.peers[0].ppd_opened);
+    CHECK(!runtime.peers[0].ppd_opened && runtime.peers[0].waiting_outputs == 0U);
     CHECK(runtime.peers[0].mscp_host_attached);
     CHECK(!mscp_host_equal(old_host, runtime.peers[0].mscp_host));
     CHECK(!mscpd_mscp_target_host_online(runtime.mscp,

@@ -49,6 +49,13 @@ write data, durable storage completion, or a final ACK can be skipped.
 GTCMD can report the status of a waiting command. ABORT can remove it
 from the disk queue. Both look up the command in its client connection.
 
+The client grants SCS credits for traffic in the reply direction. When a
+client runs out of reply credits or the transport transmit cache fills,
+the event loop holds disk output for that connection. A new credit grant
+or transport acknowledgement resumes delivery. This queue grows only while
+output is waiting and is bounded by the credits granted to the connection.
+Disconnecting discards its pending output.
+
 The passive diagnostic executable decodes observed Ethernet frames without
 advertising a controller. The wire decoder works on supplied byte vectors
 without opening an Ethernet interface.

@@ -174,7 +174,15 @@ struct active_tape_unit {
     bool writable;
 };
 
+struct waiting_disk_output {
+    struct waiting_disk_output *next;
+    struct mscpd_mscp_action action;
+};
+
 struct active_peer {
+    struct waiting_disk_output *first_output;
+    struct waiting_disk_output *last_output;
+    size_t waiting_outputs;
     struct active_runtime *runtime;
     size_t index;
     bool used;
@@ -2088,7 +2096,46 @@ static struct mscpd_scs_handle connection_for_mscp_action(
     return result;
 }
 
-static void process_mscp_action(
+static void process_mscp_action(void *context, const struct mscpd_mscp_action *action);
+
+static void remove_disk_output(struct active_peer *peer, struct waiting_disk_output *entry,
+    struct waiting_disk_output *previous)
+{
+    if (previous != NULL) {
+        previous->next = entry->next;
+    } else {
+        peer->first_output = entry->next;
+    }
+    if (peer->last_output == entry) {
+        peer->last_output = previous;
+    }
+    --peer->waiting_outputs;
+    free(entry);
+}
+
+static bool remove_waiting_read(struct active_peer *peer, struct mscpd_mscp_request_handle request)
+{
+    struct waiting_disk_output *previous = NULL;
+    for (struct waiting_disk_output *entry = peer->first_output; entry != NULL; entry = entry->next) {
+        if (entry->action.type == MSCPD_MSCP_ACTION_READ_TRANSFER
+            && entry->action.request.slot == request.slot
+            && entry->action.request.generation == request.generation) {
+            remove_disk_output(peer, entry, previous);
+            return true;
+        }
+        previous = entry;
+    }
+    return false;
+}
+
+static void discard_disk_output(struct active_peer *peer)
+{
+    while (peer->first_output != NULL) {
+        remove_disk_output(peer, peer->first_output, NULL);
+    }
+}
+
+static void execute_mscp_action(
     void *context,
     const struct mscpd_mscp_action *action
 )
@@ -2362,6 +2409,15 @@ static void process_mscp_action(
         struct mscpd_transfer_completion completion;
 
         read = read_from_request(runtime, action->request);
+        if (read != NULL && !read->transfer_started
+            && remove_waiting_read(read->peer, action->request)) {
+            if (mscpd_mscp_target_transfer_complete(runtime->mscp, read->request, false,
+                    process_mscp_action, runtime) != MSCPD_MSCP_TARGET_OK) {
+                runtime->failed = true;
+            }
+            release_read(runtime, read);
+            return;
+        }
         if (read == NULL || read->unit == NULL
             || (uint16_t)(MSCPD_MSCP_SLUN | read->unit->unit_number)
                 != action->unit
@@ -2382,6 +2438,91 @@ static void process_mscp_action(
     case MSCPD_MSCP_ACTION_FATAL:
         runtime->failed = true;
         return;
+    }
+}
+
+static uint16_t disk_connection_credits(const struct active_options *options)
+{
+    return options->loaded_config.mscp_credits != 0U
+        ? options->loaded_config.mscp_credits : MSCPD_MSCP_CREDITS_DEFAULT;
+}
+
+/* SCS credits for MSCP replies are granted by the client. The transport
+ * cache is a separate resource. Leave a slot for a control frame such as
+ * the response to the credit grant that unblocks this connection. */
+static bool disk_output_ready(struct active_peer *peer, enum mscpd_mscp_action_type type)
+{
+    struct mscpd_scs_connection_info info;
+    size_t capacity = peer->transport_config.transmit_cache;
+    size_t required = type == MSCPD_MSCP_ACTION_TERMINATE ? 2U : 1U;
+
+    if (!peer->current_mscp_connection_valid
+        || !mscpd_scs_session_connection_info(peer->scs, peer->current_mscp_connection, &info)) {
+        peer->runtime->failed = true;
+        return false;
+    }
+    if (type != MSCPD_MSCP_ACTION_WRITE_TRANSFER && info.send_credit == 0U) {
+        return false;
+    }
+    if (type == MSCPD_MSCP_ACTION_READ_TRANSFER) {
+        return true; /* The read transfer engine schedules its own frames. */
+    }
+    if (capacity > required) {
+        --capacity;
+    }
+    return mscpd_nisca_peer_tx_cached(peer->peer) + required <= capacity;
+}
+
+static void process_mscp_action(void *context, const struct mscpd_mscp_action *action)
+{
+    struct active_runtime *runtime = context;
+    if (runtime->failed) {
+        return;
+    }
+    if (action->type == MSCPD_MSCP_ACTION_SEND_END
+        || action->type == MSCPD_MSCP_ACTION_TERMINATE
+        || action->type == MSCPD_MSCP_ACTION_READ_TRANSFER
+        || action->type == MSCPD_MSCP_ACTION_WRITE_TRANSFER) {
+        struct active_peer *peer = peer_from_mscp_host(runtime, action->host);
+        if (peer == NULL) {
+            runtime->failed = true;
+            return;
+        }
+        if (peer->first_output != NULL || !disk_output_ready(peer, action->type)) {
+            struct waiting_disk_output *entry;
+            /* Every waiting action still owns the incoming credit of its command. */
+            if (runtime->failed
+                || peer->waiting_outputs >= disk_connection_credits(&runtime->options)) {
+                runtime->failed = true;
+                return;
+            }
+            entry = malloc(sizeof(*entry));
+            if (entry == NULL) {
+                runtime->failed = true;
+                return;
+            }
+            entry->action = *action;
+            entry->next = NULL;
+            if (peer->last_output != NULL) {
+                peer->last_output->next = entry;
+            } else {
+                peer->first_output = entry;
+            }
+            peer->last_output = entry;
+            ++peer->waiting_outputs;
+            return;
+        }
+    }
+    execute_mscp_action(runtime, action);
+}
+
+static void drain_disk_output(struct active_peer *peer)
+{
+    while (!peer->runtime->failed && peer->first_output != NULL
+        && disk_output_ready(peer, peer->first_output->action.type)) {
+        struct mscpd_mscp_action action = peer->first_output->action;
+        remove_disk_output(peer, peer->first_output, NULL);
+        execute_mscp_action(peer->runtime, &action);
     }
 }
 
@@ -2802,6 +2943,18 @@ static bool attach_mscp_host(struct active_peer *active_peer)
     return true;
 }
 
+static void cancel_detached_disk_action(void *context, const struct mscpd_mscp_action *action)
+{
+    struct active_runtime *runtime = context;
+    if (action->type == MSCPD_MSCP_ACTION_CANCEL_TRANSFER) {
+        /* The target invalidates the handle after this callback. A waiting
+         * WRITE that has not requested data yet has no reactor buffer. */
+        release_read(runtime, read_from_request(runtime, action->request));
+    } else {
+        execute_mscp_action(runtime, action);
+    }
+}
+
 static bool detach_mscp_host(struct active_peer *active_peer)
 {
     struct active_runtime *runtime = active_peer->runtime;
@@ -2809,8 +2962,9 @@ static bool detach_mscp_host(struct active_peer *active_peer)
     if (!runtime->options.mscp_enabled || !active_peer->mscp_host_attached) {
         return true;
     }
+    discard_disk_output(active_peer);
     if (mscpd_mscp_target_host_detach(runtime->mscp, active_peer->mscp_host,
-        process_mscp_action, runtime) != MSCPD_MSCP_TARGET_OK) {
+        cancel_detached_disk_action, runtime) != MSCPD_MSCP_TARGET_OK) {
         return false;
     }
     active_peer->mscp_host_attached = false;
@@ -3370,6 +3524,8 @@ static void process_ppc(struct active_peer *active_peer, struct mscpd_span bytes
             process_scs_action, active_peer);
         if (status != MSCPD_SCS_SESSION_OK) {
             request_peer_channel_close(active_peer);
+        } else {
+            drain_disk_output(active_peer);
         }
         return;
     }
@@ -3511,6 +3667,7 @@ static void process_action(void *context, const struct mscpd_nisca_action *actio
     } else if (action->type == MSCPD_NISCA_ACTION_TRANSMIT_ACKED) {
         if (data_transfer_enabled(runtime)) {
             process_transfer_ack(active_peer, action->sequence);
+            drain_disk_output(active_peer);
         }
     } else if (action->type == MSCPD_NISCA_ACTION_DELIVER_PPC) {
         process_ppc(active_peer, action->bytes);
@@ -3709,12 +3866,6 @@ static void destroy_mscp_runtime(struct active_runtime *runtime)
         }
     }
     runtime->unit_count = 0U;
-}
-
-static uint16_t disk_connection_credits(const struct active_options *options)
-{
-    return options->loaded_config.mscp_credits != 0U
-        ? options->loaded_config.mscp_credits : MSCPD_MSCP_CREDITS_DEFAULT;
 }
 
 static struct mscpd_scs_session_config active_scs_config(
@@ -4238,7 +4389,8 @@ static bool runtime_busy(const struct active_runtime *runtime)
     size_t index;
 
     for (index = 0U; index < runtime->peer_count; ++index) {
-        if (mscpd_nisca_peer_tx_cached(runtime->peers[index].peer) != 0U
+        if (runtime->peers[index].waiting_outputs != 0U
+            || mscpd_nisca_peer_tx_cached(runtime->peers[index].peer) != 0U
             || ((runtime->options.mscp_enabled || runtime->options.tmscp_enabled)
                 && mscpd_transfer_active(runtime->peers[index].transfer) != 0U)) {
             return true;
@@ -4334,6 +4486,7 @@ static void destroy_peer_protocols(struct active_runtime *runtime)
     size_t index;
 
     for (index = 0U; index < runtime->peer_count; ++index) {
+        discard_disk_output(&runtime->peers[index]);
         mscpd_scs_session_destroy(runtime->peers[index].scs);
         runtime->peers[index].scs = NULL;
         mscpd_nisca_peer_destroy(runtime->peers[index].peer);
@@ -4354,6 +4507,7 @@ int main(int argc, char **argv)
     uint64_t next_hello_ms = 0U;
     size_t outstanding_before_cleanup = 0U;
     size_t tape_outstanding_before_cleanup = 0U;
+    size_t waiting_disk_outputs = 0U;
     size_t online_hosts_before_cleanup = 0U;
     struct mscpd_shutdown shutdown = {0};
     bool success = false;
@@ -4678,6 +4832,7 @@ int main(int argc, char **argv)
         outstanding_before_cleanup =
             mscpd_mscp_target_outstanding(runtime.mscp);
         for (index = 0U; index < runtime.peer_count; ++index) {
+            waiting_disk_outputs += runtime.peers[index].waiting_outputs;
             if (runtime.peers[index].mscp_host_attached
                 && mscpd_mscp_target_host_online(runtime.mscp,
                     runtime.peers[index].mscp_host)) {
@@ -4710,7 +4865,7 @@ int main(int argc, char **argv)
         runtime.peer_count, runtime.failed ? 1U : 0U, packet_counters.received,
         packet_counters.own_outgoing, packet_counters.sent,
         runtime.unrouted_frames);
-    success = !runtime.failed && outstanding_before_cleanup == 0U
+    success = !runtime.failed && waiting_disk_outputs == 0U && outstanding_before_cleanup == 0U
         && tape_outstanding_before_cleanup == 0U;
     for (index = 0U; index < runtime.peer_count; ++index) {
         struct active_peer *active_peer = &runtime.peers[index];
@@ -4783,9 +4938,9 @@ int main(int argc, char **argv)
         }
         (void)printf("time_ms=%" PRIu64 " layer=mscp action=stop"
             " outstanding=%zu outstanding_before_cleanup=%zu"
-            " online_hosts_before_cleanup=%zu\n",
+            " online_hosts_before_cleanup=%zu waiting_outputs_before_cleanup=%zu\n",
             runtime.now_ms, mscpd_mscp_target_outstanding(runtime.mscp),
-            outstanding_before_cleanup, online_hosts_before_cleanup);
+            outstanding_before_cleanup, online_hosts_before_cleanup, waiting_disk_outputs);
     }
     if (runtime.options.tmscp_enabled) {
         for (index = 0U; index < runtime.tape_count; ++index) {
