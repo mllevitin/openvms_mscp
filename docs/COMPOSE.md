@@ -6,23 +6,6 @@
 Use a Linux Docker Engine with the Compose and Buildx plugins. There are two
 independent Compose projects. Select one with `-f` from the repository root.
 
-## Build a package for Power Mac G4
-
-[compose.powerpc.yaml](../compose.powerpc.yaml) runs the PPC32 cross-toolchain
-on the Docker host and exports a package for the Power Mac. It uses the
-Dockerfile's `powerpc-package` stage.
-
-```sh
-mkdir -p dist/powerpc
-docker compose -f compose.powerpc.yaml run --rm --build --user "$(id -u):$(id -g)" package
-```
-
-The output is `dist/powerpc/mscpd-0.1.0-powerpc.tar.gz`. The build verifies
-the daemon's ELF32, big-endian PowerPC ABI. Check the target's glibc
-compatibility, then install and validate the package on the Power Mac.
-For a native build directly on the Power Mac, use
-`sh tools/test_native_cc.sh build/native-cc`.
-
 ## Build a native Linux x64 package
 
 [compose.x64.yaml](../compose.x64.yaml) uses `linux/amd64`.
@@ -90,3 +73,20 @@ Quiesce clients and dismount their units before
 `docker compose -f compose.x64.yaml stop mscpd`. Use
 `docker compose -f compose.x64.yaml ps -a` and the service logs to confirm
 shutdown and backend release.
+
+## Build a package for Power Mac G4
+
+[compose.powerpc.yaml](../compose.powerpc.yaml) runs the PPC32 cross-toolchain
+on the Docker host and exports a package for the Power Mac. It uses the
+Dockerfile's `powerpc-package` stage.
+
+```sh
+mkdir -p dist/powerpc
+docker compose -f compose.powerpc.yaml run --rm --build --user "$(id -u):$(id -g)" package
+```
+
+The output is `dist/powerpc/mscpd-0.1.0-powerpc.tar.gz`. The build verifies
+the daemon's ELF32, big-endian PowerPC ABI. Check the target's glibc
+compatibility, then install and validate the package on the Power Mac.
+For a native build directly on the Power Mac, use
+`sh tools/test_native_cc.sh build/native-cc`.

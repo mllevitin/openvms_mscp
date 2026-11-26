@@ -9,8 +9,10 @@ operates outside cluster membership.
 
 - The protocol stack includes NISCA, PPD path establishment, SCS services
   and data transfer, MSCP for disks, and TMSCP for tapes.
-- The daemon runs on little-endian and big-endian Linux. It has been tested
-  on a Raspberry Pi 2 (ARM) and a Power Mac G4 (32-bit big-endian PowerPC).
+- Linux x86-64 is the primary build, runtime, and performance target. The
+  same source supports little-endian and big-endian hosts. Previous hardware
+  tests used a Raspberry Pi 2 (ARM) and a Power Mac G4 (32-bit big-endian
+  PowerPC).
 - OpenVMS VAX 7.3 and OpenVMS Alpha 8.4 have been tested together in the
   same cluster. Itanium 2 testing is pending.
 - The YAML configuration supports multiple disk images, Linux block devices,
@@ -48,8 +50,8 @@ On Linux systems without CMake, use `sh tools/test_native_cc.sh build/native-cc`
 
 ### Docker build
 
-- [Power Mac G4 package build](compose.powerpc.yaml) cross-compiles PPC32 big-endian artifacts.
 - [Linux x64 build and run](compose.x64.yaml) builds a native package and can run the daemon on a Linux x64 host.
+- [PowerPC package build](compose.powerpc.yaml) cross-compiles PPC32 big-endian artifacts.
 
 See the [Compose guide](docs/COMPOSE.md) for both workflows and the x64 runtime configuration.
 
