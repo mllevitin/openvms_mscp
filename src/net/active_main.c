@@ -3626,12 +3626,27 @@ static bool initialise_transport(
     return true;
 }
 
+static struct mscpd_transfer_config active_transfer_config(const struct active_options *options)
+{
+    struct mscpd_transfer_config config = mscpd_transfer_target_ro_config();
+    if (options->mscp_enabled && options->tmscp_enabled) {
+        /* One peer can use every execution slot of both services at once. */
+        const uint8_t slots = MSCPD_MSCP_TARGET_MAX_COMMANDS + MSCPD_TMSCP_TARGET_MAX_COMMANDS;
+        _Static_assert(MSCPD_MSCP_TARGET_MAX_COMMANDS + MSCPD_TMSCP_TARGET_MAX_COMMANDS
+            <= MSCPD_TRANSFER_HARD_MAX, "mixed service transfers must fit");
+        config.maximum_transfers = slots;
+        config.maximum_buffers = slots;
+        config.maximum_total_buffer_bytes = slots * config.maximum_transfer_bytes;
+    }
+    return config;
+}
+
 static bool initialise_transfer_runtime(struct active_runtime *runtime)
 {
     size_t index;
 
     for (index = 0U; index < runtime->peer_count; ++index) {
-        struct mscpd_transfer_config config = mscpd_transfer_target_ro_config();
+        struct mscpd_transfer_config config = active_transfer_config(&runtime->options);
 
         if (mscpd_transfer_engine_create(&config,
             &runtime->peers[index].transfer) != MSCPD_TRANSFER_OK) {
@@ -4065,7 +4080,7 @@ static struct active_peer *discover_peer(
         runtime->failed = true;
         return NULL;
     }
-    transfer_config = mscpd_transfer_target_ro_config();
+    transfer_config = active_transfer_config(&runtime->options);
     if ((runtime->options.mscp_enabled || runtime->options.tmscp_enabled)
         && mscpd_transfer_engine_create(&transfer_config,
             &active_peer->transfer) != MSCPD_TRANSFER_OK) {

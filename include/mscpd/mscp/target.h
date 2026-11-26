@@ -158,8 +158,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
     mscpd_mscp_action_fn action,
     void *action_context
 );
-/* Dispatch waiting commands in arrival order as execution slots become free.
- * A target with writable units executes one ordered command at a time. */
+/* Dispatch ready units in round-robin order. Commands on a writable
+ * unit execute in arrival order across all attached hosts. */
 enum mscpd_mscp_target_status mscpd_mscp_target_pump(
     struct mscpd_mscp_target *target,
     mscpd_mscp_action_fn action,

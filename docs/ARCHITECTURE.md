@@ -39,6 +39,16 @@ worker returns a typed completion through its queue and signals the event
 loop through a pipe. The event loop alone sends protocol replies. A slow
 backend can hold up its own queue while other backend workers continue.
 
+Each disk has its own FIFO for ordered MSCP commands from all clients.
+A writable disk runs one ordered command through transfer and storage
+completion before starting the next. A read-only disk can overlap reads.
+A queued unit-state change waits for earlier reads to finish, and later
+reads wait behind that change. When an execution slot becomes available,
+the event loop visits ready disks in round-robin order. A disk waiting for
+write data, durable storage completion, or a final ACK can be skipped.
+GTCMD can report the status of a waiting command. ABORT can remove it
+from the disk queue. Both look up the command in its client connection.
+
 The passive diagnostic executable decodes observed Ethernet frames without
 advertising a controller. The wire decoder works on supplied byte vectors
 without opening an Ethernet interface.
@@ -111,8 +121,9 @@ cluster services.
   occupy an execution slot until its final transport ACK. Waiting commands
   consume no I/O buffers. The disk target has eight execution slots, and
   the tape target has its own eight command slots. Per-device queues allow up to
-  eight disk jobs or four tape jobs. A normal data transfer is bounded to
-  1 MiB.
+  eight disk jobs or four tape jobs. A peer serving both disk and tape has
+  transfer descriptors for both sets of execution slots. Each active transfer
+  can register up to 1 MiB of data.
 - Requests, SCS connections, and transfers carry generation information
   to reject stale completions. An in-flight worker keeps its buffer until
   it returns, even when the remote request has been retired.

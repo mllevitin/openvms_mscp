@@ -1134,13 +1134,34 @@ static void test_multiunit_available_is_per_unit(void)
     CHECK(mscpd_mscp_target_host_unit_online(target, test_host,
         UINT16_C(0x4007)));
 
+    /* A unit-state change on the active read-only disk waits for the READ's
+     * final ACK. The next READ must see the new access state. */
+    command(bytes, 24U, UINT16_C(0x4007), 0x08U, 0U);
     log.count = 0U;
+    CHECK(receive_target(target, (struct mscpd_span){bytes, 12U},
+        record_action, &log) == MSCPD_MSCP_TARGET_OK);
+    CHECK(log.count == 0U);
+    command(bytes, 25U, UINT16_C(0x4007), 0x21U, 0U);
+    set_transfer(bytes, 512U, 0U, 1U, 2U, 0U);
+    CHECK(receive_target(target, (struct mscpd_span){bytes, 36U},
+        record_action, &log) == MSCPD_MSCP_TARGET_OK);
+    CHECK(log.count == 0U);
     CHECK(mscpd_mscp_target_storage_complete(target, request, &read_ok,
         record_action, &log) == MSCPD_MSCP_TARGET_OK);
     CHECK(log.count == 1U
         && log.actions[0].type == MSCPD_MSCP_ACTION_READ_TRANSFER);
+    CHECK(mscpd_mscp_target_commit_read_end(target, request) == MSCPD_MSCP_TARGET_OK);
+    log.count = 0U;
+    CHECK(mscpd_mscp_target_pump(target, record_action, &log) == MSCPD_MSCP_TARGET_OK);
+    CHECK(log.count == 0U);
     CHECK(mscpd_mscp_target_transfer_complete(target, request, true,
         record_action, &log) == MSCPD_MSCP_TARGET_OK);
+    CHECK(mscpd_mscp_target_pump(target, record_action, &log) == MSCPD_MSCP_TARGET_OK);
+    CHECK(log.count == 2U);
+    CHECK(decode_end(&log.actions[0]).header.command_reference == 24U);
+    CHECK(decode_end(&log.actions[1]).header.command_reference == 25U);
+    CHECK(decode_end(&log.actions[1]).header.modifier_status == 4U);
+    CHECK(mscpd_mscp_target_outstanding(target) == 0U);
     mscpd_mscp_target_destroy(target);
 }
 

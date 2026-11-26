@@ -95,10 +95,10 @@ static bool range_valid(uint32_t offset, uint32_t length, uint32_t capacity)
 struct mscpd_transfer_config mscpd_transfer_target_ro_config(void)
 {
     const struct mscpd_transfer_config config = {
-        MSCPD_TRANSFER_BUFFER_HARD_MAX,
-        MSCPD_TRANSFER_HARD_MAX,
+        MSCPD_TRANSFER_SINGLE_SERVICE_SLOTS,
+        MSCPD_TRANSFER_SINGLE_SERVICE_SLOTS,
         MSCPD_TRANSFER_BYTES_HARD_MAX,
-        MSCPD_TRANSFER_TOTAL_BYTES_HARD_MAX,
+        MSCPD_TRANSFER_SINGLE_SERVICE_SLOTS * MSCPD_TRANSFER_BYTES_HARD_MAX,
         MSCPD_TRANSFER_SEGMENT_HARD_MAX,
         MSCPD_TRANSFER_PACKET_HARD_MAX,
         MSCPD_TRANSFER_WATCHDOG_MS,
