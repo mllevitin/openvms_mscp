@@ -123,6 +123,12 @@ target_include_directories(mscpd_storage PUBLIC include)
 mscpd_set_warnings(mscpd_storage)
 mscpd_set_sanitizers(mscpd_storage)
 
+# Developer benchmark. Build explicitly to keep it out of the runtime package.
+add_executable(mscpd-profile-file EXCLUDE_FROM_ALL tools/profile_file_io.c)
+target_link_libraries(mscpd-profile-file PRIVATE mscpd_storage)
+mscpd_set_warnings(mscpd-profile-file)
+mscpd_set_sanitizers(mscpd-profile-file)
+
 add_library(mscpd_tape STATIC src/tape/backend.c)
 target_include_directories(mscpd_tape PUBLIC include)
 mscpd_set_warnings(mscpd_tape)

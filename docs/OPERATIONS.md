@@ -29,6 +29,35 @@ the [Docker build targets](../README.md#docker-build) for native testing
 and PPC32 big-endian package export.
 See [Docker Compose](COMPOSE.md) to export a package or run the x64 service in a container.
 
+## Measure file-image reads and durable writes
+
+Build the developer benchmark in Release mode and pass an existing absolute
+directory on the filesystem you want to measure. It creates a new 32 MiB
+temporary image, fills and synchronizes it, and removes it on normal exit.
+Use a disk-backed filesystem for durability measurements.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target mscpd-profile-file
+build/mscpd-profile-file /tmp > file-io.csv
+```
+
+Each of three rounds reads cached data and overwrites sequential ranges with
+512-byte, 4 KiB and 64 KiB requests. Group size 1 uses the daemon's existing
+synchronous WRITE. Sizes 2, 4 and 8 model requests already available on one
+disk. Each command still performs its own write, and the whole group waits
+for one successful `fdatasync`. The program reads back and compares every
+written range outside the timed interval. This experiment exercises the
+file-image backend directly. The running daemon synchronizes individual writes.
+
+Compute KiB/s as `commands * bytes * 1000000000 / (1024 * elapsed_ns)`.
+The CSV includes measured syscall counts and time for `fstat` and
+`fdatasync`. Timing these calls adds some overhead, especially to cached
+reads. For writes, `group_p95_ns` is the 95th percentile from all requests in
+a group being ready until synchronization completes. It excludes network
+transfer and time spent waiting to collect a group. The read rows set this
+column to zero. Compare the three rounds on the same host and filesystem.
+
 ## First configuration
 
 1. Install the staged files or binary package. If your packaging workflow
