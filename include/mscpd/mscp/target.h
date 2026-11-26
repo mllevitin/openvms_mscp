@@ -14,7 +14,7 @@
 #include <stdint.h>
 
 /* Execution slots with generation-tagged handles. Waiting commands have no handle. */
-#define MSCPD_MSCP_TARGET_MAX_COMMANDS 8U
+#define MSCPD_MSCP_TARGET_MAX_COMMANDS 16U
 #define MSCPD_MSCP_TARGET_MAX_UNITS 8U
 #define MSCPD_MSCP_TARGET_MAX_UNIT_NUMBER UINT16_C(255)
 #define MSCPD_MSCP_SLUN UINT16_C(0x4000)
@@ -31,7 +31,8 @@ enum mscpd_mscp_target_status {
 enum mscpd_mscp_request_state {
     MSCPD_MSCP_REQUEST_FREE = 0,
     MSCPD_MSCP_REQUEST_STORAGE,
-    MSCPD_MSCP_REQUEST_TRANSFER
+    MSCPD_MSCP_REQUEST_TRANSFER,
+    MSCPD_MSCP_REQUEST_WRITE_READY
 };
 
 enum mscpd_mscp_action_type {
@@ -45,7 +46,9 @@ enum mscpd_mscp_action_type {
     MSCPD_MSCP_ACTION_WRITE_TRANSFER,
     MSCPD_MSCP_ACTION_WRITE_STORAGE,
     MSCPD_MSCP_ACTION_SYNC_STORAGE,
-    MSCPD_MSCP_ACTION_ERASE_STORAGE
+    MSCPD_MSCP_ACTION_ERASE_STORAGE,
+    MSCPD_MSCP_ACTION_WRITE_GROUP,
+    MSCPD_MSCP_ACTION_RELEASE_WRITE
 };
 
 struct mscpd_mscp_request_handle {
@@ -88,8 +91,13 @@ struct mscpd_mscp_action {
     uint32_t remote_buffer_offset;
     uint32_t remote_buffer_name;
     uint32_t remote_connection;
+    /* WRITE_GROUP lists the ready requests in disk submission order. */
+    size_t group_count;
     size_t message_size;
-    uint8_t message[MSCPD_MSCP_TARGET_MESSAGE_MAX];
+    union {
+        struct mscpd_mscp_request_handle group[MSCPD_MSCP_TARGET_MAX_COMMANDS];
+        uint8_t message[MSCPD_MSCP_TARGET_MESSAGE_MAX];
+    };
 };
 
 typedef void (*mscpd_mscp_action_fn)(

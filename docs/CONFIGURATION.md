@@ -29,7 +29,7 @@ default. The file paths in this document are examples.
 | `controller.profile` | Yes | `cmdnas-hsc` selects the standalone HSC-compatible controller profile. |
 | `controller.node_name` | Yes | PPD controller name, 1–7 uppercase ASCII letters, digits, dollar signs, or underscores. Choose a unique name within the cluster. |
 | `controller.allocation_class` | Yes | Allocation class, 1–255. It contributes to the cluster-wide device name. For example, class 17 and disk unit 1 give `$17$DUA1:`. Check names for collisions before starting the service. |
-| `controller.mscp_credits` | No | Initial SCS credits granted to each `MSCP$DISK` connection. Range 2–128, default 8. Each credit allows one disk command awaiting a reply. The server grants credits when a client connects and returns them as it replies. |
+| `controller.mscp_credits` | No | Initial SCS credits granted to each `MSCP$DISK` connection. Range 2–128, default 8. Each credit allows one disk command awaiting a reply. The server grants credits when a client connects and returns them as it replies. Clients sharing a disk can contribute to the same group of up to 16 ready writes. A group can also contain a single write. |
 
 The Ethernet source MAC comes from `network.interface`. An explicit SCS ID
 changes the controller's logical identity, while the NIC retains its MAC. YAML

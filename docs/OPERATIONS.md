@@ -40,15 +40,19 @@ Use a disk-backed filesystem for durability measurements.
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target mscpd-profile-file
 build/mscpd-profile-file /tmp > file-io.csv
+build/mscpd-profile-file /tmp --worker > worker-io.csv
 ```
 
 Each of three rounds reads cached data and overwrites sequential ranges with
-512-byte, 4 KiB and 64 KiB requests. Group size 1 uses the daemon's existing
-synchronous WRITE. Sizes 2, 4, 8 and 16 model requests already available
+512-byte, 4 KiB and 64 KiB requests. Group size 1 uses the synchronous path for a
+single WRITE. Sizes 2, 4, 8 and 16 model requests already available
 on one disk. Each command still performs its own write, and the whole group waits
 for one successful `fdatasync`. The program reads back and compares every
 written range outside the timed interval. This experiment exercises the
-file-image backend directly. The running daemon synchronizes individual writes.
+file-image backend directly by default. With `--worker`, writes pass through
+the production disk worker, and the measurement includes queue submission,
+wake-up and retrieval of all completion records. Both runs assume that all
+payloads in each measured group are available.
 
 Compute KiB/s as `commands * bytes * 1000000000 / (1024 * elapsed_ns)`.
 The CSV includes measured syscall counts and time for `fstat` and

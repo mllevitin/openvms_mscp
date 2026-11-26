@@ -61,8 +61,11 @@
 #define ACTIVE_MAX_PEERS MSCPD_MSCP_ACCESS_MAX_HOSTS
 #define ACTIVE_POLL_DESCRIPTORS (1U + MSCPD_MSCP_TARGET_MAX_UNITS \
     + MSCPD_TMSCP_TARGET_MAX_UNITS)
-#define ACTIVE_IO_SLOTS \
-    (MSCPD_MSCP_TARGET_MAX_COMMANDS + MSCPD_STORAGE_WORKER_MAX_JOBS)
+/* Includes storage buffers still owned by a worker after host detach. */
+#define ACTIVE_IO_SLOTS MSCPD_STORAGE_WORKER_MAX_JOBS
+_Static_assert(MSCPD_MSCP_TARGET_MAX_COMMANDS <= 16U, "disk response IDs reserve four slot bits");
+_Static_assert(MSCPD_MSCP_TARGET_MAX_COMMANDS <= MSCPD_STORAGE_WRITE_GROUP_MAX,
+    "one full disk group must fit in a worker submission");
 #define ACTIVE_PREFLIGHT_RETRY_MS UINT32_C(250)
 #define ACTIVE_PREFLIGHT_WAIT_MAX_MS UINT32_C(60000)
 #define ACTIVE_SERVICE_DISCOVERY_WATCHDOG_MS MSCPD_SCS_CONTROL_WATCHDOG_MS
@@ -131,6 +134,7 @@ struct active_read {
     bool packet_waiting;
     bool receiving;
     struct mscpd_mscp_request_handle request;
+    uint32_t storage_channel;
     struct mscpd_scs_handle scs;
     struct mscpd_transfer_buffer_handle buffer_handle;
     struct mscpd_transfer_handle transfer;
@@ -2135,6 +2139,45 @@ static void discard_disk_output(struct active_peer *peer)
     }
 }
 
+static struct mscpd_storage_job disk_write_job(struct active_runtime *runtime,
+    struct active_read *read, uint64_t offset, uint32_t length, bool verify)
+{
+    read->storage_channel = read->peer->vc_generation;
+    return (struct mscpd_storage_job){
+        .local_id = read_local_id(runtime, read),
+        .generation = {read->storage_channel, read->storage_channel,
+            read->scs.generation, read->request.generation},
+        .storage = read->unit->storage,
+        .operation = verify ? MSCPD_STORAGE_JOB_WRITE_SYNC_VERIFY : MSCPD_STORAGE_JOB_WRITE_SYNC,
+        .offset = offset,
+        .buffer = read->buffer,
+        .length = length
+    };
+}
+
+static bool submit_write_group(struct active_runtime *runtime, const struct mscpd_mscp_action *action)
+{
+    struct mscpd_storage_job jobs[MSCPD_STORAGE_WRITE_GROUP_MAX];
+    struct active_unit *unit = active_unit_from_wire(runtime, action->unit);
+    if (unit == NULL || !unit->writable || action->group_count < 2U
+        || action->group_count > MSCPD_STORAGE_WRITE_GROUP_MAX) {
+        return false;
+    }
+    for (size_t i = 0U; i < action->group_count; ++i) {
+        struct active_read *read = read_from_request(runtime, action->group[i]);
+        struct mscpd_mscp_request_info info;
+        if (read == NULL || read->unit != unit || !read->receiving || read->transfer_started
+            || !mscpd_mscp_target_request_info(runtime->mscp, action->group[i], &info)
+            || info.state != MSCPD_MSCP_REQUEST_STORAGE || read->length != info.byte_count) {
+            return false;
+        }
+        jobs[i] = disk_write_job(runtime, read,
+            (uint64_t)info.logical_block * MSCPD_STORAGE_BLOCK_SIZE, info.byte_count, false);
+    }
+    return mscpd_storage_worker_submit_writes(unit->worker, jobs, action->group_count)
+        == MSCPD_STORAGE_WORKER_OK;
+}
+
 static void execute_mscp_action(
     void *context,
     const struct mscpd_mscp_action *action
@@ -2228,7 +2271,7 @@ static void execute_mscp_action(
         if (action->type == MSCPD_MSCP_ACTION_WRITE_TRANSFER) {
             struct mscpd_transfer_packet request;
             uint32_t response_id = UINT32_C(0xa0000000)
-                | ((action->request.generation & UINT32_C(0x00ffffff)) << 3U)
+                | ((action->request.generation & UINT32_C(0x00ffffff)) << 4U)
                 | action->request.slot;
 
             if (!unit->writable
@@ -2265,8 +2308,9 @@ static void execute_mscp_action(
         }
         memset(&job, 0, sizeof(job));
         job.local_id = read_local_id(runtime, read);
-        job.generation.channel = active_peer->vc_generation;
-        job.generation.virtual_circuit = active_peer->vc_generation;
+        read->storage_channel = active_peer->vc_generation;
+        job.generation.channel = read->storage_channel;
+        job.generation.virtual_circuit = read->storage_channel;
         job.generation.connection = connection.generation;
         job.generation.request = action->request.generation;
         job.storage = unit->storage;
@@ -2283,6 +2327,14 @@ static void execute_mscp_action(
         }
         return;
     }
+    case MSCPD_MSCP_ACTION_WRITE_GROUP:
+        if (!submit_write_group(runtime, action)) {
+            runtime->failed = true;
+        }
+        return;
+    case MSCPD_MSCP_ACTION_RELEASE_WRITE:
+        release_read(runtime, read_from_request(runtime, action->request));
+        return;
     case MSCPD_MSCP_ACTION_WRITE_STORAGE:
     case MSCPD_MSCP_ACTION_ERASE_STORAGE: {
         struct mscpd_storage_job job;
@@ -2319,18 +2371,7 @@ static void execute_mscp_action(
             runtime->failed = true;
             return;
         }
-        memset(&job, 0, sizeof(job));
-        job.local_id = read_local_id(runtime, read);
-        job.generation.channel = read->peer->vc_generation;
-        job.generation.virtual_circuit = read->peer->vc_generation;
-        job.generation.connection = read->scs.generation;
-        job.generation.request = read->request.generation;
-        job.storage = unit->storage;
-        job.operation = action->verify ? MSCPD_STORAGE_JOB_WRITE_SYNC_VERIFY
-            : MSCPD_STORAGE_JOB_WRITE_SYNC;
-        job.offset = action->storage_offset;
-        job.buffer = read->buffer;
-        job.length = action->byte_count;
+        job = disk_write_job(runtime, read, action->storage_offset, action->byte_count, action->verify);
         if (mscpd_storage_worker_submit(unit->worker, &job)
             != MSCPD_STORAGE_WORKER_OK) {
             runtime->failed = true;
@@ -2367,7 +2408,7 @@ static void execute_mscp_action(
         }
         read->buffer_registered = true;
         response_id = UINT32_C(0x90000000)
-            | ((action->request.generation & UINT32_C(0x00ffffff)) << 3U)
+            | ((action->request.generation & UINT32_C(0x00ffffff)) << 4U)
             | action->request.slot;
         if (response_id == 0U
             || mscpd_transfer_start_send_with_message(active_peer->transfer,
@@ -2397,8 +2438,8 @@ static void execute_mscp_action(
             runtime->failed = true;
             return;
         }
-        generation.channel = read->peer->vc_generation;
-        generation.virtual_circuit = read->peer->vc_generation;
+        generation.channel = read->storage_channel;
+        generation.virtual_circuit = read->storage_channel;
         generation.connection = read->scs.generation;
         generation.request = read->request.generation;
         (void)mscpd_storage_worker_cancel_queued(read->unit->worker,
@@ -2531,6 +2572,7 @@ static void process_storage_completions(
     struct active_unit *unit
 )
 {
+    bool restart_required = false;
     /* A long ERASE must not starve poll()/GTCMD even on a fast backend. */
     for (size_t handled = 0U; handled < MSCPD_STORAGE_WORKER_MAX_JOBS; ++handled) {
         struct mscpd_storage_completion completion;
@@ -2543,7 +2585,7 @@ static void process_storage_completions(
 
         if (status == MSCPD_STORAGE_WORKER_EMPTY
             || status == MSCPD_STORAGE_WORKER_STOPPED) {
-            return;
+            break;
         }
         if (status != MSCPD_STORAGE_WORKER_OK || completion.job.local_id == 0U) {
             runtime->failed = true;
@@ -2557,9 +2599,8 @@ static void process_storage_completions(
         read = &runtime->reads[(size_t)slot_value];
         if (!read->used || read->peer == NULL || read->unit != unit
             || completion.job.storage != unit->storage
-            || completion.job.generation.channel != read->peer->vc_generation
-            || completion.job.generation.virtual_circuit
-                != read->peer->vc_generation
+            || completion.job.generation.channel != read->storage_channel
+            || completion.job.generation.virtual_circuit != read->storage_channel
             || completion.job.generation.request != read->request.generation
             || completion.job.generation.connection != read->scs.generation) {
             runtime->failed = true;
@@ -2589,16 +2630,19 @@ static void process_storage_completions(
             return;
         }
         if (storage_result_requires_restart(&completion.result)) {
-            (void)fprintf(stderr,
-                "time_ms=%" PRIu64 " layer=storage unit=%u"
-                " action=backend_changed restart_required=1\n",
-                runtime->now_ms, (unsigned int)unit->unit_number);
-            runtime->failed = true;
-            return;
+            restart_required = true;
         }
         if (!mscpd_mscp_target_request_info(runtime->mscp, read->request, &info)) {
             release_read(runtime, read);
         }
+    }
+    if (restart_required) {
+        /* Deliver errors for every published member before stopping the daemon. */
+        (void)fprintf(stderr,
+            "time_ms=%" PRIu64 " layer=storage unit=%u"
+            " action=backend_changed restart_required=1\n",
+            runtime->now_ms, (unsigned int)unit->unit_number);
+        runtime->failed = true;
     }
 }
 
@@ -2704,11 +2748,11 @@ static void finish_transfer(
     if (mscpd_mscp_target_transfer_complete(runtime->mscp, request, success,
         process_mscp_action, runtime) != MSCPD_MSCP_TARGET_OK) {
         runtime->failed = true;
-    } else if (success && !read->receiving) {
+    } else if (success && read->used && !read->receiving) {
         ++active_peer->mscp_reads_completed;
     }
     /* After RET_DAT_LP, WRITE moves to the worker and still owns its buffer. */
-    if (!mscpd_mscp_target_request_info(runtime->mscp, request, &info)) {
+    if (read->used && !mscpd_mscp_target_request_info(runtime->mscp, request, &info)) {
         release_read(runtime, read);
     }
 }
@@ -3786,9 +3830,10 @@ static bool initialise_transport(
 static struct mscpd_transfer_config active_transfer_config(const struct active_options *options)
 {
     struct mscpd_transfer_config config = mscpd_transfer_target_ro_config();
-    if (options->mscp_enabled && options->tmscp_enabled) {
-        /* One peer can use every execution slot of both services at once. */
-        const uint8_t slots = MSCPD_MSCP_TARGET_MAX_COMMANDS + MSCPD_TMSCP_TARGET_MAX_COMMANDS;
+    if (options->mscp_enabled) {
+        /* Each peer can occupy all disk slots plus the configured tape service. */
+        const uint8_t slots = MSCPD_MSCP_TARGET_MAX_COMMANDS
+            + (options->tmscp_enabled ? MSCPD_TMSCP_TARGET_MAX_COMMANDS : 0U);
         _Static_assert(MSCPD_MSCP_TARGET_MAX_COMMANDS + MSCPD_TMSCP_TARGET_MAX_COMMANDS
             <= MSCPD_TRANSFER_HARD_MAX, "mixed service transfers must fit");
         config.maximum_transfers = slots;

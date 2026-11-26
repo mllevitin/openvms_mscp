@@ -2,11 +2,12 @@
  * Created by mlevitin & Codex.
  */
 
-#include "mscpd/storage/backend.h"
+#include "mscpd/daemon/storage_worker.h"
 
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -101,13 +102,62 @@ static void tag(uint8_t *data, unsigned command)
     data[1] = (uint8_t)(command >> 8);
 }
 
-static void measure_writes(struct mscpd_storage *disk, struct timing *timing,
-                           unsigned round, unsigned bytes, unsigned group)
+static void check_worker(enum mscpd_storage_worker_status status)
 {
-    uint8_t data[MAX_BYTES], readback[MAX_BYTES];
+    if (status != MSCPD_STORAGE_WORKER_OK) {
+        fprintf(stderr, "Disk worker returned status %u\n", (unsigned)status);
+        exit(EXIT_FAILURE);
+    }
+}
+
+static void run_worker_group(struct mscpd_storage_worker *worker,
+                             struct mscpd_storage_job *jobs, unsigned group)
+{
+    struct pollfd notification = {mscpd_storage_worker_notification_fd(worker), POLLIN, 0};
+    if (group == 1U) {
+        check_worker(mscpd_storage_worker_submit(worker, jobs));
+    } else {
+        check_worker(mscpd_storage_worker_submit_writes(worker, jobs, group));
+    }
+    int ready;
+    do {
+        ready = poll(&notification, 1U, -1);
+    } while (ready < 0 && errno == EINTR);
+    if (ready != 1 || (notification.revents & POLLIN) == 0) {
+        fputs("Failed to wait for disk worker completion\n", stderr);
+        exit(EXIT_FAILURE);
+    }
+    for (unsigned j = 0; j < group; ++j) {
+        struct mscpd_storage_completion completion;
+        check_worker(mscpd_storage_worker_take_completion(worker, &completion));
+        if (completion.job.local_id != jobs[j].local_id) {
+            fputs("Out-of-order disk worker completion\n", stderr);
+            exit(EXIT_FAILURE);
+        }
+        check_io(completion.result, jobs[j].length);
+    }
+}
+
+static void measure_writes(struct mscpd_storage *disk, struct timing *timing,
+                           unsigned round, unsigned bytes, unsigned group,
+                           struct mscpd_storage_worker *worker)
+{
+    struct mscpd_storage_job jobs[MSCPD_STORAGE_WRITE_GROUP_MAX] = {0};
+    uint8_t readback[MAX_BYTES];
+    uint8_t *data = malloc((size_t)group * bytes);
+    if (data == NULL) {
+        perror("allocate group buffers");
+        exit(EXIT_FAILURE);
+    }
     uint64_t samples[WRITES];
     unsigned count = WRITES / group;
-    memset(data, (int)(round * 16U + group), bytes);
+    memset(data, (int)(round * 16U + group), (size_t)group * bytes);
+    for (unsigned j = 0; j < group; ++j) {
+        jobs[j].operation = MSCPD_STORAGE_JOB_WRITE_SYNC;
+        jobs[j].storage = disk;
+        jobs[j].length = bytes;
+        jobs[j].buffer = data + (size_t)j * bytes;
+    }
     *timing = (struct timing){0};
     uint64_t start = now_ns();
     for (unsigned n = 0; n < count; ++n) {
@@ -115,14 +165,19 @@ static void measure_writes(struct mscpd_storage *disk, struct timing *timing,
         for (unsigned j = 0; j < group; ++j) {
             unsigned i = n * group + j;
             uint64_t offset = (uint64_t)i * bytes;
-            tag(data, i);
-            if (group == 1U) {
-                check_io(mscpd_storage_write_sync(disk, offset, data, bytes), bytes);
+            tag(jobs[j].buffer, i);
+            if (worker != NULL) {
+                jobs[j].offset = offset;
+                jobs[j].local_id = i + 1U;
+            } else if (group == 1U) {
+                check_io(mscpd_storage_write_sync(disk, offset, jobs[j].buffer, bytes), bytes);
             } else {
-                check_io(mscpd_storage_write_exact(disk, offset, data, bytes), bytes);
+                check_io(mscpd_storage_write_exact(disk, offset, jobs[j].buffer, bytes), bytes);
             }
         }
-        if (group > 1U) {
+        if (worker != NULL) {
+            run_worker_group(worker, jobs, group);
+        } else if (group > 1U) {
             check_io(mscpd_storage_sync(disk), 0);
         }
         samples[n] = now_ns() - ready;
@@ -140,6 +195,7 @@ static void measure_writes(struct mscpd_storage *disk, struct timing *timing,
             exit(EXIT_FAILURE);
         }
     }
+    free(data);
 }
 
 static char image_path[PATH_MAX];
@@ -155,6 +211,8 @@ static void cleanup_image(void)
 int main(int argc, char **argv)
 {
     struct mscpd_storage *disk = NULL;
+    struct mscpd_storage_worker *worker = NULL;
+    int worker_error = 0;
     struct timing timing = {0};
     struct mscpd_storage_io_ops ops = *mscpd_storage_posix_io();
     const unsigned sizes[] = {512, 4096, MAX_BYTES};
@@ -162,8 +220,9 @@ int main(int argc, char **argv)
     const size_t group_count = sizeof(groups) / sizeof(groups[0]);
     uint8_t initial[MAX_BYTES] = {0};
 
-    if (argc != 2 || argv[1][0] != '/') {
-        fprintf(stderr, "Usage: %s /absolute/scratch/directory\n", argv[0]);
+    if ((argc != 2 && argc != 3) || argv[1][0] != '/'
+        || (argc == 3 && strcmp(argv[2], "--worker") != 0)) {
+        fprintf(stderr, "Usage: %s /absolute/scratch/directory [--worker]\n", argv[0]);
         return EXIT_FAILURE;
     }
     int length = snprintf(image_path, sizeof(image_path), "%s/mscp-profile-XXXXXX", argv[1]);
@@ -197,6 +256,10 @@ int main(int argc, char **argv)
         check_io(mscpd_storage_write_exact(disk, offset, initial, MAX_BYTES), MAX_BYTES);
     }
     check_io(mscpd_storage_sync(disk), 0);
+    if (argc == 3) {
+        check_worker(mscpd_storage_worker_start(disk, MSCPD_STORAGE_WRITE_GROUP_MAX,
+                                                &worker, &worker_error));
+    }
     puts("round,operation,bytes,group,commands,elapsed_ns,fstat_calls,fstat_ns,fdatasync_calls,fdatasync_ns,group_p95_ns");
     for (unsigned round = 0; round < 3U; ++round) {
         for (unsigned s = 0; s < 3U; ++s) {
@@ -204,9 +267,13 @@ int main(int argc, char **argv)
             measure_reads(disk, &timing, round, bytes);
             for (size_t g = 0; g < group_count; ++g) {
                 unsigned group = groups[(g + round) % group_count];
-                measure_writes(disk, &timing, round, bytes, group);
+                measure_writes(disk, &timing, round, bytes, group, worker);
             }
         }
+    }
+    if (worker != NULL) {
+        check_worker(mscpd_storage_worker_stop(worker, &worker_error));
+        check_worker(mscpd_storage_worker_destroy(&worker));
     }
     check_io(mscpd_storage_close(&disk), 0);
     if (fflush(stdout) != 0 || ferror(stdout)) {

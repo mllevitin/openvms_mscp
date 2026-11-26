@@ -40,8 +40,11 @@ loop through a pipe. The event loop alone sends protocol replies. A slow
 backend can hold up its own queue while other backend workers continue.
 
 Each disk has its own FIFO for ordered MSCP commands from all clients.
-A writable disk runs one ordered command through transfer and storage
-completion before starting the next. A read-only disk can overlap reads.
+A writable disk can fetch the payloads of successive ordinary WRITE commands
+for disjoint byte ranges concurrently. It submits ready writes in arrival
+order across all clients. Overlapping ranges, comparison writes, READ, FLUSH,
+ERASE and unit-state changes wait for earlier writes. A read-only disk can
+overlap reads.
 A queued unit-state change waits for earlier reads to finish, and later
 reads wait behind that change. When an execution slot becomes available,
 the event loop visits ready disks in round-robin order. A disk waiting for
@@ -100,9 +103,14 @@ worker and transport stages are finished.
 
 **Disk writes.** The target validates write access, requests the data from the
 client, and waits for the receive transfer to finish. Only then does it submit
-the local write. A normal successful write uses exact I/O followed by
-`fdatasync`. When comparison is requested, the backend verifies the written
-bytes. A lost connection or reply can leave the client uncertain whether the
+the local write. When the disk worker is available, the target takes the
+ready prefix of the disk queue, up to sixteen ordinary writes, with no timer
+to collect a larger group. The worker writes each range and synchronizes the
+file or block device once. Each client receives its own successful end only
+after that synchronization. A write or synchronization error fails the group
+with zero confirmed bytes and takes the unit offline. Earlier writes may have
+modified storage. A comparison write runs individually and verifies the data
+after synchronization. A lost connection or reply can leave the client uncertain whether the
 write reached storage. The protocol path does not guarantee exactly-once
 execution or survival through physical power loss.
 
@@ -126,9 +134,10 @@ cluster services.
   peer. With the default grant, two clients can have sixteen disk commands
   awaiting replies. A READ whose end message has been committed can still
   occupy an execution slot until its final transport ACK. Waiting commands
-  consume no I/O buffers. The disk target has eight execution slots, and
-  the tape target has its own eight command slots. Per-device queues allow up to
-  eight disk jobs or four tape jobs. A peer serving both disk and tape has
+  consume no I/O buffers. The disk target has sixteen execution slots, and
+  the tape target has eight. The controller has 32 disk I/O buffer slots,
+  including buffers a worker still owns after disconnect. Each disk worker
+  can track up to 32 jobs through completion; a tape worker can track four. A peer serving both disk and tape has
   transfer descriptors for both sets of execution slots. Each active transfer
   can register up to 1 MiB of data.
 - Requests, SCS connections, and transfers carry generation information

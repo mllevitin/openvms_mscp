@@ -2,7 +2,7 @@
  * Created by mlevitin & Codex.
  */
 
-/* White-box offline test of production reactor glue; no network or backend. */
+/* Offline reactor integration with a captured transport and disposable file images. */
 int mscpd_active_main_entry(int argc, char **argv);
 #define main mscpd_active_main_entry
 #include "../../src/net/active_main.c"
@@ -796,7 +796,7 @@ static void initialise_runtime_with_credits(struct active_runtime *runtime, uint
             remote_dx[index]));
         CHECK(mscpd_scs_session_create(&scs_config, &active_peer->scs)
             == MSCPD_SCS_SESSION_OK);
-        transfer_config = mscpd_transfer_target_ro_config();
+        transfer_config = active_transfer_config(&runtime->options);
         CHECK(mscpd_transfer_engine_create(&transfer_config,
             &active_peer->transfer) == MSCPD_TRANSFER_OK);
     }
@@ -984,7 +984,8 @@ static void test_waiting_read_reply(struct active_peer *peer, bool abort_read)
 /* Leave a WRITE waiting for its payload. The caller can exercise a second
  * disk before returning this PPC data segment to the first disk. */
 static bool hold_unit1_write(
-    struct active_peer *peer, const struct mscpd_scs_connection_info *info, uint8_t *segment
+    struct active_peer *peer, const struct mscpd_scs_connection_info *info,
+    uint32_t reference, uint32_t lbn, uint8_t *segment
 )
 {
     uint8_t command[36];
@@ -996,7 +997,8 @@ static bool hold_unit1_write(
     size_t first = captured_count;
     size_t size;
 
-    mscp_command(command, 9U, UINT16_C(0x4001), 0x22U);
+    mscp_command(command, reference, UINT16_C(0x4001), 0x22U);
+    CHECK(mscpd_wire_write_le32(body, 28U, lbn) == MSCPD_WIRE_OK);
     CHECK(mscpd_wire_write_le32(body, 12U, MSCPD_STORAGE_BLOCK_SIZE) == MSCPD_WIRE_OK);
     CHECK(mscpd_wire_write_le32(body, 20U, 1U) == MSCPD_WIRE_OK);
     CHECK(mscpd_wire_write_le32(body, 24U, info->local_connection) == MSCPD_WIRE_OK);
@@ -1018,7 +1020,134 @@ static bool hold_unit1_write(
     return false;
 }
 
-static void test_active_multipeer(void)
+enum group_test { SINGLE, GROUP_OK, BUSY_DISK, SYNC_ERROR, WRITE_ERROR, DETACH_DURING_SYNC };
+
+struct group_io {
+    enum group_test mode;
+    unsigned writes;
+    unsigned syncs;
+    bool wrong_order;
+    int reached[2];
+    int proceed[2];
+};
+
+static ssize_t group_pwrite(void *context, int fd, const void *data, size_t length, off_t offset)
+{
+    struct group_io *io = context;
+    if (offset != (off_t)io->writes * MSCPD_STORAGE_BLOCK_SIZE) {
+        io->wrong_order = true;
+    }
+    ++io->writes;
+    if (io->mode == WRITE_ERROR && io->writes == 6U) {
+        errno = ENOSPC;
+        return -1;
+    }
+    return pwrite(fd, data, length, offset);
+}
+
+static int group_sync(void *context, int fd)
+{
+    struct group_io *io = context;
+    uint8_t byte = 1U;
+    ++io->syncs;
+    if (io->syncs == 1U) {
+        struct pollfd resume = {io->proceed[0], POLLIN, 0};
+        if (write(io->reached[1], &byte, 1U) != 1 || poll(&resume, 1U, 5000) != 1
+            || read(io->proceed[0], &byte, 1U) != 1) {
+            errno = EIO;
+            return -1;
+        }
+    }
+    if (io->mode == SYNC_ERROR) {
+        errno = EIO;
+        return -1;
+    }
+    return fdatasync(fd);
+}
+
+static void exercise_group(struct active_runtime *runtime, struct group_io *io,
+    int image, const struct mscpd_scs_connection_info *connections[2])
+{
+    enum { count = 16 };
+    uint8_t segments[count][1U + MSCPD_SCS_BLOCK_DESCRIPTOR_SIZE + MSCPD_STORAGE_BLOCK_SIZE];
+    uint8_t block[MSCPD_STORAGE_BLOCK_SIZE];
+    struct pollfd worker = {
+        mscpd_storage_worker_notification_fd(runtime->units[1].worker), POLLIN, 0
+    };
+
+    for (unsigned i = 0; i < count; ++i) {
+        struct active_peer *peer = &runtime->peers[i % 2U];
+        if (!hold_unit1_write(peer, connections[i % 2U], 100U + i, i, segments[i])) {
+            CHECK(false);
+            return;
+        }
+        memset(segments[i] + 1U + MSCPD_SCS_BLOCK_DESCRIPTOR_SIZE, (int)i + 1, sizeof(block));
+        acknowledge_all_transmitted(peer);
+    }
+    captured_count = 0U;
+    for (unsigned left = count; left != 0U; --left) {
+        unsigned i = io->mode == BUSY_DISK ? count - left : left - 1U;
+        process_ppc(&runtime->peers[i % 2U], (struct mscpd_span){segments[i], sizeof(segments[i])});
+        CHECK(!runtime->failed);
+        if (i != 0U) {
+            CHECK(poll(&worker, 1U, 0) == 0);
+        }
+    }
+    if (io->mode != WRITE_ERROR) {
+        uint8_t byte = 1U;
+        struct pollfd reached = {io->reached[0], POLLIN, 0};
+        CHECK(poll(&reached, 1U, 1000) == 1);
+        CHECK(poll(&worker, 1U, 0) == 0);
+        CHECK(captured_count == 0U);
+        if (io->mode == DETACH_DURING_SYNC) {
+            CHECK(detach_mscp_host(&runtime->peers[0]));
+            ++runtime->peers[0].vc_generation;
+            CHECK(attach_mscp_host(&runtime->peers[0]));
+        }
+        CHECK(write(io->proceed[1], &byte, 1U) == 1);
+    }
+    CHECK(poll(&worker, 1U, 1000) == 1);
+    process_storage_completions(runtime, &runtime->units[1]);
+    if (io->mode == BUSY_DISK) {
+        CHECK(mscpd_mscp_target_outstanding(runtime->mscp) == count - 1U);
+        CHECK(mscpd_mscp_target_pump(runtime->mscp, process_mscp_action, runtime)
+            == MSCPD_MSCP_TARGET_OK);
+        CHECK(poll(&worker, 1U, 1000) == 1);
+        process_storage_completions(runtime, &runtime->units[1]);
+    }
+    CHECK(!runtime->failed && mscpd_mscp_target_outstanding(runtime->mscp) == 0U);
+    CHECK(!io->wrong_order);
+    CHECK(io->writes == (io->mode == WRITE_ERROR ? 6U : count));
+    unsigned expected_syncs = io->mode == BUSY_DISK ? 2U : 1U;
+    CHECK(io->syncs == (io->mode == WRITE_ERROR ? 0U : expected_syncs));
+    bool success = io->mode != WRITE_ERROR && io->mode != SYNC_ERROR;
+    unsigned next = io->mode == DETACH_DURING_SYNC ? 1U : 0U;
+    for (size_t i = 0; i < captured_count; ++i) {
+        struct mscpd_scs_message scs;
+        struct mscpd_mscp_message end;
+        struct mscpd_wire_error error;
+        if (!decode_captured_scs(i, &scs) || scs.type != MSCPD_SCS_APPL_MSG) {
+            continue;
+        }
+        CHECK(mscpd_mscp_decode(scs.body, &end, &error) == MSCPD_WIRE_OK);
+        CHECK(end.is_end && end.header.command_reference == 100U + next);
+        CHECK(scs.destination_connection == connections[next % 2U]->remote_connection);
+        CHECK(end.header.modifier_status == (success ? 0U : 11U));
+        CHECK(end.transfer.byte_count == (success ? sizeof(block) : 0U));
+        next += io->mode == DETACH_DURING_SYNC ? 2U : 1U;
+    }
+    CHECK(next == (io->mode == DETACH_DURING_SYNC ? count + 1U : count));
+    for (unsigned i = 0; i < count; ++i) {
+        CHECK(pread(image, block, sizeof(block), (off_t)i * (off_t)sizeof(block)) == (ssize_t)sizeof(block));
+        uint8_t expected = io->mode == WRITE_ERROR && i >= 5U ? 0U : (uint8_t)(i + 1U);
+        uint8_t expected_block[MSCPD_STORAGE_BLOCK_SIZE];
+        memset(expected_block, expected, sizeof(expected_block));
+        CHECK(memcmp(block, expected_block, sizeof(block)) == 0);
+    }
+    CHECK(mscpd_mscp_target_host_online(runtime->mscp, runtime->peers[1].mscp_host) == success);
+}
+
+static void test_active_multipeer(enum group_test mode)
 {
     struct active_runtime runtime;
     struct mscpd_scs_session_config scs_config;
@@ -1043,7 +1172,17 @@ static void test_active_multipeer(void)
     int unit7_fd = mkstemp(unit7_path);
     int saved_error = 0;
 
-    initialise_runtime_with_credits(&runtime, 128U);
+    captured_count = 0U;
+    struct group_io io = {.mode = mode};
+    struct mscpd_storage_io_ops ops = *mscpd_storage_posix_io();
+    if (mode != SINGLE) {
+        CHECK(pipe(io.reached) == 0);
+        CHECK(pipe(io.proceed) == 0);
+        ops.pwrite_fn = group_pwrite;
+        ops.fdatasync_fn = group_sync;
+    }
+    uint16_t credits = mode == SINGLE ? 128U : MSCPD_MSCP_CREDITS_DEFAULT;
+    initialise_runtime_with_credits(&runtime, credits);
     memset(pattern, 0x7c, sizeof(pattern));
     CHECK(unit7_fd >= 0);
     if (unit7_fd < 0) {
@@ -1070,11 +1209,11 @@ static void test_active_multipeer(void)
     if (unit1_fd < 0) {
         goto cleanup;
     }
-    CHECK(ftruncate(unit1_fd, MSCPD_STORAGE_BLOCK_SIZE) == 0);
+    CHECK(ftruncate(unit1_fd, 16U * MSCPD_STORAGE_BLOCK_SIZE) == 0);
     runtime.units[1].unit_number = 1U;
     runtime.units[1].writable = true;
-    CHECK(mscpd_storage_open(unit1_path, MSCPD_STORAGE_READ_WRITE,
-        MSCPD_STORAGE_BLOCK_SIZE, &runtime.units[1].storage).status == MSCPD_STORAGE_OK);
+    CHECK(mscpd_storage_open_with_io(unit1_path, MSCPD_STORAGE_READ_WRITE,
+        MSCPD_STORAGE_BLOCK_SIZE, &ops, &io, &runtime.units[1].storage).status == MSCPD_STORAGE_OK);
     runtime.unit_count = 2U;
     CHECK(mscpd_storage_worker_start(runtime.units[1].storage,
         MSCPD_STORAGE_WORKER_MAX_JOBS, &runtime.units[1].worker,
@@ -1107,7 +1246,7 @@ static void test_active_multipeer(void)
         && runtime.peers[1].vc_generation != 0U);
 
     scs_config = active_scs_config(&runtime.options);
-    CHECK(scs_config.disk.initial_credit == 128U);
+    CHECK(scs_config.disk.initial_credit == credits);
     open_disk_connection(&runtime.peers[0], &scs_config, UINT32_C(0xf3000006));
     open_disk_connection(&runtime.peers[1], &scs_config, UINT32_C(0xf4000006));
     CHECK(runtime.peers[0].current_mscp_connection.slot
@@ -1136,9 +1275,15 @@ static void test_active_multipeer(void)
     acknowledge_all_transmitted(&runtime.peers[0]);
     acknowledge_all_transmitted(&runtime.peers[1]);
 
+    if (mode != SINGLE) {
+        const struct mscpd_scs_connection_info *connections[2] = {&info0, &info1};
+        exercise_group(&runtime, &io, unit1_fd, connections);
+        goto cleanup;
+    }
+
     end = send_mscp_command(&runtime.peers[0], 5U, UINT16_C(0x4007), 0x09U);
     CHECK(end.header.modifier_status == 0U);
-    bool held = hold_unit1_write(&runtime.peers[1], &info1, returned);
+    bool held = hold_unit1_write(&runtime.peers[1], &info1, 9U, 0U, returned);
     CHECK(held);
     if (!held) {
         goto cleanup;
@@ -1259,6 +1404,10 @@ cleanup:
         CHECK(unlink(unit1_path) == 0);
     }
     CHECK(unlink(unit7_path) == 0);
+    if (mode != SINGLE) {
+        CHECK(close(io.reached[0]) == 0 && close(io.reached[1]) == 0);
+        CHECK(close(io.proceed[0]) == 0 && close(io.proceed[1]) == 0);
+    }
 }
 
 static void test_tmscp_only_accepts_scs_sequence(void)
@@ -2033,7 +2182,12 @@ int main(void)
     test_shared_transfer_capacity();
     test_mixed_disk_tape_receive_routing();
     test_tmscp_disconnect_releases_or_fails_closed();
-    test_active_multipeer();
+    test_active_multipeer(SINGLE);
+    test_active_multipeer(GROUP_OK);
+    test_active_multipeer(BUSY_DISK);
+    test_active_multipeer(WRITE_ERROR);
+    test_active_multipeer(SYNC_ERROR);
+    test_active_multipeer(DETACH_DURING_SYNC);
     test_scs_timeout_isolates_peer();
     (void)printf("active multipeer checks=%u failures=%u sent=%zu\n",
         checks, failures, captured_count);
