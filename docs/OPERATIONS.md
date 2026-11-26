@@ -44,8 +44,8 @@ build/mscpd-profile-file /tmp > file-io.csv
 
 Each of three rounds reads cached data and overwrites sequential ranges with
 512-byte, 4 KiB and 64 KiB requests. Group size 1 uses the daemon's existing
-synchronous WRITE. Sizes 2, 4 and 8 model requests already available on one
-disk. Each command still performs its own write, and the whole group waits
+synchronous WRITE. Sizes 2, 4, 8 and 16 model requests already available
+on one disk. Each command still performs its own write, and the whole group waits
 for one successful `fdatasync`. The program reads back and compares every
 written range outside the timed interval. This experiment exercises the
 file-image backend directly. The running daemon synchronizes individual writes.

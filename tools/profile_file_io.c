@@ -158,6 +158,8 @@ int main(int argc, char **argv)
     struct timing timing = {0};
     struct mscpd_storage_io_ops ops = *mscpd_storage_posix_io();
     const unsigned sizes[] = {512, 4096, MAX_BYTES};
+    const unsigned groups[] = {1, 2, 4, 8, 16};
+    const size_t group_count = sizeof(groups) / sizeof(groups[0]);
     uint8_t initial[MAX_BYTES] = {0};
 
     if (argc != 2 || argv[1][0] != '/') {
@@ -200,8 +202,9 @@ int main(int argc, char **argv)
         for (unsigned s = 0; s < 3U; ++s) {
             unsigned bytes = sizes[(s + round) % 3U];
             measure_reads(disk, &timing, round, bytes);
-            for (unsigned g = 0; g < 4U; ++g) {
-                measure_writes(disk, &timing, round, bytes, 1U << ((g + round) % 4U));
+            for (size_t g = 0; g < group_count; ++g) {
+                unsigned group = groups[(g + round) % group_count];
+                measure_writes(disk, &timing, round, bytes, group);
             }
         }
     }
