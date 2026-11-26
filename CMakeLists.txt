@@ -160,6 +160,10 @@ target_link_libraries(mscpd-nisca-passive PRIVATE mscpd_net mscpd_wire)
 mscpd_set_warnings(mscpd-nisca-passive)
 mscpd_set_sanitizers(mscpd-nisca-passive)
 
+# The integration test includes the active daemon source directly.
+set_property(SOURCE src/net/active_main.c tests/integration/test_active_multipeer.c
+  APPEND PROPERTY COMPILE_DEFINITIONS "$<$<CONFIG:Debug>:MSCPD_FRAME_TRACE>")
+
 add_executable(mscpd-nisca-active src/net/active_main.c)
 target_link_libraries(mscpd-nisca-active PRIVATE
   mscpd_config
@@ -397,6 +401,9 @@ if(BUILD_TESTING)
   mscpd_set_warnings(mscpd-active-multipeer-tests)
   mscpd_set_sanitizers(mscpd-active-multipeer-tests)
   add_test(NAME active-multipeer COMMAND mscpd-active-multipeer-tests)
+  add_test(NAME frame-trace-build-mode COMMAND ${CMAKE_COMMAND}
+    -Ddaemon=$<TARGET_FILE:mscpd-nisca-active> -Dexpect_trace=$<CONFIG:Debug>
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/check_frame_trace.cmake)
 
   add_test(NAME unit-wire COMMAND mscpd-unit-tests)
   add_test(NAME storage-backend COMMAND mscpd-storage-tests)

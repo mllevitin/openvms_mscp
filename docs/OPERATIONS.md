@@ -138,7 +138,13 @@ position from the OpenVMS client and the media state.
 | A drive changes media or disappears | Check device identity and the relevant Linux driver messages. Dismount when possible. Use a new daemon process after confirming the path and intended medium. |
 | A tape command loses its connection | Check the tape owner and current media position. An interrupted motion or write can require restart and position recovery before normal I/O resumes. |
 
-The active process logs layer, action, peer, unit, and completion information
-where available. Preserve host-local logs for diagnosis. Review any capture
+The active daemon logs commands, I/O completions, and operational events.
+CMake Debug builds also trace individual NISCA frames, acknowledgements,
+retransmissions, and SCS and transfer sends. Configure a diagnostic build
+with `cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug`. For a
+multi-configuration generator, select `--config Debug` at build time.
+Other configurations and the native compiler fallback omit frame tracing
+at preprocessing time. Use a Debug build for log-based ACK and
+retransmission analysis. Preserve host-local logs for diagnosis. Review any capture
 before sharing it, since wire traffic can include authorization fields and
 storage data.

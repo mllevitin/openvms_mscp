@@ -35,6 +35,14 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef MSCPD_FRAME_TRACE
+#define FRAME_TRACE(...) ((void)printf(__VA_ARGS__))
+#define FRAME_LABEL(label) (label)
+#else
+#define FRAME_TRACE(...) ((void)0)
+#define FRAME_LABEL(label) NULL
+#endif
+
 #define ACTIVE_FRAME_BYTES 2048U
 #define ACTIVE_CC_MAINT UINT32_C(0x80000008)
 #define ACTIVE_CC_PORT_FCN UINT32_C(0x83ff0180)
@@ -1412,7 +1420,7 @@ static bool send_cc(struct active_peer *active_peer, uint8_t type, bool multicas
         return false;
     }
     ++active_peer->sent_cc;
-    (void)printf("time_ms=%" PRIu64 " layer=nisca channel=%u action=send_cc"
+    FRAME_TRACE("time_ms=%" PRIu64 " layer=nisca channel=%u action=send_cc"
         " type=%s destination=%s\n",
         runtime->now_ms,
         (unsigned int)active_peer->transport_config.local_channel_sequence,
@@ -1524,7 +1532,8 @@ static bool send_tr(
         return false;
     }
     ++active_peer->sent_tr;
-    (void)printf("time_ms=%" PRIu64 " layer=nisca action=send_tr kind=%s"
+    (void)kind; /* Used only by the debug trace. */
+    FRAME_TRACE("time_ms=%" PRIu64 " layer=nisca action=send_tr kind=%s"
         " remote_channel=%u ack=%" PRIu32 "\n",
         runtime->now_ms, kind,
         (unsigned int)mscpd_nisca_peer_remote_channel_sequence(active_peer->peer),
@@ -1580,8 +1589,8 @@ static bool send_ppd(struct active_peer *active_peer, uint16_t type)
     }
     return send_tr(active_peer, (struct mscpd_span){ppc_bytes, 1U + payload_size},
         ACTIVE_TR_DATA_EXT, 0U, 0U, 0U,
-        type == MSCPD_PPD_START ? "PPD_START"
-            : type == MSCPD_PPD_STACK ? "PPD_STACK" : "PPD_ACK");
+        FRAME_LABEL(type == MSCPD_PPD_START ? "PPD_START"
+            : type == MSCPD_PPD_STACK ? "PPD_STACK" : "PPD_ACK"));
 }
 
 static bool send_scs(struct active_peer *active_peer, struct mscpd_span message)
@@ -1626,7 +1635,7 @@ static bool send_scs(struct active_peer *active_peer, struct mscpd_span message)
         return false;
     }
     ++active_peer->sent_tr;
-    (void)printf("time_ms=%" PRIu64
+    FRAME_TRACE("time_ms=%" PRIu64
         " layer=scs action=send sequence=%" PRIu32 " bytes=%zu\n",
         runtime->now_ms, sequence, message.size);
     return true;
@@ -1670,7 +1679,7 @@ static bool send_transfer_ppc(
     }
     ++active_peer->sent_tr;
     *result_sequence = sequence;
-    (void)printf("time_ms=%" PRIu64
+    FRAME_TRACE("time_ms=%" PRIu64
         " layer=transfer action=send sequence=%" PRIu32 " bytes=%zu\n",
         runtime->now_ms, sequence, ppc.size);
     return true;
@@ -3107,11 +3116,22 @@ static void process_scs_action(
     struct active_peer *active_peer = context;
     struct active_runtime *runtime = active_peer->runtime;
 
+#ifdef MSCPD_FRAME_TRACE
     (void)printf("time_ms=%" PRIu64 " layer=scs peer=%zu action=%u service=%u"
         " local=%" PRIu32 " remote=%" PRIu32 " status=%s\n",
         runtime->now_ms, active_peer->index, (unsigned int)action->type,
         (unsigned int)action->service, action->local_connection,
         action->remote_connection, mscpd_scs_session_status_name(action->status));
+#else
+    if (action->type == MSCPD_SCS_ACTION_CONNECTED
+        || action->type == MSCPD_SCS_ACTION_DISCONNECTED
+        || action->type == MSCPD_SCS_ACTION_CLOSE_CHANNEL) {
+        (void)printf("time_ms=%" PRIu64 " layer=scs peer=%zu service=%u"
+            " action=%u status=%s\n", runtime->now_ms, active_peer->index,
+            (unsigned int)action->service, (unsigned int)action->type,
+            mscpd_scs_session_status_name(action->status));
+    }
+#endif
     if (action->type == MSCPD_SCS_ACTION_SEND) {
         if (!send_scs(active_peer, action->bytes)) {
             runtime->failed = true;
@@ -3396,7 +3416,7 @@ static void process_ppc(struct active_peer *active_peer, struct mscpd_span bytes
     }
     if (ppc.opcode != MSCPD_PPC_SNT_DG) {
         ++active_peer->application_packets_ignored;
-        (void)printf("time_ms=%" PRIu64
+        FRAME_TRACE("time_ms=%" PRIu64
             " layer=ppd action=hold_without_sysap ppc=%s\n",
             runtime->now_ms, mscpd_ppc_opcode_name(ppc.opcode));
         return;
@@ -3407,7 +3427,7 @@ static void process_ppc(struct active_peer *active_peer, struct mscpd_span bytes
             return;
         }
         active_peer->ppd_ack_received = true;
-        (void)printf("time_ms=%" PRIu64 " layer=ppd action=receive type=ACK\n",
+        FRAME_TRACE("time_ms=%" PRIu64 " layer=ppd action=receive type=ACK\n",
             runtime->now_ms);
     } else {
         struct mscpd_ppd_start value;
@@ -3419,14 +3439,14 @@ static void process_ppc(struct active_peer *active_peer, struct mscpd_span bytes
         }
         if (value.type == MSCPD_PPD_START) {
             active_peer->ppd_start_received = true;
-            (void)printf("time_ms=%" PRIu64
+            FRAME_TRACE("time_ms=%" PRIu64
                 " layer=ppd action=receive type=START\n", runtime->now_ms);
             if (!send_ppd(active_peer, MSCPD_PPD_STACK)) {
                 runtime->failed = true;
             }
         } else {
             active_peer->ppd_stack_received = true;
-            (void)printf("time_ms=%" PRIu64
+            FRAME_TRACE("time_ms=%" PRIu64
                 " layer=ppd action=receive type=STACK\n", runtime->now_ms);
             if (!send_ppd(active_peer, MSCPD_PPD_ACK)) {
                 runtime->failed = true;
@@ -3441,6 +3461,7 @@ static void process_action(void *context, const struct mscpd_nisca_action *actio
     struct active_peer *active_peer = context;
     struct active_runtime *runtime = active_peer->runtime;
 
+#ifdef MSCPD_FRAME_TRACE
     (void)printf("time_ms=%" PRIu64 " layer=nisca peer=%zu"
         " channel_generation=%" PRIu32
         " vc_generation=%" PRIu32 " action=%s",
@@ -3455,6 +3476,14 @@ static void process_action(void *context, const struct mscpd_nisca_action *actio
         (void)printf(" type=%s", mscpd_cc_type_name(action->cc_type));
     }
     (void)printf("\n");
+#else
+    if (action->type == MSCPD_NISCA_ACTION_CHANNEL_CLOSED) {
+        (void)printf("time_ms=%" PRIu64 " layer=nisca peer=%zu"
+            " action=CHANNEL_CLOSED reason=%s\n",
+            runtime->now_ms, active_peer->index,
+            mscpd_nisca_drop_reason_name(action->reason));
+    }
+#endif
     if (action->type == MSCPD_NISCA_ACTION_SEND_CC) {
         if (!send_cc(active_peer, action->cc_type, false)) {
             runtime->failed = true;
@@ -3475,7 +3504,7 @@ static void process_action(void *context, const struct mscpd_nisca_action *actio
     } else if (action->type == MSCPD_NISCA_ACTION_SEND_ACK) {
         if (!send_tr(active_peer, (struct mscpd_span){NULL, 0U},
             ACTIVE_TR_ACK_EXT, action->sequence, 0U,
-            mscpd_nisca_peer_receive_last_accepted(active_peer->peer), "ACK")) {
+            mscpd_nisca_peer_receive_last_accepted(active_peer->peer), FRAME_LABEL("ACK"))) {
             runtime->failed = true;
         }
     } else if (action->type == MSCPD_NISCA_ACTION_TRANSMIT_ACKED) {
@@ -3501,7 +3530,7 @@ static void process_action(void *context, const struct mscpd_nisca_action *actio
                 mscpd_nisca_peer_receive_acknowledgement(active_peer->peer),
                 action->sequence,
                 mscpd_nisca_peer_receive_last_accepted(active_peer->peer),
-                "RETRANSMIT")) {
+                FRAME_LABEL("RETRANSMIT"))) {
             runtime->failed = true;
         }
     } else if (action->type == MSCPD_NISCA_ACTION_CHANNEL_CLOSED) {
