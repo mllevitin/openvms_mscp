@@ -601,6 +601,67 @@ static void test_scs_tape_listener(void)
     }
 }
 
+static void test_scs_dup_listener(void)
+{
+    const uint8_t system_id[6] = {1U, 2U, 3U, 4U, 5U, 6U};
+    const uint8_t dup_process[16] = {
+        'M', 'S', 'C', 'P', '$', 'D', 'U', 'P', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '
+    };
+    struct mscpd_scs_session_config config =
+        mscpd_scs_target_ro_config(system_id);
+    struct mscpd_scs_session *session = NULL;
+    struct action_log log;
+    struct mscpd_scs_handle handle;
+    struct mscpd_scs_connection_info info;
+    struct mscpd_scs_control response;
+    struct mscpd_wire_error error;
+    uint8_t bytes[MSCPD_SCS_CONNECT_SIZE];
+    size_t size;
+
+    /* Off by default: a DUP connect finds no listener. */
+    CHECK(!config.dup_enabled);
+    CHECK(mscpd_scs_session_create(&config, &session)
+        == MSCPD_SCS_SESSION_OK);
+    if (session != NULL) {
+        memset(&log, 0, sizeof(log));
+        CHECK(mscpd_scs_session_channel_open(session, 7U, 0U)
+            == MSCPD_SCS_SESSION_OK);
+        size = encode_connect_request(bytes, dup_process,
+            UINT32_C(0xf4000001), 20U, 3U, NULL, 0U);
+        CHECK(mscpd_scs_session_receive(session, 7U,
+            (struct mscpd_span){bytes, size}, 1U, record_scs, &log)
+            == MSCPD_SCS_SESSION_OK);
+        CHECK(log.sent_count == 1U);
+        CHECK(mscpd_scs_decode_control(
+            (struct mscpd_span){log.sent[0], log.sent_size[0]},
+            &response, &error) == MSCPD_WIRE_OK);
+        CHECK(response.status == MSCPD_SCS_STNOMAT);
+        mscpd_scs_session_destroy(session);
+        session = NULL;
+    }
+
+    /* Enabled: the connection opens with the credits VMS offers. */
+    CHECK(mscpd_scs_session_config_enable_dup(&config));
+    CHECK(config.dup_enabled && config.disk_enabled);
+    CHECK(memcmp(config.dup.process, dup_process, 16U) == 0);
+    CHECK(mscpd_scs_session_config_valid(&config));
+    CHECK(mscpd_scs_session_create(&config, &session)
+        == MSCPD_SCS_SESSION_OK);
+    if (session == NULL) {
+        return;
+    }
+    memset(&log, 0, sizeof(log));
+    CHECK(mscpd_scs_session_channel_open(session, 7U, 0U)
+        == MSCPD_SCS_SESSION_OK);
+    handle = open_service(session, &config, dup_process, NULL, 0U,
+        UINT32_C(0xf4000002), 20U, 3U, 1U, &log);
+    CHECK(mscpd_scs_session_connection_info(session, handle, &info));
+    CHECK(info.service == MSCPD_SCS_SERVICE_DUP);
+    CHECK(info.state == MSCPD_SCS_CONNECTION_OPEN);
+    CHECK(info.send_credit == 20U && info.peer_credit_available == 4U);
+    mscpd_scs_session_destroy(session);
+}
+
 static void test_scs_directory_reject_and_timeout(void)
 {
     const uint8_t system_id[6] = {0xaaU, 0U, 4U, 0U, 0x99U, 4U};
@@ -1588,6 +1649,7 @@ int main(void)
     test_scs_disconnect_timeouts();
     test_scs_messages_during_disconnect();
     test_scs_tape_listener();
+    test_scs_dup_listener();
     test_scs_directory_reject_and_timeout();
     test_scs_clock_monotonicity_and_saturation();
     test_scs_reply_application();

@@ -32,7 +32,8 @@ enum mscpd_scs_service {
     MSCPD_SCS_SERVICE_NONE = 0,
     MSCPD_SCS_SERVICE_DIRECTORY,
     MSCPD_SCS_SERVICE_MSCP_DISK,
-    MSCPD_SCS_SERVICE_TMSCP_TAPE
+    MSCPD_SCS_SERVICE_TMSCP_TAPE,
+    MSCPD_SCS_SERVICE_DUP
 };
 
 enum mscpd_scs_connection_state {
@@ -70,8 +71,10 @@ struct mscpd_scs_session_config {
     struct mscpd_scs_listener_config directory;
     struct mscpd_scs_listener_config disk;
     struct mscpd_scs_listener_config tape;
+    struct mscpd_scs_listener_config dup;
     bool disk_enabled;
     bool tape_enabled;
+    bool dup_enabled;
 };
 
 enum mscpd_scs_action_type {
@@ -115,6 +118,10 @@ struct mscpd_scs_session_config mscpd_scs_target_ro_config(
     const uint8_t local_system_id[6]
 );
 bool mscpd_scs_session_config_enable_tape(
+    struct mscpd_scs_session_config *config
+);
+/* Listen on MSCP$DUP, the Diagnostic and Utility Protocol server. */
+bool mscpd_scs_session_config_enable_dup(
     struct mscpd_scs_session_config *config
 );
 bool mscpd_scs_session_config_disable_disk(

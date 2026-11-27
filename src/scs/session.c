@@ -41,6 +41,7 @@ struct mscpd_scs_session {
 static const char directory_process_name[] = "SCS$DIRECTORY   ";
 static const char disk_process_name[] = "MSCP$DISK       ";
 static const char tape_process_name[] = "MSCP$TAPE       ";
+static const char dup_process_name[] = "MSCP$DUP        ";
 static const char disk_connect_data_prefix[] = "V5.0";
 static const char tape_connect_data_prefix[] = "V5.2";
 
@@ -134,6 +135,23 @@ bool mscpd_scs_session_config_enable_tape(
     return true;
 }
 
+bool mscpd_scs_session_config_enable_dup(
+    struct mscpd_scs_session_config *config
+)
+{
+    if (config == NULL) {
+        return false;
+    }
+    /* VMS SET HOST/HSC offers credit 20, minimum 3, and sixteen spaces of
+     * connection data; DUP runs one command at a time. */
+    config->dup.service = MSCPD_SCS_SERVICE_DUP;
+    memcpy(config->dup.process, dup_process_name, sizeof(config->dup.process));
+    config->dup.initial_credit = 4U;
+    config->dup.minimum_credit = 1U;
+    config->dup_enabled = true;
+    return true;
+}
+
 bool mscpd_scs_session_config_disable_disk(
     struct mscpd_scs_session_config *config
 )
@@ -181,6 +199,9 @@ bool mscpd_scs_session_config_valid(const struct mscpd_scs_session_config *confi
         && (!config->tape_enabled
             || listener_valid(&config->tape,
                 MSCPD_SCS_SERVICE_TMSCP_TAPE, config->maximum_credit))
+        && (!config->dup_enabled
+            || listener_valid(&config->dup, MSCPD_SCS_SERVICE_DUP,
+                config->maximum_credit))
         && (!config->disk_enabled
             || memcmp(config->directory.process, config->disk.process,
                 MSCPD_SCS_PROCESS_NAME_SIZE) != 0)
@@ -379,6 +400,10 @@ static const struct mscpd_scs_listener_config *find_listener(
     if (session->config.tape_enabled
         && memcmp(process, session->config.tape.process, 16U) == 0) {
         return &session->config.tape;
+    }
+    if (session->config.dup_enabled
+        && memcmp(process, session->config.dup.process, 16U) == 0) {
+        return &session->config.dup;
     }
     return NULL;
 }
