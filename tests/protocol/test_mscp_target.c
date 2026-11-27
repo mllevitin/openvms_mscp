@@ -1164,6 +1164,17 @@ static void test_multiunit_registry_and_isolation(void)
         UINT16_C(0x4001)));
     CHECK(mscpd_mscp_target_host_unit_online(target, test_host,
         UINT16_C(0x4007)));
+    {
+        struct mscpd_mscp_unit_config unit_config;
+
+        CHECK(mscpd_mscp_target_unit_config(target, UINT16_C(0x4007),
+            &unit_config));
+        CHECK(unit_config.unit_number == 7U);
+        CHECK(unit_config.maximum_lbn == 63U && !unit_config.writable);
+        CHECK(unit_config.media_identifier != 0U);
+        CHECK(!mscpd_mscp_target_unit_config(target, UINT16_C(0x4005),
+            &unit_config));
+    }
 
     command(bytes, 14U, UINT16_C(0x4007), 0x22U, 0U);
     set_transfer(bytes, 512U, 0U, 1U, 2U, 0U);

@@ -1848,6 +1848,25 @@ bool mscpd_mscp_target_host_online(
     return false;
 }
 
+bool mscpd_mscp_target_unit_config(
+    const struct mscpd_mscp_target *target,
+    uint16_t wire_unit,
+    struct mscpd_mscp_unit_config *result
+)
+{
+    const struct target_unit *unit;
+
+    if (target == NULL || result == NULL) {
+        return false;
+    }
+    unit = find_unit_const(target, wire_unit);
+    if (unit == NULL) {
+        return false;
+    }
+    *result = unit->config;
+    return true;
+}
+
 bool mscpd_mscp_target_host_unit_online(
     const struct mscpd_mscp_target *target,
     struct mscpd_mscp_host_handle host,
