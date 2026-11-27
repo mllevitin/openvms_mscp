@@ -124,10 +124,16 @@ struct mscpd_storage_result mscpd_storage_open_config(
     case MSCPD_STORAGE_BACKEND_FILE_IMAGE:
         return mscpd_file_backend_open(
             config, mscpd_storage_posix_io(), NULL, storage);
+#ifdef __linux__
     case MSCPD_STORAGE_BACKEND_BLOCK_DEVICE:
         return mscpd_block_backend_open(config, storage);
     case MSCPD_STORAGE_BACKEND_OPTICAL_DEVICE:
         return mscpd_optical_backend_open(config, storage);
+#else
+    case MSCPD_STORAGE_BACKEND_BLOCK_DEVICE:
+    case MSCPD_STORAGE_BACKEND_OPTICAL_DEVICE:
+        return mscpd_storage_make_result(MSCPD_STORAGE_UNSUPPORTED, 0U, ENOTSUP);
+#endif
     default:
         return mscpd_storage_make_result(MSCPD_STORAGE_INVALID_RANGE, 0U, EINVAL);
     }

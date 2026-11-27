@@ -150,7 +150,12 @@ static bool lock_error(int saved_errno)
 
 static bool no_media_error(int saved_errno)
 {
-    return saved_errno == ENOMEDIUM || saved_errno == ENXIO;
+#ifdef ENOMEDIUM
+    if (saved_errno == ENOMEDIUM) {
+        return true;
+    }
+#endif
+    return saved_errno == ENXIO;
 }
 
 static bool gone_error(int saved_errno)
@@ -328,7 +333,15 @@ struct mscpd_tape_result mscpd_tape_open(
     struct mscpd_tape **tape
 )
 {
+#ifdef __linux__
     return mscpd_tape_open_with_io(config, &posix_io, NULL, tape);
+#else
+    /* Drive status uses Linux mt_gstat bits. */
+    (void)posix_io;
+    (void)config;
+    (void)tape;
+    return make_result(MSCPD_TAPE_UNSUPPORTED, 0U, ENOTSUP);
+#endif
 }
 
 struct mscpd_tape_result mscpd_tape_probe(
@@ -354,10 +367,14 @@ struct mscpd_tape_result mscpd_tape_probe(
     if (result.status != MSCPD_TAPE_OK) {
         return result;
     }
+#ifdef __linux__
     info->media_present = GMT_ONLINE(status.mt_gstat) != 0;
     info->write_protected = GMT_WR_PROT(status.mt_gstat) != 0;
     info->beginning_of_tape = GMT_BOT(status.mt_gstat) != 0;
     info->end_of_tape = GMT_EOT(status.mt_gstat) != 0;
+#else
+    return make_result(MSCPD_TAPE_UNSUPPORTED, 0U, ENOTSUP);
+#endif
     if (!info->media_present) {
         return make_result(MSCPD_TAPE_NO_MEDIA, 0U, 0);
     }

@@ -19,12 +19,27 @@
 #include <linux/if.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
+#elif defined(__NetBSD__)
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/bpf.h>
+#include <net/if.h>
+#include <net/if_dl.h>
 #else
 #define IFNAMSIZ MSCPD_PACKET_INTERFACE_MAX
 #endif
 
 struct mscpd_packet {
     int descriptor;
+#ifdef __NetBSD__
+    /* One BPF read() returns several frames; they are handed out one by one. */
+    uint8_t *bpf_buffer;
+    size_t bpf_size;
+    size_t bpf_used;
+    size_t bpf_offset;
+    bool multicast_joined;
+    char interface_name[IFNAMSIZ];
+#endif
     enum mscpd_packet_mode mode;
     unsigned int interface_index;
     uint8_t local_address[MSCPD_PACKET_ADDRESS_SIZE];
@@ -173,6 +188,47 @@ bool mscpd_packet_type_is_outgoing(unsigned short packet_type)
 #endif
 }
 
+#ifdef __NetBSD__
+static bool interface_link_address(
+    const char *name,
+    uint8_t result[MSCPD_PACKET_ADDRESS_SIZE]
+)
+{
+    struct ifaddrs *addresses;
+    bool found = false;
+
+    if (getifaddrs(&addresses) != 0) {
+        return false;
+    }
+    for (struct ifaddrs *entry = addresses; entry != NULL; entry = entry->ifa_next) {
+        const struct sockaddr_dl *link;
+
+        if (entry->ifa_addr == NULL || entry->ifa_addr->sa_family != AF_LINK
+            || strcmp(entry->ifa_name, name) != 0) {
+            continue;
+        }
+        link = (const struct sockaddr_dl *)(const void *)entry->ifa_addr;
+        if (link->sdl_alen == MSCPD_PACKET_ADDRESS_SIZE) {
+            memcpy(result, CLLADDR(link), MSCPD_PACKET_ADDRESS_SIZE);
+            found = true;
+        }
+        break;
+    }
+    freeifaddrs(addresses);
+    return found;
+}
+
+static void multicast_request(struct ifreq *request, const struct mscpd_packet *packet)
+{
+    memset(request, 0, sizeof(*request));
+    memcpy(request->ifr_name, packet->interface_name, sizeof(request->ifr_name));
+    request->ifr_addr.sa_family = AF_UNSPEC;
+    request->ifr_addr.sa_len = (uint8_t)sizeof(request->ifr_addr);
+    memcpy(request->ifr_addr.sa_data, packet->multicast_address,
+        MSCPD_PACKET_ADDRESS_SIZE);
+}
+#endif
+
 enum mscpd_packet_status mscpd_packet_open(
     const struct mscpd_packet_config *config,
     struct mscpd_packet **result
@@ -269,6 +325,83 @@ enum mscpd_packet_status mscpd_packet_open(
             return close_with_errno(packet, errno, MSCPD_PACKET_SYSTEM_ERROR);
         }
     }
+#elif defined(__NetBSD__)
+    {
+        struct bpf_insn filter[] = {
+            BPF_STMT(BPF_LD + BPF_H + BPF_ABS, 12),
+            BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, MSCPD_NISCA_ETHERTYPE, 0, 1),
+            BPF_STMT(BPF_RET + BPF_K, (u_int)-1),
+            BPF_STMT(BPF_RET + BPF_K, 0),
+        };
+        struct bpf_program program = {
+            (u_int)(sizeof(filter) / sizeof(filter[0])), filter
+        };
+        struct ifreq request;
+        u_int buffer_bytes = config->receive_buffer_bytes;
+        u_int enable = 1U;
+        u_int disable = 0U;
+        int membership_socket;
+
+        memcpy(packet->interface_name, config->interface_name,
+            strlen(config->interface_name) + 1U);
+        packet->interface_index = if_nametoindex(config->interface_name);
+        if (packet->interface_index == 0U) {
+            return close_with_errno(packet, ENODEV, MSCPD_PACKET_SYSTEM_ERROR);
+        }
+        if (!interface_link_address(config->interface_name, packet->local_address)
+            || address_is_zero(packet->local_address)
+            || (packet->local_address[0] & UINT8_C(1)) != 0U) {
+            return close_with_errno(packet, EADDRNOTAVAIL, MSCPD_PACKET_BAD_CONFIG);
+        }
+        if (config->mode == MSCPD_PACKET_ACTIVE) {
+            for (size_t index = 0U; index < packet->remote_count; ++index) {
+                if (memcmp(packet->local_address, packet->remote_addresses[index],
+                    sizeof(packet->local_address)) == 0) {
+                    return close_with_errno(packet, EADDRNOTAVAIL,
+                        MSCPD_PACKET_BAD_CONFIG);
+                }
+            }
+        }
+        packet->descriptor = open("/dev/bpf", O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (packet->descriptor < 0) {
+            return close_with_errno(packet, errno, MSCPD_PACKET_SYSTEM_ERROR);
+        }
+        /* The buffer size must be set before the interface is attached. */
+        if (ioctl(packet->descriptor, BIOCSBLEN, &buffer_bytes) != 0
+            || ioctl(packet->descriptor, BIOCGBLEN, &buffer_bytes) != 0) {
+            return close_with_errno(packet, errno, MSCPD_PACKET_SYSTEM_ERROR);
+        }
+        packet->bpf_size = buffer_bytes;
+        packet->bpf_buffer = malloc(packet->bpf_size);
+        if (packet->bpf_buffer == NULL) {
+            return close_with_errno(packet, ENOMEM, MSCPD_PACKET_SYSTEM_ERROR);
+        }
+        memset(&request, 0, sizeof(request));
+        memcpy(request.ifr_name, config->interface_name,
+            strlen(config->interface_name) + 1U);
+        if (ioctl(packet->descriptor, BIOCSETIF, &request) != 0
+            || ioctl(packet->descriptor, BIOCIMMEDIATE, &enable) != 0
+            || ioctl(packet->descriptor, BIOCSHDRCMPLT, &enable) != 0
+            || ioctl(packet->descriptor, BIOCSSEESENT, &disable) != 0
+            || ioctl(packet->descriptor, BIOCSETF, &program) != 0) {
+            return close_with_errno(packet, errno, MSCPD_PACKET_SYSTEM_ERROR);
+        }
+        /* The interface multicast list is not tied to this socket, so
+         * mscpd_packet_close() removes the address again. */
+        membership_socket = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (membership_socket < 0) {
+            return close_with_errno(packet, errno, MSCPD_PACKET_SYSTEM_ERROR);
+        }
+        multicast_request(&request, packet);
+        if (ioctl(membership_socket, SIOCADDMULTI, &request) != 0) {
+            int saved_errno = errno;
+
+            (void)close(membership_socket);
+            return close_with_errno(packet, saved_errno, MSCPD_PACKET_SYSTEM_ERROR);
+        }
+        (void)close(membership_socket);
+        packet->multicast_joined = true;
+    }
 #else
     free(packet);
     return MSCPD_PACKET_SYSTEM_ERROR;
@@ -282,11 +415,35 @@ void mscpd_packet_close(struct mscpd_packet *packet)
     if (packet == NULL) {
         return;
     }
+#ifdef __NetBSD__
+    if (packet->multicast_joined) {
+        int membership_socket = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+
+        if (membership_socket >= 0) {
+            struct ifreq request;
+
+            multicast_request(&request, packet);
+            (void)ioctl(membership_socket, SIOCDELMULTI, &request);
+            (void)close(membership_socket);
+        }
+    }
+    free(packet->bpf_buffer);
+#endif
     if (packet->descriptor >= 0) {
         (void)close(packet->descriptor);
     }
     memset(packet, 0, sizeof(*packet));
     free(packet);
+}
+
+bool mscpd_packet_pending(const struct mscpd_packet *packet)
+{
+#ifdef __NetBSD__
+    return packet != NULL && packet->bpf_offset < packet->bpf_used;
+#else
+    (void)packet;
+    return false;
+#endif
 }
 
 int mscpd_packet_fd(const struct mscpd_packet *packet)
@@ -430,6 +587,71 @@ enum mscpd_packet_status mscpd_packet_receive(
     }
     ++packet->counters.delivered;
     return MSCPD_PACKET_OK;
+#elif defined(__NetBSD__)
+    struct bpf_hdr header;
+    const uint8_t *frame;
+
+    if (packet == NULL || result == NULL || (buffer == NULL && capacity != 0U)
+        || capacity == 0U || packet->mode == MSCPD_PACKET_OFFLINE
+        || packet->descriptor < 0) {
+        return MSCPD_PACKET_BAD_CONFIG;
+    }
+    if (packet->bpf_offset >= packet->bpf_used) {
+        ssize_t received = read(packet->descriptor, packet->bpf_buffer,
+            packet->bpf_size);
+
+        packet->bpf_used = 0U;
+        packet->bpf_offset = 0U;
+        if (received < 0) {
+            if (errno == EAGAIN || errno == EINTR
+#if EWOULDBLOCK != EAGAIN
+                || errno == EWOULDBLOCK
+#endif
+            ) {
+                return MSCPD_PACKET_AGAIN;
+            }
+            ++packet->counters.system_errors;
+            return MSCPD_PACKET_SYSTEM_ERROR;
+        }
+        if (received == 0) {
+            return MSCPD_PACKET_AGAIN;
+        }
+        packet->bpf_used = (size_t)received;
+    }
+    if (packet->bpf_used - packet->bpf_offset < sizeof(header)) {
+        packet->bpf_offset = packet->bpf_used;
+        ++packet->counters.system_errors;
+        return MSCPD_PACKET_SYSTEM_ERROR;
+    }
+    memcpy(&header, packet->bpf_buffer + packet->bpf_offset, sizeof(header));
+    if ((size_t)header.bh_hdrlen + header.bh_caplen
+        > packet->bpf_used - packet->bpf_offset) {
+        packet->bpf_offset = packet->bpf_used;
+        ++packet->counters.system_errors;
+        return MSCPD_PACKET_SYSTEM_ERROR;
+    }
+    frame = packet->bpf_buffer + packet->bpf_offset + header.bh_hdrlen;
+    packet->bpf_offset += BPF_WORDALIGN((size_t)header.bh_hdrlen + header.bh_caplen);
+    ++packet->counters.received;
+    result->interface_index = packet->interface_index;
+    result->length = header.bh_datalen;
+    if (header.bh_caplen < MSCPD_ETHERNET_HEADER_SIZE
+        || frame[12] != 0x60U || frame[13] != 0x07U) {
+        ++packet->counters.rejected;
+        return MSCPD_PACKET_BAD_CONFIG;
+    }
+    if (memcmp(frame + 6U, packet->local_address, MSCPD_PACKET_ADDRESS_SIZE) == 0) {
+        ++packet->counters.own_outgoing;
+        return MSCPD_PACKET_OWN_OUTGOING;
+    }
+    if (header.bh_caplen > capacity || header.bh_caplen != header.bh_datalen) {
+        memcpy(buffer, frame, header.bh_caplen < capacity ? header.bh_caplen : capacity);
+        ++packet->counters.truncated;
+        return MSCPD_PACKET_TRUNCATED;
+    }
+    memcpy(buffer, frame, header.bh_caplen);
+    ++packet->counters.delivered;
+    return MSCPD_PACKET_OK;
 #else
     (void)packet;
     (void)buffer;
@@ -472,6 +694,31 @@ enum mscpd_packet_status mscpd_packet_send(
     memcpy(destination.sll_addr, frame, MSCPD_PACKET_ADDRESS_SIZE);
     sent = sendto(packet->descriptor, frame, length, 0,
         (const struct sockaddr *)&destination, sizeof(destination));
+    if (sent < 0 || (size_t)sent != length) {
+        ++packet->counters.system_errors;
+        return MSCPD_PACKET_SYSTEM_ERROR;
+    }
+    ++packet->counters.sent;
+    return MSCPD_PACKET_OK;
+#elif defined(__NetBSD__)
+    ssize_t sent;
+
+    if (packet == NULL || (frame == NULL && length != 0U)) {
+        return MSCPD_PACKET_BAD_CONFIG;
+    }
+    if (packet->mode != MSCPD_PACKET_ACTIVE) {
+        ++packet->counters.send_blocked;
+        return MSCPD_PACKET_DISABLED;
+    }
+    if (packet->descriptor < 0 || length < MSCPD_ETHERNET_HEADER_SIZE
+        || length > MSCPD_PACKET_ACTIVE_FRAME_MAX
+        || frame[12] != 0x60U || frame[13] != 0x07U
+        || memcmp(frame + 6U, packet->local_address, MSCPD_PACKET_ADDRESS_SIZE) != 0
+        || !destination_allowed(packet, frame)) {
+        ++packet->counters.rejected;
+        return MSCPD_PACKET_BAD_CONFIG;
+    }
+    sent = write(packet->descriptor, frame, length);
     if (sent < 0 || (size_t)sent != length) {
         ++packet->counters.system_errors;
         return MSCPD_PACKET_SYSTEM_ERROR;

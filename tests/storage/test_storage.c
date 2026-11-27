@@ -20,6 +20,13 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Device backends exist only on Linux; elsewhere they are unsupported. */
+#ifdef __linux__
+#define DEVICE_ON_REGULAR_FILE MSCPD_STORAGE_INVALID_RANGE
+#else
+#define DEVICE_ON_REGULAR_FILE MSCPD_STORAGE_UNSUPPORTED
+#endif
+
 #define TEST_PATH_SIZE 512U
 #define TEST_IMAGE_SIZE 4096U
 #define TEST_DIGEST_SIZE 32U
@@ -681,10 +688,10 @@ static void test_backend_contract(const struct test_environment *environment)
     config.mode = MSCPD_STORAGE_READ_ONLY;
     config.type = MSCPD_STORAGE_BACKEND_BLOCK_DEVICE;
     result = mscpd_storage_open_config(&config, &storage);
-    CHECK(result.status == MSCPD_STORAGE_INVALID_RANGE && storage == NULL);
+    CHECK(result.status == DEVICE_ON_REGULAR_FILE && storage == NULL);
     config.type = MSCPD_STORAGE_BACKEND_OPTICAL_DEVICE;
     CHECK(mscpd_storage_open_config(&config, &storage).status
-        == MSCPD_STORAGE_INVALID_RANGE);
+        == DEVICE_ON_REGULAR_FILE);
     config.type = (enum mscpd_storage_backend_type)99;
     CHECK(mscpd_storage_open_config(&config, &storage).status
         == MSCPD_STORAGE_INVALID_RANGE);

@@ -1108,7 +1108,9 @@ static bool preflight_storage_retryable(
         && (result->saved_errno == ENOENT
             || result->saved_errno == ENODEV
             || result->saved_errno == ENXIO
+#ifdef ENOMEDIUM
             || result->saved_errno == ENOMEDIUM
+#endif
             || result->saved_errno == EBUSY
             || result->saved_errno == EAGAIN);
 }
@@ -4691,6 +4693,7 @@ int main(int argc, char **argv)
         nfds_t descriptor_count = 1U;
         uint64_t elapsed = runtime.now_ms - start_ms;
         int ready;
+        bool packet_pending;
 
         if (runtime.options.mscp_enabled || runtime.options.tmscp_enabled
             || stop_requested) {
@@ -4749,7 +4752,8 @@ int main(int argc, char **argv)
                 ++descriptor_count;
             }
         }
-        ready = poll(descriptors, descriptor_count, 50);
+        packet_pending = mscpd_packet_pending(runtime.packet);
+        ready = poll(descriptors, descriptor_count, packet_pending ? 0 : 50);
         if (ready < 0 && errno != EINTR) {
             runtime.failed = true;
         }
@@ -4757,7 +4761,7 @@ int main(int argc, char **argv)
             && (descriptors[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
             runtime.failed = true;
         }
-        if (ready > 0 && (descriptors[0].revents & POLLIN) != 0) {
+        if (packet_pending || (ready > 0 && (descriptors[0].revents & POLLIN) != 0)) {
             for (size_t received = 0U; received < 64U; ++received) {
                 struct mscpd_packet_rx rx;
                 enum mscpd_packet_status packet_status = mscpd_packet_receive(
