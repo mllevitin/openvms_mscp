@@ -215,6 +215,8 @@ struct active_peer {
     struct mscpd_nisca_config transport_config;
     uint8_t remote_scs_system_id[6];
     bool scs_identity_known;
+    /* The node name from the peer's PPD START, for SHOW CONNECTIONS. */
+    char remote_node_name[9];
     struct mscpd_mscp_host_handle mscp_host;
     bool mscp_host_attached;
     bool channel_opened;
@@ -304,6 +306,133 @@ static time_t active_start_seconds;
 static const char controller_hardware_type[] = "HS50";
 static const char controller_software_version[] = "V1.0";
 
+/* Keep the printable part of a space-padded PPD node name. */
+static void remember_node_name(
+    struct active_peer *active_peer,
+    const uint8_t name[8]
+)
+{
+    size_t length = 0U;
+
+    while (length < 8U && name[length] > 0x20U && name[length] < 0x7fU) {
+        active_peer->remote_node_name[length] = (char)name[length];
+        ++length;
+    }
+    active_peer->remote_node_name[length] = '\0';
+}
+
+/* Copy a space-padded SCS process name as a C string. */
+static void process_text(char output[17], const uint8_t name[16])
+{
+    size_t length = 16U;
+
+    memcpy(output, name, 16U);
+    while (length > 0U && (output[length - 1U] == ' '
+            || output[length - 1U] == '\0')) {
+        --length;
+    }
+    output[length] = '\0';
+}
+
+/* The connection state names of SCA section 6. */
+static const char *scs_state_text(enum mscpd_scs_connection_state state)
+{
+    switch (state) {
+    case MSCPD_SCS_CONNECTION_ACCEPT_SENT: return "ACCEPT_SENT";
+    case MSCPD_SCS_CONNECTION_OPEN: return "OPEN";
+    case MSCPD_SCS_CONNECTION_DISCONNECT_SENT: return "DISCONNECT_SENT";
+    case MSCPD_SCS_CONNECTION_DISCONNECT_ACK: return "DISCONNECT_ACK";
+    case MSCPD_SCS_CONNECTION_DISCONNECT_MATCH: return "DISCONNECT_MATCH";
+    default: return "CLOSED";
+    }
+}
+
+static void dup_status_connection(
+    const struct active_peer *active_peer,
+    struct mscpd_scs_handle handle,
+    struct mscpd_dup_node *node
+)
+{
+    struct mscpd_scs_connection_info info;
+    struct mscpd_dup_connection *connection;
+
+    if (node->connection_count == MSCPD_DUP_STATUS_MAX_NODE_CONNECTIONS
+        || !mscpd_scs_session_connection_info(active_peer->scs, handle,
+            &info)) {
+        return;
+    }
+    connection = &node->connections[node->connection_count++];
+    process_text(connection->local_process, info.local_process);
+    process_text(connection->remote_process, info.remote_process);
+    connection->state = scs_state_text(info.state);
+    connection->credits = info.send_credit;
+    connection->open = info.state == MSCPD_SCS_CONNECTION_OPEN;
+}
+
+/* Snapshot for the console's SHOW DISKS and SHOW CONNECTIONS. MC-1, HV-0
+ * are the revisions GET UNIT STATUS reports for every unit. */
+static void dup_status(void *context, struct mscpd_dup_status *status)
+{
+    const struct active_runtime *runtime = context;
+    size_t index;
+
+    for (index = 0U; index < runtime->unit_count
+            && status->disk_count < MSCPD_DUP_STATUS_MAX_DISKS; ++index) {
+        uint16_t wire_unit = (uint16_t)(MSCPD_MSCP_SLUN
+            | runtime->units[index].unit_number);
+        struct mscpd_mscp_unit_config config;
+        struct mscpd_dup_disk *disk;
+        size_t peer;
+
+        if (!mscpd_mscp_target_unit_config(runtime->mscp, wire_unit,
+                &config)) {
+            continue;
+        }
+        disk = &status->disks[status->disk_count++];
+        disk->unit = runtime->units[index].unit_number;
+        mscpd_dup_media_name(config.media_identifier, disk->type);
+        disk->microcode_version = 1U;
+        disk->hardware_version = 0U;
+        for (peer = 0U; peer < runtime->peer_count; ++peer) {
+            const struct active_peer *active_peer = &runtime->peers[peer];
+
+            if (active_peer->mscp_host_attached
+                && mscpd_mscp_target_host_unit_online(runtime->mscp,
+                    active_peer->mscp_host, wire_unit)) {
+                disk->online = true;
+            }
+        }
+    }
+    for (index = 0U; index < runtime->peer_count
+            && status->node_count < MSCPD_DUP_STATUS_MAX_NODES; ++index) {
+        const struct active_peer *active_peer = &runtime->peers[index];
+        struct mscpd_dup_node *node;
+
+        if (!active_peer->used || !active_peer->scs_identity_known) {
+            continue;
+        }
+        node = &status->nodes[status->node_count++];
+        memcpy(node->system_id, active_peer->remote_scs_system_id, 6U);
+        memcpy(node->name, active_peer->remote_node_name, sizeof(node->name));
+        node->open = active_peer->ppd_opened;
+        if (active_peer->scs == NULL) {
+            continue;
+        }
+        if (active_peer->current_mscp_connection_valid) {
+            dup_status_connection(active_peer,
+                active_peer->current_mscp_connection, node);
+        }
+        if (active_peer->current_tmscp_connection_valid) {
+            dup_status_connection(active_peer,
+                active_peer->current_tmscp_connection, node);
+        }
+        if (active_peer->dup.connected) {
+            dup_status_connection(active_peer, active_peer->dup.connection,
+                node);
+        }
+    }
+}
+
 static bool dup_same_connection(
     const struct active_peer *active_peer,
     struct mscpd_scs_handle handle
@@ -342,6 +471,8 @@ static void dup_connected(
     program.version = controller_software_version;
     memcpy(program.system_id, runtime->options.local_scs_system_id, 6U);
     program.boot_seconds = (uint64_t)active_start_seconds;
+    program.status = dup_status;
+    program.status_context = runtime;
     mscpd_dup_server_init(&active_peer->dup.server, &program);
     active_peer->dup.connection = handle;
     active_peer->dup.connected = true;
@@ -3987,6 +4118,7 @@ static void process_ppc(struct active_peer *active_peer, struct mscpd_span bytes
             request_peer_channel_close(active_peer);
             return;
         }
+        remember_node_name(active_peer, value.node_name);
         if (value.type == MSCPD_PPD_START) {
             active_peer->ppd_start_received = true;
             FRAME_TRACE("time_ms=%" PRIu64

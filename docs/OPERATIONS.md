@@ -183,14 +183,17 @@ console the way it did on an HSC:
 ```
 $ SET HOST/HSC HSC001
 %HSCPAD-I-LOCPROGEXE, Local program executing - type ^\ to exit, ^Y for prompt
-HSC> SHOW SYSTEM
+HSC> SHOW DISKS
 ```
 
 VMS needs the console driver loaded once per boot, from `MCR SYSMAN`:
 `IO CONNECT FYA0/NOADAPTER/DRIVER=SYS$FYDRIVER`.
 
-The console accepts `SHOW SYSTEM`, in the layout of the HSC V6.5
-software user guide. Ctrl/Y gives a new prompt and Ctrl/\ returns to VMS.
+The console accepts `SHOW SYSTEM`, `SHOW DISKS`, `SHOW Dn` and
+`SHOW CONNECTIONS`, in the layout of the HSC V6.5 software user guide.
+Ctrl/Y gives a new prompt and Ctrl/\ returns to VMS. Fields for hardware
+the controller does not have, such as requestor, port and CI node number,
+show `--`.
 
 Not yet done:
 
@@ -201,8 +204,11 @@ Not yet done:
 - On Ctrl/\ the HSC manual shows `%HSCPAD-F-NOLOCEXE` and
   `-SYSTEM-F-ABORT` before `%HSCPAD-S-END`; this console shows only
   `%HSCPAD-S-END`.
-- Other KMON and SETSHO commands (`SHOW DISKS`, `SHOW CONNECTIONS`,
-  `SET`, `RUN`, `DIRECT`) answer `KMON-F Invalid or Ambiguous Command`.
+- Other KMON and SETSHO commands (`SHOW TAPES`, `SHOW HOSTS`, `SET`,
+  `RUN`, `DIRECT`) answer `KMON-F Invalid or Ambiguous Command`. Tape
+  units do not appear in `SHOW DISKS`.
+- `SHOW CONNECTIONS` lists disk, tape and console connections, not the
+  `SCS$DIRECTORY` connection.
 
 ## Troubleshooting
 

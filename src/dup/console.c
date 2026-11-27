@@ -15,8 +15,16 @@
 
 static const char prompt[] = "HSC> ";
 
-/* Text that does not fit is dropped; the host collects output between
- * commands, so one command's output is the most that queues up. */
+/* The longest SHOW output, plus SETSHO's exit line and the prompt, must fit;
+ * text beyond the buffer is dropped. */
+_Static_assert(MSCPD_DUP_CONSOLE_OUTPUT_SIZE >= MSCPD_DUP_CONSOLE_LINE_MAX
+        * (MSCPD_DUP_STATUS_MAX_NODES
+            * (2U + 2U * MSCPD_DUP_STATUS_MAX_NODE_CONNECTIONS) + 3U),
+    "SHOW CONNECTIONS must fit in the console output");
+_Static_assert(MSCPD_DUP_CONSOLE_OUTPUT_SIZE >= MSCPD_DUP_CONSOLE_LINE_MAX
+        * (MSCPD_DUP_STATUS_MAX_DISKS + 3U),
+    "SHOW DISKS must fit in the console output");
+
 static void append(
     struct mscpd_dup_console *console,
     const char *text,
@@ -181,6 +189,131 @@ static void show_system(struct mscpd_dup_console *console, uint64_t now)
     say(console, "HSC Type: %s", info->model);
 }
 
+static void take_status(
+    const struct mscpd_dup_console *console,
+    struct mscpd_dup_status *status
+)
+{
+    memset(status, 0, sizeof(*status));
+    if (console->info.status != NULL) {
+        console->info.status(console->info.status_context, status);
+    }
+    if (status->disk_count > MSCPD_DUP_STATUS_MAX_DISKS) {
+        status->disk_count = MSCPD_DUP_STATUS_MAX_DISKS;
+    }
+    if (status->node_count > MSCPD_DUP_STATUS_MAX_NODES) {
+        status->node_count = MSCPD_DUP_STATUS_MAX_NODES;
+    }
+}
+
+static void say_disk_header(struct mscpd_dup_console *console)
+{
+    say(console, "%s",
+        "Unit    Req      Port      Type     State          Cached  Access  Version");
+}
+
+/* mscpd has no requestors or ports, so those print as "--". It has no
+ * cache and no NOHOST_ACCESS table, so every unit is uncached and open to
+ * hosts. */
+static void say_disk(
+    struct mscpd_dup_console *console,
+    const struct mscpd_dup_disk *disk
+)
+{
+    say(console, "%7u%6s%10s      %-9s%-16s%-7s%-8sMC-%u, HV-%u",
+        (unsigned int)disk->unit, "--", "--", disk->type,
+        disk->online ? "Online" : "Available", "No", "Host",
+        (unsigned int)disk->microcode_version,
+        (unsigned int)disk->hardware_version);
+}
+
+static void show_disks(struct mscpd_dup_console *console)
+{
+    struct mscpd_dup_status status;
+    size_t index;
+
+    take_status(console, &status);
+    say_disk_header(console);
+    for (index = 0U; index < status.disk_count; ++index) {
+        say_disk(console, &status.disks[index]);
+    }
+}
+
+static void show_disk(struct mscpd_dup_console *console, unsigned long unit)
+{
+    struct mscpd_dup_status status;
+    size_t index;
+
+    take_status(console, &status);
+    for (index = 0U; index < status.disk_count; ++index) {
+        if (status.disks[index].unit == unit) {
+            say_disk_header(console);
+            say_disk(console, &status.disks[index]);
+            return;
+        }
+    }
+    say(console, "SETSHO-I Disk unit %lu not found.", unit);
+}
+
+static void show_connections(struct mscpd_dup_console *console)
+{
+    struct mscpd_dup_status status;
+    size_t node_index;
+    size_t open_connections = 0U;
+
+    take_status(console, &status);
+    for (node_index = 0U; node_index < status.node_count; ++node_index) {
+        const struct mscpd_dup_node *node = &status.nodes[node_index];
+        size_t count = node->connection_count;
+        size_t index;
+        char id[13];
+
+        if (count > MSCPD_DUP_STATUS_MAX_NODE_CONNECTIONS) {
+            count = MSCPD_DUP_STATUS_MAX_NODE_CONNECTIONS;
+        }
+        format_system_id(id, node->system_id);
+        say(console, "Node --, VC State: %s", node->open ? "OPEN" : "CLOSED");
+        say(console, "System ID:  %%X%s       Name:  %s", id, node->name);
+        for (index = 0U; index < count; ++index) {
+            const struct mscpd_dup_connection *connection =
+                &node->connections[index];
+
+            say(console, "        Connection %-16s -> %-16s   State:  %s",
+                connection->remote_process, connection->local_process,
+                connection->state != NULL ? connection->state : "");
+            say(console, "                Credits:  %u",
+                (unsigned int)connection->credits);
+            if (connection->open) {
+                ++open_connections;
+            }
+        }
+    }
+    say(console, "Total of %zu Virtual Circuits, %zu Open Connections",
+        status.node_count, open_connections);
+}
+
+/* "D" followed by a decimal unit number, as in SHOW D12. */
+static bool disk_unit_word(const char *word, unsigned long *unit)
+{
+    unsigned long value = 0U;
+    size_t index;
+
+    if (word[0] != 'D' || word[1] == '\0') {
+        return false;
+    }
+    for (index = 1U; word[index] != '\0'; ++index) {
+        if (!isdigit((unsigned char)word[index]) || value > 65535U) {
+            return false;
+        }
+        value = value * 10U + (unsigned long)(word[index] - '0');
+    }
+    if (value > 65535U) {
+        return false;
+    }
+    *unit = value;
+    return true;
+}
+
 /* SHOW at the KMON prompt runs SETSHO for one command, which ends with
  * its exit message. */
 static bool run_show(
@@ -189,8 +322,16 @@ static bool run_show(
     uint64_t now_seconds
 )
 {
-    if (matches(what, "SYSTEM", 2U)) {
+    unsigned long unit;
+
+    if (disk_unit_word(what, &unit)) {
+        show_disk(console, unit);
+    } else if (matches(what, "SYSTEM", 2U)) {
         show_system(console, now_seconds);
+    } else if (matches(what, "DISKS", 2U)) {
+        show_disks(console);
+    } else if (matches(what, "CONNECTIONS", 2U)) {
+        show_connections(console);
     } else {
         return false;
     }
@@ -237,4 +378,22 @@ void mscpd_dup_console_input(
             console->line[console->line_length++] = (char)byte;
         }
     }
+}
+
+void mscpd_dup_media_name(uint32_t media_identifier, char output[8])
+{
+    size_t length = 0U;
+    unsigned int shift;
+
+    /* Bits 31-22 name the device (DU); 21-7 hold three media letters, each
+     * 1-26 for A-Z or 0 for none; 6-0 hold the model number. */
+    for (shift = 17U; shift >= 7U; shift -= 5U) {
+        unsigned int letter = (unsigned int)(media_identifier >> shift) & 0x1fU;
+
+        if (letter >= 1U && letter <= 26U) {
+            output[length++] = (char)('A' + letter - 1U);
+        }
+    }
+    (void)snprintf(output + length, 8U - length, "%u",
+        (unsigned int)(media_identifier & 0x7fU));
 }

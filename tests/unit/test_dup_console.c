@@ -22,7 +22,50 @@ static unsigned int failures;
 
 static struct mscpd_dup_console console;
 
-static void start(void)
+/* An invented controller: two disks, and nodes with two connections each,
+ * or the maximum when a node count is given. */
+static void fake_status(void *context, struct mscpd_dup_status *status)
+{
+    size_t nodes = context != NULL ? *(const size_t *)context : 1U;
+    size_t index;
+
+    status->disk_count = 2U;
+    status->disks[0].unit = 3U;
+    (void)strcpy(status->disks[0].type, "RA81");
+    status->disks[0].online = true;
+    status->disks[0].microcode_version = 1U;
+    status->disks[1].unit = 140U;
+    (void)strcpy(status->disks[1].type, "DUX0");
+    status->disks[1].microcode_version = 1U;
+    status->disks[1].hardware_version = 12U;
+    status->node_count = nodes;
+    for (index = 0U; index < nodes; ++index) {
+        struct mscpd_dup_node *node = &status->nodes[index];
+        size_t connection;
+
+        node->system_id[0] = (uint8_t)(0x10U + index);
+        node->system_id[1] = 0x20U;
+        (void)snprintf(node->name, sizeof(node->name), "TEST%c",
+            (char)('A' + index));
+        node->open = true;
+        node->connection_count = context != NULL
+            ? MSCPD_DUP_STATUS_MAX_NODE_CONNECTIONS : 2U;
+        for (connection = 0U; connection < node->connection_count;
+                ++connection) {
+            struct mscpd_dup_connection *item = &node->connections[connection];
+
+            (void)strcpy(item->remote_process,
+                connection == 0U ? "HOST$ONE" : "HOST$TWO_DRIVER");
+            (void)strcpy(item->local_process,
+                connection == 0U ? "MSCP$DISK" : "MSCP$DUP");
+            item->state = "OPEN";
+            item->credits = (uint16_t)(10U + connection);
+            item->open = true;
+        }
+    }
+}
+
+static void start(size_t *nodes)
 {
     struct mscpd_dup_console_info info;
 
@@ -33,6 +76,8 @@ static void start(void)
     info.system_id[0] = 0x8bU;
     info.system_id[1] = 0x69U;
     info.boot_seconds = 1000U;
+    info.status = fake_status;
+    info.status_context = nodes;
     mscpd_dup_console_start(&console, &info);
 }
 
@@ -60,11 +105,11 @@ static size_t exchange(
 }
 
 /* A started console whose prompt has been woken and collected. */
-static void ready(void)
+static void ready(size_t *nodes)
 {
     char output[64];
 
-    start();
+    start(nodes);
     (void)exchange("\x03", 0U, output, sizeof(output));
 }
 
@@ -72,7 +117,7 @@ static void check_wake_and_editing(void)
 {
     char output[256];
 
-    start();
+    start(NULL);
     CHECK(!mscpd_dup_console_pending(&console));
     (void)exchange("\x03", 0U, output, sizeof(output));
     CHECK(strcmp(output, "HSC> ") == 0);
@@ -90,7 +135,7 @@ static void check_show_system(void)
 {
     char output[512];
 
-    ready();
+    ready(NULL);
     (void)exchange("sh sys\r", 4600U, output, sizeof(output));
     CHECK(strstr(output, "Up:   1:00\r\n") != NULL);
     CHECK(strstr(output, "Version: V1.0             System ID: "
@@ -99,10 +144,81 @@ static void check_show_system(void)
         "SETSHO-I Program Exit\r\nHSC> ") != NULL);
 }
 
+static void check_show_disks(void)
+{
+    char output[2048];
+
+    ready(NULL);
+    (void)exchange("sh disks\r", 0U, output, sizeof(output));
+    CHECK(strcmp(output,
+        "Unit    Req      Port      Type     State          Cached  Access  Version\r\n"
+        "      3    --        --      RA81     Online          No     Host    MC-1, HV-0\r\n"
+        "    140    --        --      DUX0     Available       No     Host    MC-1, HV-12\r\n"
+        "SETSHO-I Program Exit\r\n"
+        "HSC> ") == 0);
+    (void)exchange("SHOW D140\r", 0U, output, sizeof(output));
+    CHECK(strcmp(output,
+        "Unit    Req      Port      Type     State          Cached  Access  Version\r\n"
+        "    140    --        --      DUX0     Available       No     Host    MC-1, HV-12\r\n"
+        "SETSHO-I Program Exit\r\n"
+        "HSC> ") == 0);
+    (void)exchange("SHOW D7\r", 0U, output, sizeof(output));
+    CHECK(strcmp(output,
+        "SETSHO-I Disk unit 7 not found.\r\n"
+        "SETSHO-I Program Exit\r\n"
+        "HSC> ") == 0);
+    (void)exchange("SHOW D\r", 0U, output, sizeof(output));
+    CHECK(strcmp(output, "KMON-F Invalid or Ambiguous Command\r\nHSC> ") == 0);
+}
+
+static void check_show_connections(void)
+{
+    static const char tail[] = "SETSHO-I Program Exit\r\nHSC> ";
+    char output[MSCPD_DUP_CONSOLE_OUTPUT_SIZE + 1U];
+    size_t nodes = MSCPD_DUP_STATUS_MAX_NODES;
+    size_t size;
+
+    ready(NULL);
+    (void)exchange("SHOW CONN\r", 0U, output, sizeof(output));
+    CHECK(strcmp(output,
+        "Node --, VC State: OPEN\r\n"
+        "System ID:  %X000000002010       Name:  TESTA\r\n"
+        "        Connection HOST$ONE         -> MSCP$DISK          State:  OPEN\r\n"
+        "                Credits:  10\r\n"
+        "        Connection HOST$TWO_DRIVER  -> MSCP$DUP           State:  OPEN\r\n"
+        "                Credits:  11\r\n"
+        "Total of 1 Virtual Circuits, 2 Open Connections\r\n"
+        "SETSHO-I Program Exit\r\n"
+        "HSC> ") == 0);
+    /* The largest snapshot still ends with the exit line and the prompt. */
+    ready(&nodes);
+    size = exchange("SHOW CONNECTIONS\r", 0U, output, sizeof(output));
+    CHECK(size > strlen(tail)
+        && strcmp(output + size - strlen(tail), tail) == 0);
+    CHECK(strstr(output, "Total of 8 Virtual Circuits, 24 Open Connections")
+        != NULL);
+}
+
+static void check_media_name(void)
+{
+    char name[8];
+    /* DU, then R A and no third letter, model 81 */
+    uint32_t ra81 = (UINT32_C(4) << 27) | (UINT32_C(21) << 22)
+        | (UINT32_C(18) << 17) | (UINT32_C(1) << 12) | 81U;
+
+    mscpd_dup_media_name(ra81, name);
+    CHECK(strcmp(name, "RA81") == 0);
+    mscpd_dup_media_name(UINT32_C(0x25495c00), name);
+    CHECK(strcmp(name, "DUX0") == 0);
+}
+
 int main(void)
 {
     check_wake_and_editing();
     check_show_system();
+    check_show_disks();
+    check_show_connections();
+    check_media_name();
     if (failures != 0U) {
         (void)fprintf(stderr, "%u of %u checks failed\n", failures, checks);
         return 1;
