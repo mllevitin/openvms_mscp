@@ -937,32 +937,71 @@ static void test_compare_write_barrier(void)
     mscpd_mscp_target_destroy(target);
 }
 
+static struct mscpd_mscp_request_handle compare_read_command(
+    struct mscpd_mscp_target *target,
+    struct action_log *log,
+    uint32_t reference,
+    uint16_t modifiers,
+    bool verify
+)
+{
+    uint8_t bytes[36];
+
+    command(bytes, reference, UINT16_C(0x4001), 0x21U, modifiers);
+    set_transfer(bytes, 512U, 0U, 1U, 2U, 1U);
+    log->count = 0U;
+    CHECK(receive_target(target, (struct mscpd_span){bytes, 36U},
+        record_action, log) == MSCPD_MSCP_TARGET_OK);
+    CHECK(log->count == 1U && log->actions[0].type == MSCPD_MSCP_ACTION_READ_STORAGE
+        && log->actions[0].verify == verify);
+    return log->actions[0].request;
+}
+
+static void check_compare_read(struct mscpd_mscp_target *target, struct action_log *log)
+{
+    const struct mscpd_storage_result mismatch = {MSCPD_STORAGE_COMPARE_FAILED, 0U, 0};
+    const struct mscpd_storage_result ok = {MSCPD_STORAGE_OK, 512U, 0};
+    struct mscpd_mscp_request_handle request;
+    struct mscpd_mscp_message end;
+
+    /* OpenVMS x86 V9.2-3 MOUNT reads the home block with MD_COMP. */
+    request = compare_read_command(target, log, 90U, UINT16_C(0x4000), true);
+    log->count = 0U;
+    CHECK(mscpd_mscp_target_storage_complete(target, request, &mismatch,
+        record_action, log) == MSCPD_MSCP_TARGET_OK);
+    CHECK(log->count == 1U && log->actions[0].type == MSCPD_MSCP_ACTION_SEND_END);
+    end = decode_end(&log->actions[0]);
+    CHECK(end.header.opcode == 0x21U && end.header.command_reference == 90U);
+    CHECK(end.header.modifier_status == 7U && end.transfer.byte_count == 0U);
+    /* A compare error fails the command; the unit stays usable. */
+    CHECK(target_online(target));
+    CHECK(mscpd_mscp_target_outstanding(target) == 0U);
+    (void)compare_read_command(target, log, 91U, UINT16_C(0x6000), true);
+    log->count = 0U;
+    CHECK(mscpd_mscp_target_storage_complete(target, log->actions[0].request, &ok,
+        record_action, log) == MSCPD_MSCP_TARGET_OK);
+    CHECK(log->count == 1U && log->actions[0].type == MSCPD_MSCP_ACTION_READ_TRANSFER);
+    CHECK(mscpd_mscp_target_transfer_complete(target, log->actions[0].request, true,
+        record_action, log) == MSCPD_MSCP_TARGET_OK);
+    request = compare_read_command(target, log, 92U, 0U, false);
+    log->count = 0U;
+    CHECK(mscpd_mscp_target_storage_complete(target, request, &ok,
+        record_action, log) == MSCPD_MSCP_TARGET_OK);
+    CHECK(log->count == 1U && log->actions[0].type == MSCPD_MSCP_ACTION_READ_TRANSFER);
+}
+
 static void test_compare_read(void)
 {
-    struct mscpd_mscp_target *target = new_target();
     struct action_log log;
-    struct mscpd_storage_result mismatch = {MSCPD_STORAGE_COMPARE_FAILED, 0U, 0};
-    struct mscpd_mscp_message end;
-    uint8_t bytes[36];
+    struct mscpd_mscp_target *target = new_target();
 
     memset(&log, 0, sizeof(log));
     configure(target, &log);
     online(target, &log);
-    /* OpenVMS x86 V9.2-3 MOUNT reads the home block with MD_COMP. */
-    command(bytes, 90U, UINT16_C(0x4001), 0x21U, UINT16_C(0x4000));
-    set_transfer(bytes, 512U, 0U, 1U, 2U, 1U);
-    log.count = 0U;
-    CHECK(receive_target(target, (struct mscpd_span){bytes, 36U},
-        record_action, &log) == MSCPD_MSCP_TARGET_OK);
-    CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_READ_STORAGE
-        && log.actions[0].verify);
-    log.count = 0U;
-    CHECK(mscpd_mscp_target_storage_complete(target, log.actions[0].request,
-        &mismatch, record_action, &log) == MSCPD_MSCP_TARGET_OK);
-    CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_SEND_END);
-    end = decode_end(&log.actions[0]);
-    CHECK(end.header.modifier_status == 7U && end.transfer.byte_count == 0U);
-    CHECK(!target_online(target));
+    check_compare_read(target, &log);
+    mscpd_mscp_target_destroy(target);
+    target = new_writable(&log);
+    check_compare_read(target, &log);
     mscpd_mscp_target_destroy(target);
 }
 

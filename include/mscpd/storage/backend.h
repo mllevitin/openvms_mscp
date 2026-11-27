@@ -168,7 +168,8 @@ struct mscpd_storage_result mscpd_storage_write_sync_verify(
     const uint8_t *buffer,
     uint32_t length
 );
-/* MD_COMP on READ: read, then read the range again and compare. */
+/* MD_COMP on READ: read, read the range again and compare, retry once.
+ * Both copies come from storage; the host's buffer is not re-fetched. */
 struct mscpd_storage_result mscpd_storage_read_verify(
     struct mscpd_storage *storage,
     uint64_t offset,

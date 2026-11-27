@@ -306,23 +306,20 @@ struct mscpd_storage_result mscpd_storage_write_sync_verify(
     return mscpd_storage_make_result(MSCPD_STORAGE_OK, length, 0);
 }
 
-struct mscpd_storage_result mscpd_storage_read_verify(
+static struct mscpd_storage_result compare_with_storage(
     struct mscpd_storage *storage,
     uint64_t offset,
-    uint8_t *buffer,
+    const uint8_t *buffer,
     uint32_t length
 )
 {
     uint8_t check[4096];
     uint32_t done = 0U;
-    struct mscpd_storage_result result = mscpd_storage_read_exact(
-        storage, offset, buffer, length);
 
-    if (result.status != MSCPD_STORAGE_OK) {
-        return result;
-    }
     while (done < length) {
         uint32_t count = length - done;
+        struct mscpd_storage_result result;
+
         if (count > sizeof(check)) {
             count = (uint32_t)sizeof(check);
         }
@@ -336,6 +333,29 @@ struct mscpd_storage_result mscpd_storage_read_verify(
         done += count;
     }
     return mscpd_storage_make_result(MSCPD_STORAGE_OK, length, 0);
+}
+
+struct mscpd_storage_result mscpd_storage_read_verify(
+    struct mscpd_storage *storage,
+    uint64_t offset,
+    uint8_t *buffer,
+    uint32_t length
+)
+{
+    struct mscpd_storage_result result;
+
+    /* MSCP 4.15 retries a compare error; one retry of the whole read. */
+    for (unsigned int attempt = 0U; attempt < 2U; ++attempt) {
+        result = mscpd_storage_read_exact(storage, offset, buffer, length);
+        if (result.status != MSCPD_STORAGE_OK) {
+            return result;
+        }
+        result = compare_with_storage(storage, offset, buffer, length);
+        if (result.status != MSCPD_STORAGE_COMPARE_FAILED) {
+            return result;
+        }
+    }
+    return result;
 }
 
 struct mscpd_storage_result mscpd_storage_close(struct mscpd_storage **storage)
