@@ -763,6 +763,12 @@ static enum mscpd_scs_session_status receive_application(
     void *context
 )
 {
+    if (connection->state == MSCPD_SCS_CONNECTION_DISCONNECT_SENT
+        || connection->state == MSCPD_SCS_CONNECTION_DISCONNECT_ACK) {
+        /* SCA 9.7.2: messages already in transit when this side asked to
+         * disconnect still arrive. The connection is closing; drop them. */
+        return MSCPD_SCS_SESSION_OK;
+    }
     if (connection->state != MSCPD_SCS_CONNECTION_OPEN
         || connection->peer_credit_available == 0U
         || !credit_add_valid(session, connection, message->credit)
@@ -840,14 +846,31 @@ static enum mscpd_scs_session_status receive_control(
             action, context);
         return MSCPD_SCS_SESSION_OK;
     case MSCPD_SCS_DISC_REQ:
+        /* SCA 6.3: a connection closes only after both sides have sent
+         * DISCONNECT_REQ. This side always agrees at once. */
         send_control(connection, slot, MSCPD_SCS_DISC_RSP, 0U, 0U, 0U,
             connection->remote_connection, connection->local_connection,
             action, context);
-        invalidate_connection(connection, slot, MSCPD_SCS_SESSION_OK,
-            action, context);
+        if (connection->state == MSCPD_SCS_CONNECTION_OPEN) {
+            send_control(connection, slot, MSCPD_SCS_DISC_REQ, 0U, 0U, 0U,
+                connection->remote_connection, connection->local_connection,
+                action, context);
+            connection->state = MSCPD_SCS_CONNECTION_DISCONNECT_MATCH;
+            connection->deadline_ms = deadline_after(session->last_now_ms,
+                session->config.handshake_timeout_ms);
+        } else if (connection->state == MSCPD_SCS_CONNECTION_DISCONNECT_SENT) {
+            connection->state = MSCPD_SCS_CONNECTION_DISCONNECT_MATCH;
+        } else {
+            invalidate_connection(connection, slot, MSCPD_SCS_SESSION_OK,
+                action, context);
+        }
         return MSCPD_SCS_SESSION_OK;
     case MSCPD_SCS_DISC_RSP:
-        if (connection->state != MSCPD_SCS_CONNECTION_DISCONNECT_SENT) {
+        if (connection->state == MSCPD_SCS_CONNECTION_DISCONNECT_SENT) {
+            connection->state = MSCPD_SCS_CONNECTION_DISCONNECT_ACK;
+            return MSCPD_SCS_SESSION_OK;
+        }
+        if (connection->state != MSCPD_SCS_CONNECTION_DISCONNECT_MATCH) {
             return protocol_failure(session, action, context);
         }
         invalidate_connection(connection, slot, MSCPD_SCS_SESSION_OK,

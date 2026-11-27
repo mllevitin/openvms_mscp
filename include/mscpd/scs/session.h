@@ -39,7 +39,11 @@ enum mscpd_scs_connection_state {
     MSCPD_SCS_CONNECTION_FREE = 0,
     MSCPD_SCS_CONNECTION_ACCEPT_SENT,
     MSCPD_SCS_CONNECTION_OPEN,
-    MSCPD_SCS_CONNECTION_DISCONNECT_SENT
+    MSCPD_SCS_CONNECTION_DISCONNECT_SENT,
+    /* SCA 6.3: our DISCONNECT_REQ was acknowledged; waiting for the peer's. */
+    MSCPD_SCS_CONNECTION_DISCONNECT_ACK,
+    /* Both sides have sent DISCONNECT_REQ; waiting for the last response. */
+    MSCPD_SCS_CONNECTION_DISCONNECT_MATCH
 };
 
 struct mscpd_scs_handle {
