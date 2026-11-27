@@ -1,0 +1,240 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Written by Claude (Opus 5.5).
+ */
+
+#include "mscpd/dup/console.h"
+
+#include <ctype.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+/* Command and message text follows the HSC V6.5 Software User Guide
+ * (AD-GMEAA-T6, 1992). */
+
+static const char prompt[] = "HSC> ";
+
+/* Text that does not fit is dropped; the host collects output between
+ * commands, so one command's output is the most that queues up. */
+static void append(
+    struct mscpd_dup_console *console,
+    const char *text,
+    size_t length
+)
+{
+    if (console->output_head + console->output_length + length
+            > sizeof(console->output)) {
+        memmove(console->output, console->output + console->output_head,
+            console->output_length);
+        console->output_head = 0U;
+    }
+    if (console->output_length + length > sizeof(console->output)) {
+        return;
+    }
+    memcpy(console->output + console->output_head + console->output_length,
+        text, length);
+    console->output_length += length;
+}
+
+/* Queue one line of output, ending in CR LF. */
+static void say(struct mscpd_dup_console *console, const char *format, ...)
+{
+    char text[MSCPD_DUP_CONSOLE_LINE_MAX];
+    va_list arguments;
+    int length;
+
+    va_start(arguments, format);
+    length = vsnprintf(text, sizeof(text) - 2U, format, arguments);
+    va_end(arguments);
+    if (length < 0) {
+        length = 0;
+    } else if ((size_t)length > sizeof(text) - 3U) {
+        length = (int)(sizeof(text) - 3U);
+    }
+    text[length++] = '\r';
+    text[length++] = '\n';
+    append(console, text, (size_t)length);
+}
+
+static void queue_prompt(struct mscpd_dup_console *console)
+{
+    append(console, prompt, sizeof(prompt) - 1U);
+}
+
+void mscpd_dup_console_start(
+    struct mscpd_dup_console *console,
+    const struct mscpd_dup_console_info *info
+)
+{
+    memset(console, 0, sizeof(*console));
+    console->info = *info;
+}
+
+bool mscpd_dup_console_pending(const struct mscpd_dup_console *console)
+{
+    return console->output_length != 0U;
+}
+
+size_t mscpd_dup_console_read(
+    struct mscpd_dup_console *console,
+    uint8_t *output,
+    size_t capacity
+)
+{
+    size_t size = console->output_length < capacity
+        ? console->output_length : capacity;
+
+    memcpy(output, console->output + console->output_head, size);
+    console->output_head += size;
+    console->output_length -= size;
+    if (console->output_length == 0U) {
+        console->output_head = 0U;
+    }
+    return size;
+}
+
+/* Split the line into upper-case words; return the word count. */
+static size_t split_words(
+    const char *line,
+    size_t size,
+    char words[4][32]
+)
+{
+    size_t count = 0U;
+    size_t index = 0U;
+
+    while (index < size && count < 4U) {
+        size_t length = 0U;
+
+        while (index < size && (line[index] == ' ' || line[index] == '\t')) {
+            ++index;
+        }
+        if (index == size) {
+            break;
+        }
+        while (index < size && line[index] != ' ' && line[index] != '\t') {
+            if (length < 31U) {
+                words[count][length++] = (char)toupper((unsigned char)line[index]);
+            }
+            ++index;
+        }
+        words[count][length] = '\0';
+        ++count;
+    }
+    return count;
+}
+
+/* True if word is an abbreviation of keyword at least minimum letters long. */
+static bool matches(const char *word, const char *keyword, size_t minimum)
+{
+    size_t length = strlen(word);
+
+    return length >= minimum && length <= strlen(keyword)
+        && strncmp(word, keyword, length) == 0;
+}
+
+static void format_time(char *output, size_t size, uint64_t seconds)
+{
+    static const char months[12][4] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    };
+    time_t value = (time_t)seconds;
+    struct tm parts;
+
+    if (localtime_r(&value, &parts) == NULL) {
+        (void)snprintf(output, size, "%s", "?");
+        return;
+    }
+    (void)snprintf(output, size, "%2d-%s-%04d %02d:%02d:%02d.00",
+        parts.tm_mday, months[parts.tm_mon], parts.tm_year + 1900,
+        parts.tm_hour, parts.tm_min, parts.tm_sec);
+}
+
+/* Twelve hex digits, most significant byte first. */
+static void format_system_id(char output[13], const uint8_t system_id[6])
+{
+    unsigned int index;
+
+    for (index = 0U; index < 6U; ++index) {
+        (void)snprintf(output + 2U * index, 3U, "%02X",
+            (unsigned int)system_id[5U - index]);
+    }
+}
+
+static void show_system(struct mscpd_dup_console *console, uint64_t now)
+{
+    const struct mscpd_dup_console_info *info = &console->info;
+    char current[32];
+    char boot[32];
+    uint64_t up = now > info->boot_seconds ? now - info->boot_seconds : 0U;
+    char id[13];
+
+    format_time(current, sizeof(current), now);
+    format_time(boot, sizeof(boot), info->boot_seconds);
+    format_system_id(id, info->system_id);
+    say(console, "%s   Boot: %s   Up: %3u:%02u", current, boot,
+        (unsigned int)(up / 3600U), (unsigned int)((up / 60U) % 60U));
+    say(console, "Version: %-16s System ID: %%X%s     Name: %s",
+        info->version, id, info->node_name);
+    say(console, "HSC Type: %s", info->model);
+}
+
+/* SHOW at the KMON prompt runs SETSHO for one command, which ends with
+ * its exit message. */
+static bool run_show(
+    struct mscpd_dup_console *console,
+    const char *what,
+    uint64_t now_seconds
+)
+{
+    if (matches(what, "SYSTEM", 2U)) {
+        show_system(console, now_seconds);
+    } else {
+        return false;
+    }
+    say(console, "%s", "SETSHO-I Program Exit");
+    return true;
+}
+
+static void run_line(struct mscpd_dup_console *console, uint64_t now_seconds)
+{
+    char words[4][32];
+    size_t count = split_words(console->line, console->line_length, words);
+
+    if (count != 0U && !(count == 2U && matches(words[0], "SHOW", 2U)
+            && run_show(console, words[1], now_seconds))) {
+        say(console, "%s", "KMON-F Invalid or Ambiguous Command");
+    }
+    queue_prompt(console);
+}
+
+void mscpd_dup_console_input(
+    struct mscpd_dup_console *console,
+    const uint8_t *bytes,
+    size_t size,
+    uint64_t now_seconds
+)
+{
+    size_t index;
+
+    for (index = 0U; index < size; ++index) {
+        uint8_t byte = bytes[index];
+
+        if (byte == 0x03U || byte == 0x19U) {
+            /* Ctrl/C or Ctrl/Y: abandon the line; the host echoes ^C/^Y. */
+            console->line_length = 0U;
+            queue_prompt(console);
+        } else if (byte == '\r') {
+            run_line(console, now_seconds);
+            console->line_length = 0U;
+        } else if ((byte == 0x7fU || byte == 0x08U)
+            && console->line_length != 0U) {
+            --console->line_length;
+        } else if (byte >= 0x20U && byte < 0x7fU
+            && console->line_length < sizeof(console->line)) {
+            console->line[console->line_length++] = (char)byte;
+        }
+    }
+}
