@@ -62,6 +62,22 @@ a group being ready until synchronization completes. It excludes network
 transfer and time spent waiting to collect a group. The read rows set this
 column to zero. Compare the three rounds on the same host and filesystem.
 
+### Mixed reads and writes on one file image
+
+Run `ctest --test-dir build -V -R '^active-multipeer$'` to exercise two
+in-process MSCP clients sharing a disk. Each client issues eight 4 KiB
+commands per burst. The four access patterns include 25%, 50% and 75%
+writes, with two different orderings at 50%. Both clients revisit the
+same disk blocks. The test checks every returned byte, the connection
+and command reference on each completion, restored credits and the final
+image. Reads and writes use the disk worker and a temporary file.
+
+Each `mixed_disk` line reports the command order (`R` or `W`), completed
+read and write counts, elapsed nanoseconds and a group histogram. For
+example, `5:4` means that four synchronizations each covered five writes.
+The time includes the simulated clients, transport processing and file I/O.
+Physical Ethernet and OpenVMS client timing require a separate measurement.
+
 ## First configuration
 
 1. Install the staged files or binary package. If your packaging workflow
