@@ -32,11 +32,12 @@ static unsigned int failures;
 } while (false)
 
 enum fault { NO_FAULT, WRITE_EIO, PARTIAL_ENOSPC, WRITE_ZERO, SYNC_EIO,
-    VERIFY_MISMATCH, VERIFY_EIO };
+    VERIFY_MISMATCH, VERIFY_EIO, REREAD_MISMATCH };
 
 struct io_context {
     enum fault fault;
     unsigned int writes;
+    unsigned int reads;
     pthread_mutex_t mutex;
     pthread_cond_t condition;
     bool sync_entered;
@@ -64,7 +65,8 @@ static ssize_t test_pread(void *context, int fd, void *buffer, size_t length, of
         return -1;
     }
     result = pread(fd, buffer, length, offset);
-    if (io->fault == VERIFY_MISMATCH && result > 0) {
+    if (result > 0 && (io->fault == VERIFY_MISMATCH
+        || (io->fault == REREAD_MISMATCH && io->reads++ > 0U))) {
         ((uint8_t *)buffer)[0] ^= 1U;
     }
     return result;
@@ -432,6 +434,18 @@ static void test_verify_errors(void)
     for (size_t i = 0U; i < sizeof(buffer); ++i) {
         CHECK(buffer[i] == (i < 56U ? 0x5aU : 0xa5U));
     }
+    memset(buffer, 0, sizeof(buffer));
+    CHECK(mscpd_storage_read_verify(storage, 0U, buffer, sizeof(buffer)).status
+        == MSCPD_STORAGE_OK);
+    CHECK(buffer[0] == 0x5aU && buffer[sizeof(buffer) - 1U] == 0xa5U);
+    io.fault = REREAD_MISMATCH;
+    io.reads = 0U;
+    CHECK(mscpd_storage_read_verify(storage, 0U, buffer, sizeof(buffer)).status
+        == MSCPD_STORAGE_COMPARE_FAILED);
+    io.fault = VERIFY_EIO;
+    CHECK(mscpd_storage_read_verify(storage, 0U, buffer, sizeof(buffer)).status
+        == MSCPD_STORAGE_IO);
+    io.fault = NO_FAULT;
     CHECK(mscpd_storage_close(&storage).status == MSCPD_STORAGE_OK);
     CHECK(pthread_cond_destroy(&io.condition) == 0);
     CHECK(pthread_mutex_destroy(&io.mutex) == 0);

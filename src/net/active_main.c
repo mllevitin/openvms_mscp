@@ -2314,7 +2314,8 @@ static void execute_mscp_action(
         job.generation.connection = connection.generation;
         job.generation.request = action->request.generation;
         job.storage = unit->storage;
-        job.operation = sync ? MSCPD_STORAGE_JOB_SYNC : MSCPD_STORAGE_JOB_READ;
+        job.operation = sync ? MSCPD_STORAGE_JOB_SYNC
+            : action->verify ? MSCPD_STORAGE_JOB_READ_VERIFY : MSCPD_STORAGE_JOB_READ;
         job.offset = action->storage_offset;
         job.buffer = read->buffer;
         job.length = read->length;

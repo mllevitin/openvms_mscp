@@ -945,7 +945,7 @@ enum mscpd_mscp_target_status mscpd_mscp_target_host_detach(
 
 static bool modifier_supported(uint8_t opcode, uint16_t modifier)
 {
-    if ((opcode == MSCP_OP_WRITE || opcode == MSCP_OP_ERASE)
+    if ((opcode == MSCP_OP_READ || opcode == MSCP_OP_WRITE || opcode == MSCP_OP_ERASE)
         && (modifier & (uint16_t)~(MSCP_MD_COMP | MSCP_MD_CLSEX)) == 0U) {
         return true;
     }
@@ -1256,6 +1256,7 @@ static enum mscpd_mscp_target_status handle_transfer(
     emitted.remote_buffer_offset = request->remote_buffer_offset;
     emitted.remote_buffer_name = request->remote_buffer_name;
     emitted.remote_connection = request->remote_connection;
+    emitted.verify = !write && request->verify;
     emit(write ? MSCPD_MSCP_ACTION_WRITE_TRANSFER : MSCPD_MSCP_ACTION_READ_STORAGE,
         &emitted, action, context);
     return MSCPD_MSCP_TARGET_OK;
@@ -1643,11 +1644,11 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
     action = emit_routed_action;
     context = &route;
     if (result->status == MSCPD_STORAGE_MEDIA_CHANGED
+        || result->status == MSCPD_STORAGE_COMPARE_FAILED
         || (unit->config.writable && (result->status == MSCPD_STORAGE_IO
             || result->status == MSCPD_STORAGE_NO_SPACE
             || result->status == MSCPD_STORAGE_SYNC_FAILED
             || result->status == MSCPD_STORAGE_BACKEND_CHANGED
-            || result->status == MSCPD_STORAGE_COMPARE_FAILED
             || (result->status == MSCPD_STORAGE_OK
                 && result->bytes_transferred != request->chunk_bytes)))) {
         /* ABORT neither hides a media error nor permits subsequent I/O. */
@@ -1665,11 +1666,11 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
     if (result->status != MSCPD_STORAGE_OK
         || result->bytes_transferred != request->chunk_bytes) {
         if (result->status == MSCPD_STORAGE_MEDIA_CHANGED
+            || result->status == MSCPD_STORAGE_COMPARE_FAILED
             || (unit->config.writable && (result->status == MSCPD_STORAGE_IO
                 || result->status == MSCPD_STORAGE_NO_SPACE
                 || result->status == MSCPD_STORAGE_SYNC_FAILED
                 || result->status == MSCPD_STORAGE_BACKEND_CHANGED
-                || result->status == MSCPD_STORAGE_COMPARE_FAILED
                 || result->status == MSCPD_STORAGE_OK))) {
             /* partial bytes are not a durable prefix. */
             basic_end(&emitted, request->command_reference, request->unit,

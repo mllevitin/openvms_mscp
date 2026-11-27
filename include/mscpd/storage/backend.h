@@ -168,6 +168,13 @@ struct mscpd_storage_result mscpd_storage_write_sync_verify(
     const uint8_t *buffer,
     uint32_t length
 );
+/* MD_COMP on READ: read, then read the range again and compare. */
+struct mscpd_storage_result mscpd_storage_read_verify(
+    struct mscpd_storage *storage,
+    uint64_t offset,
+    uint8_t *buffer,
+    uint32_t length
+);
 const char *mscpd_storage_status_name(enum mscpd_storage_status status);
 const char *mscpd_storage_backend_type_name(enum mscpd_storage_backend_type type);
 const char *mscpd_storage_media_type_name(enum mscpd_storage_media_type type);

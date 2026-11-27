@@ -306,6 +306,38 @@ struct mscpd_storage_result mscpd_storage_write_sync_verify(
     return mscpd_storage_make_result(MSCPD_STORAGE_OK, length, 0);
 }
 
+struct mscpd_storage_result mscpd_storage_read_verify(
+    struct mscpd_storage *storage,
+    uint64_t offset,
+    uint8_t *buffer,
+    uint32_t length
+)
+{
+    uint8_t check[4096];
+    uint32_t done = 0U;
+    struct mscpd_storage_result result = mscpd_storage_read_exact(
+        storage, offset, buffer, length);
+
+    if (result.status != MSCPD_STORAGE_OK) {
+        return result;
+    }
+    while (done < length) {
+        uint32_t count = length - done;
+        if (count > sizeof(check)) {
+            count = (uint32_t)sizeof(check);
+        }
+        result = mscpd_storage_read_exact(storage, offset + done, check, count);
+        if (result.status != MSCPD_STORAGE_OK) {
+            return result;
+        }
+        if (memcmp(check, buffer + done, count) != 0) {
+            return mscpd_storage_make_result(MSCPD_STORAGE_COMPARE_FAILED, done, 0);
+        }
+        done += count;
+    }
+    return mscpd_storage_make_result(MSCPD_STORAGE_OK, length, 0);
+}
+
 struct mscpd_storage_result mscpd_storage_close(struct mscpd_storage **storage)
 {
     struct mscpd_storage *closing;

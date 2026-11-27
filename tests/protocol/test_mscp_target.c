@@ -937,6 +937,35 @@ static void test_compare_write_barrier(void)
     mscpd_mscp_target_destroy(target);
 }
 
+static void test_compare_read(void)
+{
+    struct mscpd_mscp_target *target = new_target();
+    struct action_log log;
+    struct mscpd_storage_result mismatch = {MSCPD_STORAGE_COMPARE_FAILED, 0U, 0};
+    struct mscpd_mscp_message end;
+    uint8_t bytes[36];
+
+    memset(&log, 0, sizeof(log));
+    configure(target, &log);
+    online(target, &log);
+    /* OpenVMS x86 V9.2-3 MOUNT reads the home block with MD_COMP. */
+    command(bytes, 90U, UINT16_C(0x4001), 0x21U, UINT16_C(0x4000));
+    set_transfer(bytes, 512U, 0U, 1U, 2U, 1U);
+    log.count = 0U;
+    CHECK(receive_target(target, (struct mscpd_span){bytes, 36U},
+        record_action, &log) == MSCPD_MSCP_TARGET_OK);
+    CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_READ_STORAGE
+        && log.actions[0].verify);
+    log.count = 0U;
+    CHECK(mscpd_mscp_target_storage_complete(target, log.actions[0].request,
+        &mismatch, record_action, &log) == MSCPD_MSCP_TARGET_OK);
+    CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_SEND_END);
+    end = decode_end(&log.actions[0]);
+    CHECK(end.header.modifier_status == 7U && end.transfer.byte_count == 0U);
+    CHECK(!target_online(target));
+    mscpd_mscp_target_destroy(target);
+}
+
 static void test_ready_write_after_disk_failure(void)
 {
     struct action_log log;
@@ -1362,6 +1391,7 @@ int main(void)
     test_writable_bounds();
     test_group_order_and_abort();
     test_compare_write_barrier();
+    test_compare_read();
     test_ready_write_after_disk_failure();
     test_large_erase();
     test_short_transfer();
