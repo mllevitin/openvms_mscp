@@ -199,6 +199,62 @@ static void check_show_connections(void)
         != NULL);
 }
 
+static void check_hardware_screens(void)
+{
+    char output[1024];
+
+    ready(NULL);
+    (void)exchange("SHOW LINES\r", 0U, output, sizeof(output));
+    CHECK(strcmp(output,
+        "Device   CSR      Attributes\r\n"
+        "--       --       --      Enabled Pseudo-Terminal\r\n"
+        "SETSHO-I Program Exit\r\n"
+        "HSC> ") == 0);
+    (void)exchange("SHOW ME\r", 0U, output, sizeof(output));
+    CHECK(strncmp(output, "Disabled Memory List:\r\n--\r\n\r\n", 28U) == 0);
+    CHECK(strstr(output, "Data Memory:    --\r\nSETSHO-I Program Exit\r\n")
+        != NULL);
+    (void)exchange("SHOW POO\r", 0U, output, sizeof(output));
+    CHECK(strcmp(output,
+        "Free Lists\r\n"
+        "  -- - Control Blocks\r\n"
+        "  -- - Short Lifetime Control Blocks\r\n"
+        "  -- - Data Buffers\r\n"
+        "SETSHO-I Program Exit\r\n"
+        "HSC> ") == 0);
+    (void)exchange("SHOW REQ\r", 0U, output, sizeof(output));
+    CHECK(strncmp(output, "Req     Status  Type", 20U) == 0);
+    CHECK(strstr(output, "Loaded\r\nSETSHO-I Program Exit\r\n") != NULL);
+    (void)exchange("SHOW SE CA\r", 0U, output, sizeof(output));
+    CHECK(strcmp(output,
+        "Cache Status\r\n        --\r\nSETSHO-I Program Exit\r\nHSC> ") == 0);
+    (void)exchange("SHOW SERVER DISK\r", 0U, output, sizeof(output));
+    CHECK(strncmp(output, "Disk Server Options Enabled:\r\n", 30U) == 0);
+}
+
+/* An abbreviation must name one SHOW command in the guide, including the
+ * ones mscpd does not answer; a command takes only the words it needs. */
+static void check_show_keywords(void)
+{
+    static const char *const refused[] = {
+        "SHOW PO\r", "SHOW S\r", "SHOW SERVER\r", "SHOW SERVER TAPE\r",
+        "SHOW SYSTEM NOW\r", "SHOW D12 X\r", "SHOW HOSTS\r", "SHOW MAX\r"
+    };
+    char output[256];
+    size_t index;
+
+    ready(NULL);
+    for (index = 0U; index < sizeof(refused) / sizeof(refused[0]); ++index) {
+        (void)exchange(refused[index], 0U, output, sizeof(output));
+        CHECK(strcmp(output,
+            "KMON-F Invalid or Ambiguous Command\r\nHSC> ") == 0);
+    }
+    (void)exchange("SHOW CI\r", 0U, output, sizeof(output));
+    CHECK(strcmp(output, "KMON-F Invalid or Ambiguous Command\r\nHSC> ") == 0);
+    (void)exchange("SHOW SY\r", 0U, output, sizeof(output));
+    CHECK(strstr(output, "HSC Type: HS50\r\n") != NULL);
+}
+
 static void check_media_name(void)
 {
     char name[8];
@@ -218,6 +274,8 @@ int main(void)
     check_show_system();
     check_show_disks();
     check_show_connections();
+    check_hardware_screens();
+    check_show_keywords();
     check_media_name();
     if (failures != 0U) {
         (void)fprintf(stderr, "%u of %u checks failed\n", failures, checks);

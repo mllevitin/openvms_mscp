@@ -189,11 +189,15 @@ HSC> SHOW DISKS
 VMS needs the console driver loaded once per boot, from `MCR SYSMAN`:
 `IO CONNECT FYA0/NOADAPTER/DRIVER=SYS$FYDRIVER`.
 
-The console accepts `SHOW SYSTEM`, `SHOW DISKS`, `SHOW Dn` and
-`SHOW CONNECTIONS`, in the layout of the HSC V6.5 software user guide.
+The console accepts `SHOW SYSTEM`, `SHOW DISKS`, `SHOW Dn`,
+`SHOW CONNECTIONS`, `SHOW LINES`, `SHOW MEMORY`, `SHOW POOL`,
+`SHOW REQUESTORS`, `SHOW SERVER CACHE` and `SHOW SERVER DISK`, in the
+layout of the HSC V6.5 software user guide. An abbreviation must fit only
+one SHOW command in the guide. `SHOW LINES` lists one pseudo-terminal per
+open console session.
 Ctrl/Y gives a new prompt and Ctrl/\ returns to VMS. Fields for hardware
-the controller does not have, such as requestor, port and CI node number,
-show `--`.
+the controller does not have, such as requestor, port, CI node number and
+HSC memory, show `--`; `SHOW REQUESTORS` lists no requestors.
 
 Not yet done:
 

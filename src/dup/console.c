@@ -314,25 +314,204 @@ static bool disk_unit_word(const char *word, unsigned long *unit)
     return true;
 }
 
+/* The console sessions are the open MSCP$DUP connections. mscpd has no
+ * terminal lines of its own, and the pseudo-terminal's name, CSR and scope
+ * setting are HSC details, so they print as "--". */
+static void show_lines(struct mscpd_dup_console *console)
+{
+    struct mscpd_dup_status status;
+    size_t node_index;
+
+    take_status(console, &status);
+    say(console, "%s", "Device   CSR      Attributes");
+    for (node_index = 0U; node_index < status.node_count; ++node_index) {
+        const struct mscpd_dup_node *node = &status.nodes[node_index];
+        size_t index;
+
+        for (index = 0U; index < node->connection_count
+                && index < MSCPD_DUP_STATUS_MAX_NODE_CONNECTIONS; ++index) {
+            const struct mscpd_dup_connection *connection =
+                &node->connections[index];
+
+            if (connection->open
+                    && strcmp(connection->local_process, "MSCP$DUP") == 0) {
+                say(console, "%s", "--       --       --      Enabled Pseudo-Terminal");
+            }
+        }
+    }
+}
+
+/* mscpd runs in host memory, not in HSC program, control and data
+ * memory, and keeps no suspect or disabled memory lists. */
+static void show_memory(struct mscpd_dup_console *console)
+{
+    static const char *const lines[] = {
+        "Disabled Memory List:", "--", "",
+        "Suspect Memory List:", "--", "",
+        "Maximum Memory Available:", "",
+        "Program Memory: --", "Control Memory: --", "Data Memory:    --", "",
+        "Actual Memory Available:", "",
+        "Program Memory: --", "Control Memory: --", "Data Memory:    --"
+    };
+    size_t index;
+
+    for (index = 0U; index < sizeof(lines) / sizeof(lines[0]); ++index) {
+        say(console, "%s", lines[index]);
+    }
+}
+
+/* mscpd has no HSC control blocks or data buffer pools. */
+static void show_pool(struct mscpd_dup_console *console)
+{
+    say(console, "%s", "Free Lists");
+    say(console, "%s", "  -- - Control Blocks");
+    say(console, "%s", "  -- - Short Lifetime Control Blocks");
+    say(console, "%s", "  -- - Data Buffers");
+}
+
+/* mscpd has no requestor modules, so the table is empty. */
+static void show_requestors(struct mscpd_dup_console *console)
+{
+    say(console, "%s",
+        "Req     Status  Type            Version                 Microcode Loaded");
+}
+
+/* mscpd has no cache. */
+static void show_server_cache(struct mscpd_dup_console *console)
+{
+    say(console, "%s", "Cache Status");
+    say(console, "%s", "        --");
+}
+
+/* mscpd has no disk drive controllers or sectors to time or count, and
+ * enables none of the HSC disk server options. */
+static void show_server_disk(struct mscpd_dup_console *console)
+{
+    say(console, "%s", "Disk Server Options Enabled:");
+    say(console, "%s", "        Disk Drive Controller Timeout: --");
+    say(console, "%s", "        Maximum Sectors per Track: --");
+}
+
+enum show_command {
+    SHOW_NONE = 0,
+    SHOW_CONNECTIONS,
+    SHOW_DISKS,
+    SHOW_LINES,
+    SHOW_MEMORY,
+    SHOW_POOL,
+    SHOW_REQUESTORS,
+    SHOW_SERVER,
+    SHOW_SYSTEM
+};
+
+/* Every SHOW keyword in the V6.5 guide, so that an abbreviation is
+ * accepted only when it names one command. Those mscpd does not answer
+ * map to SHOW_NONE. */
+static const struct {
+    const char *keyword;
+    enum show_command command;
+} show_keywords[] = {
+    { "ALL", SHOW_NONE },
+    { "CI", SHOW_NONE },
+    { "CONNECTIONS", SHOW_CONNECTIONS },
+    { "CREDIT_MANAGER", SHOW_NONE },
+    { "DISKS", SHOW_DISKS },
+    { "ERROR", SHOW_NONE },
+    { "EXCEPTION", SHOW_NONE },
+    { "HOSTS", SHOW_NONE },
+    { "LINES", SHOW_LINES },
+    { "LOAD", SHOW_NONE },
+    { "MAX_FORMATTERS", SHOW_NONE },
+    { "MAX_TAPES", SHOW_NONE },
+    { "MEMORY", SHOW_MEMORY },
+    { "ODT", SHOW_NONE },
+    { "POLLER", SHOW_NONE },
+    { "POOL", SHOW_POOL },
+    { "REQUESTORS", SHOW_REQUESTORS },
+    { "SERVER", SHOW_SERVER },
+    { "SYSTEM", SHOW_SYSTEM },
+    { "TAPES", SHOW_NONE },
+    { "VIRTUAL_CIRCUITS", SHOW_NONE }
+};
+
+/* An exact keyword, or an abbreviation of at least two letters that fits
+ * no other keyword. */
+static enum show_command find_show(const char *word)
+{
+    enum show_command found = SHOW_NONE;
+    size_t count = 0U;
+    size_t index;
+
+    for (index = 0U; index < sizeof(show_keywords) / sizeof(show_keywords[0]);
+            ++index) {
+        if (strcmp(word, show_keywords[index].keyword) == 0) {
+            return show_keywords[index].command;
+        }
+        if (matches(word, show_keywords[index].keyword, 2U)) {
+            found = show_keywords[index].command;
+            ++count;
+        }
+    }
+    return count == 1U ? found : SHOW_NONE;
+}
+
 /* SHOW at the KMON prompt runs SETSHO for one command, which ends with
- * its exit message. */
+ * its exit message. detail is the word after the keyword, or NULL. */
 static bool run_show(
     struct mscpd_dup_console *console,
     const char *what,
+    const char *detail,
     uint64_t now_seconds
 )
 {
     unsigned long unit;
+    enum show_command command;
 
     if (disk_unit_word(what, &unit)) {
+        if (detail != NULL) {
+            return false;
+        }
         show_disk(console, unit);
-    } else if (matches(what, "SYSTEM", 2U)) {
-        show_system(console, now_seconds);
-    } else if (matches(what, "DISKS", 2U)) {
-        show_disks(console);
-    } else if (matches(what, "CONNECTIONS", 2U)) {
+        say(console, "%s", "SETSHO-I Program Exit");
+        return true;
+    }
+    command = find_show(what);
+    if ((detail != NULL) != (command == SHOW_SERVER)) {
+        return false;
+    }
+    switch (command) {
+    case SHOW_CONNECTIONS:
         show_connections(console);
-    } else {
+        break;
+    case SHOW_DISKS:
+        show_disks(console);
+        break;
+    case SHOW_LINES:
+        show_lines(console);
+        break;
+    case SHOW_MEMORY:
+        show_memory(console);
+        break;
+    case SHOW_POOL:
+        show_pool(console);
+        break;
+    case SHOW_REQUESTORS:
+        show_requestors(console);
+        break;
+    case SHOW_SERVER:
+        if (matches(detail, "CACHE", 2U)) {
+            show_server_cache(console);
+        } else if (matches(detail, "DISK", 2U)) {
+            show_server_disk(console);
+        } else {
+            return false;
+        }
+        break;
+    case SHOW_SYSTEM:
+        show_system(console, now_seconds);
+        break;
+    case SHOW_NONE:
+    default:
         return false;
     }
     say(console, "%s", "SETSHO-I Program Exit");
@@ -344,8 +523,10 @@ static void run_line(struct mscpd_dup_console *console, uint64_t now_seconds)
     char words[4][32];
     size_t count = split_words(console->line, console->line_length, words);
 
-    if (count != 0U && !(count == 2U && matches(words[0], "SHOW", 2U)
-            && run_show(console, words[1], now_seconds))) {
+    if (count != 0U && !((count == 2U || count == 3U)
+            && matches(words[0], "SHOW", 2U)
+            && run_show(console, words[1], count == 3U ? words[2] : NULL,
+                now_seconds))) {
         say(console, "%s", "KMON-F Invalid or Ambiguous Command");
     }
     queue_prompt(console);
