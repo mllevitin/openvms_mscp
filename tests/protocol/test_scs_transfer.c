@@ -281,6 +281,8 @@ static void test_scs_disk_credit_and_stale_connection(void)
     CHECK(info.state == MSCPD_SCS_CONNECTION_OPEN);
     CHECK(info.service == MSCPD_SCS_SERVICE_MSCP_DISK);
     CHECK(info.send_credit == 10U && info.peer_credit_available == 8U);
+    CHECK(memcmp(info.remote_process, "VMS$DISK_CL_DRVR", 16U) == 0);
+    CHECK(memcmp(info.local_process, config.disk.process, 16U) == 0);
 
     /*
      * CREDIT_REQ with zero CREDIT is valid: the peer still expects the paired

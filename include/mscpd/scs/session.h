@@ -110,6 +110,9 @@ struct mscpd_scs_connection_info {
     uint16_t peer_credit_available;
     uint16_t delivered_unreleased;
     uint16_t credit_confirmation_pending;
+    /* SCS process names, space padded: ours and the requesting SYSAP's. */
+    uint8_t local_process[16];
+    uint8_t remote_process[16];
 };
 
 struct mscpd_scs_session;

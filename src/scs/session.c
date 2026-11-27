@@ -23,6 +23,8 @@ struct connection {
     uint16_t delivered_unreleased;
     uint16_t credit_confirmation_pending;
     uint64_t deadline_ms;
+    uint8_t local_process[16];
+    uint8_t remote_process[16];
 };
 
 struct mscpd_scs_session {
@@ -629,6 +631,8 @@ static enum mscpd_scs_session_status receive_connect(
     connection->send_credit = request.common.credit;
     connection->peer_credit_available = listener->initial_credit;
     connection->minimum_credit = listener->minimum_credit;
+    memcpy(connection->local_process, listener->process, 16U);
+    memcpy(connection->remote_process, request.source_process, 16U);
     connection->deadline_ms = deadline_after(now_ms,
         session->config.handshake_timeout_ms);
     send_connect_response(&request, MSCPD_SCS_STNORMAL, action, context);
@@ -1154,6 +1158,8 @@ bool mscpd_scs_session_connection_info(
     result->peer_credit_available = connection->peer_credit_available;
     result->delivered_unreleased = connection->delivered_unreleased;
     result->credit_confirmation_pending = connection->credit_confirmation_pending;
+    memcpy(result->local_process, connection->local_process, 16U);
+    memcpy(result->remote_process, connection->remote_process, 16U);
     return true;
 }
 
