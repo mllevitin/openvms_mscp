@@ -7,6 +7,7 @@
 #include "mscpd/daemon/storage_worker.h"
 #include "mscpd/daemon/tape_worker.h"
 #include "mscpd/daemon/shutdown.h"
+#include "mscpd/dup/server.h"
 #include "mscpd/mscp/target.h"
 #include "mscpd/mscp/limits.h"
 #include "mscpd/nisca/authorization.h"
@@ -117,6 +118,7 @@ struct active_options {
     size_t tape_count;
     bool active_confirmed;
     bool local_scs_system_id_explicit;
+    bool console_enabled;
     struct mscpd_config loaded_config;
 };
 
@@ -183,7 +185,24 @@ struct waiting_disk_output {
     struct mscpd_mscp_action action;
 };
 
+/* The DUP connection of one host: the HSC console (SET HOST/HSC). */
+struct active_dup {
+    struct mscpd_dup_server server;
+    struct mscpd_scs_handle connection;
+    struct mscpd_transfer_buffer_handle buffer_handle;
+    struct mscpd_transfer_handle transfer;
+    uint32_t waiting_sequence;
+    uint32_t transfers;
+    uint32_t receive_size;
+    bool connected;
+    bool buffer_registered;
+    bool transfer_started;
+    bool packet_waiting;
+    bool receiving;
+};
+
 struct active_peer {
+    struct active_dup dup;
     struct waiting_disk_output *first_output;
     struct waiting_disk_output *last_output;
     size_t waiting_outputs;
@@ -270,6 +289,237 @@ static void process_tmscp_action(
 static bool attach_mscp_host(struct active_peer *active_peer);
 static uint64_t deadline_after_ms(uint64_t now_ms, uint32_t interval_ms);
 static bool runtime_busy(const struct active_runtime *runtime);
+static bool pump_all_transfers(struct active_peer *active_peer);
+static bool send_transfer_ppc(
+    struct active_peer *active_peer,
+    struct mscpd_span payload,
+    bool ack_requested,
+    uint32_t *sequence
+);
+
+static time_t active_start_seconds;
+
+/* The controller identity mscpd announces in PPD START; VMS shows it in
+ * SHOW CLUSTER, and the console's SHOW SYSTEM repeats it. */
+static const char controller_hardware_type[] = "HS50";
+static const char controller_software_version[] = "V1.0";
+
+static bool dup_same_connection(
+    const struct active_peer *active_peer,
+    struct mscpd_scs_handle handle
+)
+{
+    return active_peer->dup.connected
+        && active_peer->dup.connection.slot == handle.slot
+        && active_peer->dup.connection.generation == handle.generation;
+}
+
+static void dup_reset(struct active_peer *active_peer);
+
+/* A new MSCP$DUP connection starts with an idle server. Each host gets one
+ * console; a second connection from the same host is disconnected. */
+static void dup_connected(
+    struct active_peer *active_peer,
+    struct mscpd_scs_handle handle
+)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    struct mscpd_dup_console_info program;
+
+    if (active_peer->dup.connected) {
+        (void)printf("time_ms=%" PRIu64 " layer=dup peer=%zu"
+            " action=refuse_second_console\n", runtime->now_ms,
+            active_peer->index);
+        (void)mscpd_scs_session_disconnect(active_peer->scs, handle, 0U,
+            runtime->now_ms, process_scs_action, active_peer);
+        return;
+    }
+    dup_reset(active_peer);
+    memset(&program, 0, sizeof(program));
+    program.node_name = runtime->options.node_name != NULL
+        ? runtime->options.node_name : "";
+    program.model = controller_hardware_type;
+    program.version = controller_software_version;
+    memcpy(program.system_id, runtime->options.local_scs_system_id, 6U);
+    program.boot_seconds = (uint64_t)active_start_seconds;
+    mscpd_dup_server_init(&active_peer->dup.server, &program);
+    active_peer->dup.connection = handle;
+    active_peer->dup.connected = true;
+}
+
+static void dup_release_transfer(struct active_peer *active_peer)
+{
+    struct active_dup *dup = &active_peer->dup;
+
+    dup->transfer_started = false;
+    dup->packet_waiting = false;
+    dup->receiving = false;
+    if (dup->buffer_registered) {
+        (void)mscpd_transfer_buffer_unregister(active_peer->transfer,
+            dup->buffer_handle);
+        dup->buffer_registered = false;
+    }
+}
+
+static void dup_reset(struct active_peer *active_peer)
+{
+    struct active_dup *dup = &active_peer->dup;
+
+    if (dup->transfer_started) {
+        struct mscpd_transfer_completion completion;
+
+        (void)mscpd_transfer_cancel(active_peer->transfer, dup->transfer,
+            &completion);
+    }
+    dup_release_transfer(active_peer);
+    mscpd_dup_server_reset(&dup->server);
+}
+
+static bool dup_reply(
+    struct active_peer *active_peer,
+    const uint8_t end[MSCPD_DUP_END_SIZE]
+)
+{
+    return mscpd_scs_session_reply_application(active_peer->scs,
+        active_peer->dup.connection,
+        (struct mscpd_span){end, MSCPD_DUP_END_SIZE},
+        active_peer->runtime->now_ms, process_scs_action, active_peer)
+        == MSCPD_SCS_SESSION_OK;
+}
+
+/* Carry out what the DUP server asked for: a reply, or a block transfer
+ * to or from the host buffer named in the command. */
+static bool run_dup_action(
+    struct active_peer *active_peer,
+    const struct mscpd_dup_action *action
+)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    struct active_dup *dup = &active_peer->dup;
+    struct mscpd_scs_connection_info info;
+    enum mscpd_transfer_buffer_access access;
+    uint32_t response_id;
+
+    if (action->type == MSCPD_DUP_ACTION_REPLY) {
+        return dup_reply(active_peer, action->end);
+    }
+    access = action->type == MSCPD_DUP_ACTION_SEND_TO_HOST
+        ? MSCPD_TRANSFER_BUFFER_READ : MSCPD_TRANSFER_BUFFER_WRITE;
+    if (!mscpd_scs_session_connection_info(active_peer->scs, dup->connection,
+            &info)
+        || mscpd_transfer_buffer_register(active_peer->transfer,
+            dup->connection.generation, action->data, action->data_size,
+            access, &dup->buffer_handle) != MSCPD_TRANSFER_OK) {
+        return false;
+    }
+    dup->buffer_registered = true;
+    response_id = UINT32_C(0xa0000000)
+        | (++dup->transfers & UINT32_C(0x00ffffff));
+    if (action->type == MSCPD_DUP_ACTION_SEND_TO_HOST) {
+        uint8_t final_message[MSCPD_SCS_WIRE_HARD_MAX];
+        size_t final_size = 0U;
+
+        /* The end message follows the data. */
+        if (mscpd_scs_session_prepare_reply_application(active_peer->scs,
+                dup->connection,
+                (struct mscpd_span){action->end, MSCPD_DUP_END_SIZE},
+                runtime->now_ms,
+                (struct mscpd_mut_span){final_message, sizeof(final_message)},
+                &final_size) != MSCPD_SCS_SESSION_OK
+            || mscpd_transfer_start_send_with_message(active_peer->transfer,
+                dup->connection.generation, info.local_connection,
+                response_id, dup->buffer_handle, 0U, action->buffer_name,
+                action->buffer_offset, action->data_size,
+                (struct mscpd_span){final_message, final_size},
+                runtime->now_ms, &dup->transfer) != MSCPD_TRANSFER_OK) {
+            return false;
+        }
+        dup->transfer_started = true;
+        dup->receiving = false;
+        return pump_all_transfers(active_peer);
+    } else {
+        struct mscpd_transfer_packet request;
+
+        if (mscpd_transfer_start_receive(active_peer->transfer,
+                dup->connection.generation, info.local_connection,
+                response_id, dup->buffer_handle, 0U, action->buffer_name,
+                action->buffer_offset, action->data_size, MSCPD_PPC_REQ_DAT0,
+                runtime->now_ms, &dup->transfer, &request)
+                != MSCPD_TRANSFER_OK) {
+            return false;
+        }
+        dup->transfer_started = true;
+        dup->receiving = true;
+        dup->receive_size = action->data_size;
+        if (!send_transfer_ppc(active_peer,
+                (struct mscpd_span){request.bytes, request.size}, true,
+                &dup->waiting_sequence)) {
+            return false;
+        }
+        dup->packet_waiting = true;
+        return true;
+    }
+}
+
+/* A console fault ends that console session, not the controller. */
+static void dup_fail(struct active_peer *active_peer)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    struct mscpd_scs_connection_info info;
+
+    (void)printf("time_ms=%" PRIu64 " layer=dup peer=%zu action=fail\n",
+        runtime->now_ms, active_peer->index);
+    dup_reset(active_peer);
+    if (active_peer->dup.connected
+        && mscpd_scs_session_connection_info(active_peer->scs,
+            active_peer->dup.connection, &info)
+        && info.state == MSCPD_SCS_CONNECTION_OPEN) {
+        (void)mscpd_scs_session_disconnect(active_peer->scs,
+            active_peer->dup.connection, 0U, runtime->now_ms,
+            process_scs_action, active_peer);
+    }
+}
+
+static void process_dup_message(
+    struct active_peer *active_peer,
+    const struct mscpd_scs_action *action
+)
+{
+    struct active_runtime *runtime = active_peer->runtime;
+    struct mscpd_dup_action dup_action;
+
+    if (!dup_same_connection(active_peer, action->handle)) {
+        if (mscpd_scs_session_release_application(active_peer->scs,
+                action->handle, runtime->now_ms, process_scs_action,
+                active_peer) != MSCPD_SCS_SESSION_OK) {
+            runtime->failed = true;
+        }
+        return;
+    }
+    mscpd_dup_server_command(&active_peer->dup.server, action->bytes,
+        &dup_action);
+    if (!run_dup_action(active_peer, &dup_action)) {
+        dup_fail(active_peer);
+    }
+}
+
+/* A failed transfer leaves the host waiting for an end message that will
+ * not come, so it ends the console session. */
+static void finish_dup_transfer(struct active_peer *active_peer, bool success)
+{
+    struct mscpd_dup_action dup_action;
+
+    dup_release_transfer(active_peer);
+    if (!success) {
+        (void)mscpd_dup_server_transfer_done(&active_peer->dup.server, false,
+            (uint64_t)time(NULL), &dup_action);
+        dup_fail(active_peer);
+    } else if (mscpd_dup_server_transfer_done(&active_peer->dup.server, true,
+            (uint64_t)time(NULL), &dup_action)
+        && !dup_reply(active_peer, dup_action.end)) {
+        dup_fail(active_peer);
+    }
+}
 
 static bool peer_failures_are_local(const struct active_runtime *runtime)
 {
@@ -738,6 +988,7 @@ static bool parse_yaml_options(
     result->allocation_class = result->loaded_config.allocation_class;
     result->run_forever = true;
     result->active_confirmed = true;
+    result->console_enabled = result->loaded_config.console;
     if (result->loaded_config.scs_system_id_explicit) {
         memcpy(result->local_scs_system_id,
             result->loaded_config.scs_system_id,
@@ -1578,9 +1829,9 @@ static bool send_ppd(struct active_peer *active_peer, uint16_t type)
         value.max_datagram = ACTIVE_PPD_MAX_DATAGRAM;
         value.max_message = ACTIVE_PPD_MAX_MESSAGE;
         memcpy(value.software_type, "HSC ", 4U);
-        memcpy(value.software_version, "V1.0", 4U);
+        memcpy(value.software_version, controller_software_version, 4U);
         value.software_incarnation = active_peer->ppd_incarnation;
-        memcpy(value.hardware_type, "HS50", 4U);
+        memcpy(value.hardware_type, controller_hardware_type, 4U);
         memset(value.hardware_version, ' ', sizeof(value.hardware_version));
         memset(value.node_name, ' ', sizeof(value.node_name));
         memcpy(value.node_name, runtime->options.node_name,
@@ -2045,10 +2296,45 @@ static bool pump_tape_transfers(struct active_peer *active_peer)
     return true;
 }
 
+static bool pump_dup_transfer(struct active_peer *active_peer)
+{
+    struct active_dup *dup = &active_peer->dup;
+    struct mscpd_transfer_packet packet;
+    size_t transmit_limit;
+    size_t transmitted;
+    uint32_t sequence;
+
+    while (dup->transfer_started && !dup->receiving && !dup->packet_waiting) {
+        transmit_limit = mscpd_nisca_peer_transmit_window(active_peer->peer);
+        if (transmit_limit > 1U) {
+            --transmit_limit;
+        }
+        transmitted = mscpd_nisca_peer_tx_cached(active_peer->peer);
+        if (transmit_limit == 0U || transmitted >= transmit_limit) {
+            return true;
+        }
+        if (mscpd_transfer_prepare_send(active_peer->transfer, dup->transfer,
+                &packet) != MSCPD_TRANSFER_OK
+            || !send_transfer_ppc(active_peer,
+                (struct mscpd_span){packet.bytes, packet.size},
+                packet.final || transmitted + 1U >= transmit_limit, &sequence)
+            || mscpd_transfer_commit_send(active_peer->transfer, &packet,
+                sequence, active_peer->runtime->now_ms) != MSCPD_TRANSFER_OK) {
+            return false;
+        }
+        if (packet.final) {
+            dup->packet_waiting = true;
+            dup->waiting_sequence = sequence;
+        }
+    }
+    return true;
+}
+
 static bool pump_all_transfers(struct active_peer *active_peer)
 {
     return pump_read_transfers(active_peer)
-        && pump_tape_transfers(active_peer);
+        && pump_tape_transfers(active_peer)
+        && pump_dup_transfer(active_peer);
 }
 
 static bool mscp_host_equal(
@@ -2795,6 +3081,26 @@ static void process_transfer_ack(struct active_peer *active_peer, uint32_t seque
     struct active_runtime *runtime = active_peer->runtime;
     size_t index;
 
+    if (active_peer->dup.transfer_started && active_peer->dup.packet_waiting
+        && active_peer->dup.waiting_sequence == sequence) {
+        struct mscpd_transfer_completion completion;
+
+        active_peer->dup.packet_waiting = false;
+        if (active_peer->dup.receiving) {
+            /* The ACK confirms REQ_DAT; the data arrives as RET_DAT. */
+            return;
+        }
+        if (mscpd_transfer_transmit_acked(active_peer->transfer,
+                active_peer->dup.connection.generation, sequence, &completion)
+            != MSCPD_TRANSFER_OK) {
+            dup_fail(active_peer);
+            return;
+        }
+        finish_dup_transfer(active_peer,
+            completion.status == MSCPD_TRANSFER_COMPLETE);
+        return;
+    }
+
     for (index = 0U; index < ACTIVE_IO_SLOTS; ++index) {
         struct active_read *read = &runtime->reads[index];
         struct mscpd_transfer_completion completion;
@@ -2867,7 +3173,12 @@ static void process_transfer_timeout(
     struct active_read *read = read_from_transfer(active_peer,
         completion->transfer);
 
-    if (read != NULL) {
+    if (active_peer->dup.transfer_started
+        && active_peer->dup.transfer.slot == completion->transfer.slot
+        && active_peer->dup.transfer.generation
+            == completion->transfer.generation) {
+        finish_dup_transfer(active_peer, false);
+    } else if (read != NULL) {
         finish_transfer(runtime, read, false);
     } else {
         struct active_tape_io *io = tape_io_from_transfer(active_peer,
@@ -3365,6 +3676,8 @@ static void process_scs_action(
             active_peer->current_tmscp_connection = action->handle;
             active_peer->current_tmscp_connection_valid = true;
             service_discovery_connected(active_peer, action->service);
+        } else if (action->service == MSCPD_SCS_SERVICE_DUP) {
+            dup_connected(active_peer, action->handle);
         }
     } else if (action->type == MSCPD_SCS_ACTION_APPLICATION) {
         ++active_peer->scs_applications;
@@ -3407,6 +3720,9 @@ static void process_scs_action(
             if (status != MSCPD_TMSCP_TARGET_OK) {
                 runtime->failed = true;
             }
+        } else if (runtime->options.console_enabled
+            && action->service == MSCPD_SCS_SERVICE_DUP) {
+            process_dup_message(active_peer, action);
         } else if (mscpd_scs_session_release_application(active_peer->scs,
             action->handle, runtime->now_ms, process_scs_action, active_peer)
             != MSCPD_SCS_SESSION_OK) {
@@ -3441,6 +3757,12 @@ static void process_scs_action(
             runtime->failed = true;
         } else if (status != MSCPD_TMSCP_TARGET_OK) {
             runtime->failed = true;
+        }
+    } else if (action->type == MSCPD_SCS_ACTION_DISCONNECTED
+        && action->service == MSCPD_SCS_SERVICE_DUP) {
+        if (dup_same_connection(active_peer, action->handle)) {
+            dup_reset(active_peer);
+            active_peer->dup.connected = false;
         }
     } else if (action->type == MSCPD_SCS_ACTION_CLOSE_CHANNEL) {
         request_peer_channel_close(active_peer);
@@ -3527,6 +3849,22 @@ static bool receive_connection_generation(
         selected = io->scs.generation;
         found = true;
     }
+    if (active_peer->dup.transfer_started && active_peer->dup.receiving) {
+        struct mscpd_scs_connection_info info;
+
+        if (!mscpd_scs_session_connection_info(active_peer->scs,
+                active_peer->dup.connection, &info)
+            || info.service != MSCPD_SCS_SERVICE_DUP) {
+            return false;
+        }
+        if (info.local_connection == descriptor.local_connection) {
+            if (found && selected != active_peer->dup.connection.generation) {
+                return false;
+            }
+            selected = active_peer->dup.connection.generation;
+            found = true;
+        }
+    }
     if (found) {
         *generation = selected;
     }
@@ -3573,7 +3911,8 @@ static void process_ppc(struct active_peer *active_peer, struct mscpd_span bytes
         }
         return;
     }
-    if ((runtime->options.mscp_writable || runtime->options.tmscp_writable)
+    if ((runtime->options.mscp_writable || runtime->options.tmscp_writable
+            || runtime->options.console_enabled)
         && (ppc.opcode == MSCPD_PPC_RET_DAT || ppc.opcode == MSCPD_PPC_RET_DAT_LP)) {
         struct mscpd_transfer_completion completion;
         uint32_t connection_generation;
@@ -3593,6 +3932,16 @@ static void process_ppc(struct active_peer *active_peer, struct mscpd_span bytes
             struct active_read *read = read_from_transfer(active_peer,
                 completion.transfer);
 
+            if (active_peer->dup.transfer_started && active_peer->dup.receiving
+                && active_peer->dup.transfer.slot == completion.transfer.slot
+                && active_peer->dup.transfer.generation
+                    == completion.transfer.generation) {
+                finish_dup_transfer(active_peer,
+                    completion.status == MSCPD_TRANSFER_COMPLETE
+                        && completion.transferred
+                            == active_peer->dup.receive_size);
+                return;
+            }
             if (read != NULL && read->receiving) {
                 finish_transfer(runtime, read,
                     completion.status == MSCPD_TRANSFER_COMPLETE
@@ -3923,6 +4272,9 @@ static struct mscpd_scs_session_config active_scs_config(
     config.disk.initial_credit = disk_connection_credits(options);
     if (config.maximum_credit < config.disk.initial_credit) {
         config.maximum_credit = config.disk.initial_credit;
+    }
+    if (options->console_enabled) {
+        (void)mscpd_scs_session_config_enable_dup(&config);
     }
     return config;
 }
@@ -4558,6 +4910,7 @@ int main(int argc, char **argv)
     bool success = false;
     size_t index;
 
+    active_start_seconds = time(NULL);
     memset(&runtime, 0, sizeof(runtime));
     (void)setvbuf(stdout, NULL, _IOLBF, 0U);
     if (!parse_options(argc, argv, &runtime.options)) {

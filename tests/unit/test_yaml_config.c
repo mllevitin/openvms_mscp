@@ -93,6 +93,7 @@ static void test_current_config(void)
     CHECK(strcmp(config.node_name, "HSC001") == 0);
     CHECK(config.allocation_class == 17U);
     CHECK(config.mscp_credits == 8U);
+    CHECK(!config.console);
     CHECK(config.device_count == 2U);
     CHECK(config.devices[0].service == MSCPD_CONFIG_SERVICE_MSCP);
     CHECK(config.devices[0].unit == 1U);
@@ -133,6 +134,37 @@ static void test_disk_credits(void)
         if (cases[i].expected != 0U) {
             CHECK(load(text, &config, &error) == MSCPD_CONFIG_OK);
             CHECK(config.mscp_credits == cases[i].expected);
+        } else {
+            expect_failure(text, MSCPD_CONFIG_SCHEMA);
+        }
+    }
+}
+
+static void test_console(void)
+{
+    static const struct {
+        const char *fields;
+        int expected;
+    } cases[] = {
+        {"  console: true\n", 1},
+        {"  console: false\n", 0},
+        {"  console: yes\n", -1},
+        {"  console: 1\n", -1},
+        {"  console: true\n  console: true\n", -1}
+    };
+    struct mscpd_config config;
+    struct mscpd_config_error error;
+    const char *devices = strstr(current_config, "devices:");
+    char text[sizeof(current_config) + 64U];
+
+    for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        int size = snprintf(text, sizeof(text), "%.*s%s%s",
+            (int)(devices - current_config), current_config, cases[i].fields, devices);
+
+        CHECK(size > 0 && (size_t)size < sizeof(text));
+        if (cases[i].expected >= 0) {
+            CHECK(load(text, &config, &error) == MSCPD_CONFIG_OK);
+            CHECK(config.console == (cases[i].expected == 1));
         } else {
             expect_failure(text, MSCPD_CONFIG_SCHEMA);
         }
@@ -276,6 +308,7 @@ int main(void)
 {
     test_current_config();
     test_disk_credits();
+    test_console();
     test_reserved_types();
     test_rejections();
     test_file_loading();
