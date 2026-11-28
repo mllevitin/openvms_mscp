@@ -44,7 +44,7 @@ static bool operation_valid(enum mscpd_storage_operation operation)
         || operation == MSCPD_STORAGE_JOB_WRITE
         || operation == MSCPD_STORAGE_JOB_WRITE_SYNC
         || operation == MSCPD_STORAGE_JOB_WRITE_SYNC_VERIFY
-        || operation == MSCPD_STORAGE_JOB_READ_VERIFY
+        || operation == MSCPD_STORAGE_JOB_COMPARE
         || operation == MSCPD_STORAGE_JOB_SYNC;
 }
 
@@ -140,8 +140,8 @@ static struct mscpd_storage_result process_job(const struct mscpd_storage_job *j
         return mscpd_storage_write_sync(job->storage, job->offset, job->buffer, job->length);
     case MSCPD_STORAGE_JOB_WRITE_SYNC_VERIFY:
         return mscpd_storage_write_sync_verify(job->storage, job->offset, job->buffer, job->length);
-    case MSCPD_STORAGE_JOB_READ_VERIFY:
-        return mscpd_storage_read_verify(job->storage, job->offset, job->buffer, job->length);
+    case MSCPD_STORAGE_JOB_COMPARE:
+        return mscpd_storage_compare(job->storage, job->offset, job->buffer, job->length);
     case MSCPD_STORAGE_JOB_SYNC:
         return mscpd_storage_sync(job->storage);
     default:

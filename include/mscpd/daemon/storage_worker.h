@@ -19,7 +19,7 @@ enum mscpd_storage_operation {
     MSCPD_STORAGE_JOB_WRITE_SYNC,
     MSCPD_STORAGE_JOB_SYNC,
     MSCPD_STORAGE_JOB_WRITE_SYNC_VERIFY,
-    MSCPD_STORAGE_JOB_READ_VERIFY
+    MSCPD_STORAGE_JOB_COMPARE
 };
 
 struct mscpd_storage_generation {

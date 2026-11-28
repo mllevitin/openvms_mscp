@@ -32,13 +32,11 @@ static unsigned int failures;
 } while (false)
 
 enum fault { NO_FAULT, WRITE_EIO, PARTIAL_ENOSPC, WRITE_ZERO, SYNC_EIO,
-    VERIFY_MISMATCH, VERIFY_EIO, REREAD_MISMATCH, REREAD_ONCE, REREAD_EIO,
-    LATE_MISMATCH };
+    VERIFY_MISMATCH, VERIFY_EIO };
 
 struct io_context {
     enum fault fault;
     unsigned int writes;
-    unsigned int reads;
     pthread_mutex_t mutex;
     pthread_cond_t condition;
     bool sync_entered;
@@ -61,18 +59,12 @@ static ssize_t test_pread(void *context, int fd, void *buffer, size_t length, of
 {
     struct io_context *io = context;
     ssize_t result;
-    const bool counted = io->fault == REREAD_MISMATCH || io->fault == REREAD_ONCE
-        || io->fault == REREAD_EIO || io->fault == LATE_MISMATCH;
-    const unsigned int nth = counted ? io->reads++ : 0U;
-    if (io->fault == VERIFY_EIO || (io->fault == REREAD_EIO && nth == 1U)) {
+    if (io->fault == VERIFY_EIO) {
         errno = EIO;
         return -1;
     }
     result = pread(fd, buffer, length, offset);
-    if (result > 0 && (io->fault == VERIFY_MISMATCH
-        || (io->fault == REREAD_MISMATCH && nth > 0U)
-        || (io->fault == REREAD_ONCE && nth == 1U)
-        || (io->fault == LATE_MISMATCH && nth > 0U && offset >= 4096))) {
+    if (io->fault == VERIFY_MISMATCH && result > 0) {
         ((uint8_t *)buffer)[0] ^= 1U;
     }
     return result;
@@ -440,34 +432,24 @@ static void test_verify_errors(void)
     for (size_t i = 0U; i < sizeof(buffer); ++i) {
         CHECK(buffer[i] == (i < 56U ? 0x5aU : 0xa5U));
     }
-    memset(buffer, 0, sizeof(buffer));
-    CHECK(mscpd_storage_read_verify(storage, 0U, buffer, sizeof(buffer)).status
+    /* The read-compare check: the unit against a copy of the host buffer.
+     * A difference reports where the differing chunk starts. */
+    CHECK(mscpd_storage_compare(storage, 0U, buffer, sizeof(buffer)).status
         == MSCPD_STORAGE_OK);
-    CHECK(buffer[0] == 0x5aU && buffer[sizeof(buffer) - 1U] == 0xa5U);
-    /* One differing re-read is retried; a persistent difference is not. */
-    io.fault = REREAD_ONCE;
-    io.reads = 0U;
-    CHECK(mscpd_storage_read_verify(storage, 0U, buffer, sizeof(buffer)).status
-        == MSCPD_STORAGE_OK);
-    CHECK(buffer[0] == 0x5aU && buffer[sizeof(buffer) - 1U] == 0xa5U);
-    io.fault = REREAD_MISMATCH;
-    io.reads = 0U;
-    CHECK(mscpd_storage_read_verify(storage, 0U, buffer, sizeof(buffer)).status
+    buffer[0] ^= 1U;
+    CHECK(mscpd_storage_compare(storage, 0U, buffer, sizeof(buffer)).status
         == MSCPD_STORAGE_COMPARE_FAILED);
-    io.fault = LATE_MISMATCH;
-    io.reads = 0U;
+    buffer[0] ^= 1U;
+    buffer[5000] ^= 1U;
     {
-        struct mscpd_storage_result late = mscpd_storage_read_verify(
+        struct mscpd_storage_result late = mscpd_storage_compare(
             storage, 0U, buffer, sizeof(buffer));
         CHECK(late.status == MSCPD_STORAGE_COMPARE_FAILED
             && late.bytes_transferred == 4096U);
     }
-    io.fault = REREAD_EIO;
-    io.reads = 0U;
-    CHECK(mscpd_storage_read_verify(storage, 0U, buffer, sizeof(buffer)).status
-        == MSCPD_STORAGE_IO);
+    buffer[5000] ^= 1U;
     io.fault = VERIFY_EIO;
-    CHECK(mscpd_storage_read_verify(storage, 0U, buffer, sizeof(buffer)).status
+    CHECK(mscpd_storage_compare(storage, 0U, buffer, sizeof(buffer)).status
         == MSCPD_STORAGE_IO);
     io.fault = NO_FAULT;
     CHECK(mscpd_storage_close(&storage).status == MSCPD_STORAGE_OK);

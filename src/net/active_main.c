@@ -133,6 +133,8 @@ struct active_read {
     bool transfer_started;
     bool packet_waiting;
     bool receiving;
+    /* A compare READ is fetching the host buffer back into compare_buffer. */
+    bool fetching;
     struct mscpd_mscp_request_handle request;
     uint32_t storage_channel;
     struct mscpd_scs_handle scs;
@@ -140,6 +142,7 @@ struct active_read {
     struct mscpd_transfer_handle transfer;
     uint32_t waiting_sequence;
     uint8_t *buffer;
+    uint8_t *compare_buffer;
     uint32_t length;
     struct active_peer *peer;
     struct active_unit *unit;
@@ -1803,6 +1806,10 @@ static void release_read(struct active_runtime *runtime, struct active_read *rea
         memset(read->buffer, 0, read->length);
         free(read->buffer);
     }
+    if (read->compare_buffer != NULL) {
+        memset(read->compare_buffer, 0, read->length);
+        free(read->compare_buffer);
+    }
     memset(read, 0, sizeof(*read));
 }
 
@@ -1862,7 +1869,7 @@ static bool pump_read_transfers(struct active_peer *active_peer)
 
             if (read->used && read->peer == active_peer
                 && read->transfer_started && !read->receiving
-                && !read->packet_waiting
+                && !read->fetching && !read->packet_waiting
                 && !pump_read_transfer(runtime, read)) {
                 return false;
             }
@@ -2249,17 +2256,33 @@ static void execute_mscp_action(
             runtime->failed = true;
             return;
         }
-        read = allocate_read(runtime);
-        if (read == NULL) {
-            runtime->failed = true;
-            return;
-        }
-        memset(read, 0, sizeof(*read));
-        if (!sync) {
-            read->buffer = malloc(action->byte_count);
-            if (read->buffer == NULL) {
+        read = action->type == MSCPD_MSCP_ACTION_READ_STORAGE && action->verify
+            ? read_from_request(runtime, action->request) : NULL;
+        if (read != NULL) {
+            /* A read-compare retry reads the unit into the same slot. */
+            if (read->transfer_started || read->buffer == NULL
+                || read->length != action->byte_count) {
                 runtime->failed = true;
                 return;
+            }
+            if (read->buffer_registered) {
+                (void)mscpd_transfer_buffer_unregister(active_peer->transfer,
+                    read->buffer_handle);
+                read->buffer_registered = false;
+            }
+        } else {
+            read = allocate_read(runtime);
+            if (read == NULL) {
+                runtime->failed = true;
+                return;
+            }
+            memset(read, 0, sizeof(*read));
+            if (!sync) {
+                read->buffer = malloc(action->byte_count);
+                if (read->buffer == NULL) {
+                    runtime->failed = true;
+                    return;
+                }
             }
         }
         read->used = true;
@@ -2315,7 +2338,7 @@ static void execute_mscp_action(
         job.generation.request = action->request.generation;
         job.storage = unit->storage;
         job.operation = sync ? MSCPD_STORAGE_JOB_SYNC
-            : action->verify ? MSCPD_STORAGE_JOB_READ_VERIFY : MSCPD_STORAGE_JOB_READ;
+            : MSCPD_STORAGE_JOB_READ;
         job.offset = action->storage_offset;
         job.buffer = read->buffer;
         job.length = read->length;
@@ -2394,12 +2417,13 @@ static void execute_mscp_action(
             || !mscpd_scs_session_connection_info(active_peer->scs,
                 connection, &info)
             || action->remote_connection != info.local_connection
-            || mscpd_scs_session_prepare_reply_application(active_peer->scs,
-                connection,
+            /* A compare READ sends its END only after the compare. */
+            || (!action->verify && mscpd_scs_session_prepare_reply_application(
+                active_peer->scs, connection,
                 (struct mscpd_span){action->message, action->message_size},
                 runtime->now_ms,
                 (struct mscpd_mut_span){final_message, sizeof(final_message)},
-                &final_size) != MSCPD_SCS_SESSION_OK
+                &final_size) != MSCPD_SCS_SESSION_OK)
             || mscpd_transfer_buffer_register(active_peer->transfer,
                 connection.generation, read->buffer, read->length,
                 MSCPD_TRANSFER_BUFFER_READ, &read->buffer_handle)
@@ -2416,15 +2440,108 @@ static void execute_mscp_action(
                 connection.generation, info.local_connection, response_id,
                 read->buffer_handle, 0U, action->remote_buffer_name,
                 action->remote_buffer_offset, action->byte_count,
-                (struct mscpd_span){final_message, final_size}, runtime->now_ms,
-                &read->transfer) != MSCPD_TRANSFER_OK) {
+                action->verify ? (struct mscpd_span){NULL, 0U}
+                    : (struct mscpd_span){final_message, final_size},
+                runtime->now_ms, &read->transfer) != MSCPD_TRANSFER_OK) {
             runtime->failed = true;
             return;
         }
         read->transfer_started = true;
-        if (mscpd_mscp_target_commit_read_end(runtime->mscp, read->request)
-                != MSCPD_MSCP_TARGET_OK
+        if ((!action->verify && mscpd_mscp_target_commit_read_end(runtime->mscp,
+                read->request) != MSCPD_MSCP_TARGET_OK)
             || !pump_read_transfers(active_peer)) {
+            runtime->failed = true;
+        }
+        return;
+    }
+    case MSCPD_MSCP_ACTION_COMPARE_TRANSFER: {
+        struct mscpd_scs_connection_info info;
+        struct mscpd_transfer_packet request;
+        /* Read-back IDs use 0xe; READ data uses 0x9 with the same low bits. */
+        uint32_t response_id = UINT32_C(0xe0000000)
+            | ((action->request.generation & UINT32_C(0x00ffffff)) << 4U)
+            | action->request.slot;
+
+        read = read_from_request(runtime, action->request);
+        if (read == NULL || read->unit == NULL || read->transfer_started
+            || active_peer == NULL || !connection_valid
+            || !mscpd_scs_session_connection_info(active_peer->scs,
+                connection, &info)
+            || action->remote_connection != info.local_connection
+            || action->byte_count != read->length) {
+            runtime->failed = true;
+            return;
+        }
+        /* The data buffer is done with; register the read-back buffer in
+         * its place, so a compare READ holds one engine buffer at a time. */
+        if (read->buffer_registered) {
+            if (mscpd_transfer_buffer_unregister(active_peer->transfer,
+                    read->buffer_handle) != MSCPD_TRANSFER_OK) {
+                runtime->failed = true;
+                return;
+            }
+            read->buffer_registered = false;
+        }
+        if (read->compare_buffer == NULL) {
+            read->compare_buffer = malloc(read->length);
+        }
+        if (read->compare_buffer == NULL
+            || mscpd_transfer_buffer_register(active_peer->transfer,
+                connection.generation, read->compare_buffer, read->length,
+                MSCPD_TRANSFER_BUFFER_WRITE, &read->buffer_handle)
+                != MSCPD_TRANSFER_OK) {
+            runtime->failed = true;
+            return;
+        }
+        read->buffer_registered = true;
+        if (mscpd_transfer_start_receive(active_peer->transfer,
+                connection.generation, info.local_connection, response_id,
+                read->buffer_handle, 0U, action->remote_buffer_name,
+                action->remote_buffer_offset, action->byte_count,
+                MSCPD_PPC_REQ_DAT0, runtime->now_ms, &read->transfer, &request)
+                != MSCPD_TRANSFER_OK) {
+            runtime->failed = true;
+            return;
+        }
+        read->transfer_started = true;
+        read->fetching = true;
+        (void)printf("time_ms=%" PRIu64 " layer=mscp peer=%zu action=compare_fetch"
+            " request=%" PRIu32 "/%" PRIu32 " bytes=%" PRIu32 "\n",
+            runtime->now_ms, active_peer->index, action->request.slot,
+            action->request.generation, action->byte_count);
+        if (!send_transfer_ppc(active_peer,
+                (struct mscpd_span){request.bytes, request.size}, true,
+                &read->waiting_sequence)) {
+            runtime->failed = true;
+            return;
+        }
+        read->packet_waiting = true;
+        return;
+    }
+    case MSCPD_MSCP_ACTION_COMPARE_STORAGE: {
+        struct mscpd_storage_job job;
+
+        read = read_from_request(runtime, action->request);
+        if (read == NULL || read->unit == NULL || read->compare_buffer == NULL
+            || read->transfer_started || active_peer == NULL
+            || action->byte_count != read->length) {
+            runtime->failed = true;
+            return;
+        }
+        memset(&job, 0, sizeof(job));
+        job.local_id = read_local_id(runtime, read);
+        read->storage_channel = active_peer->vc_generation;
+        job.generation.channel = read->storage_channel;
+        job.generation.virtual_circuit = read->storage_channel;
+        job.generation.connection = read->scs.generation;
+        job.generation.request = action->request.generation;
+        job.storage = read->unit->storage;
+        job.operation = MSCPD_STORAGE_JOB_COMPARE;
+        job.offset = action->storage_offset;
+        job.buffer = read->compare_buffer;
+        job.length = read->length;
+        if (mscpd_storage_worker_submit(read->unit->worker, &job)
+                != MSCPD_STORAGE_WORKER_OK) {
             runtime->failed = true;
         }
         return;
@@ -2731,13 +2848,28 @@ static void finish_transfer(
     struct mscpd_mscp_request_handle request = read->request;
     struct mscpd_mscp_request_info info;
 
+    bool fetched = read->fetching;
+
     read->transfer_started = false;
     read->packet_waiting = false;
+    read->fetching = false;
     if (active_peer == NULL) {
         runtime->failed = true;
         return;
     }
-    if (read->receiving && read->buffer_registered && success) {
+    if (fetched) {
+        (void)printf("time_ms=%" PRIu64 " layer=mscp peer=%zu action=compare_fetched"
+            " request=%" PRIu32 "/%" PRIu32 " success=%d\n", runtime->now_ms,
+            active_peer->index, request.slot, request.generation, success ? 1 : 0);
+        if (read->buffer_registered) {
+            if (mscpd_transfer_buffer_unregister(active_peer->transfer,
+                read->buffer_handle) != MSCPD_TRANSFER_OK) {
+                runtime->failed = true;
+                return;
+            }
+            read->buffer_registered = false;
+        }
+    } else if (read->receiving && read->buffer_registered && success) {
         if (mscpd_transfer_buffer_unregister(active_peer->transfer,
             read->buffer_handle)
             != MSCPD_TRANSFER_OK) {
@@ -2749,7 +2881,8 @@ static void finish_transfer(
     if (mscpd_mscp_target_transfer_complete(runtime->mscp, request, success,
         process_mscp_action, runtime) != MSCPD_MSCP_TARGET_OK) {
         runtime->failed = true;
-    } else if (success && read->used && !read->receiving) {
+    } else if (success && read->used && !read->receiving
+        && (fetched || read->compare_buffer == NULL)) {
         ++active_peer->mscp_reads_completed;
     }
     /* After RET_DAT_LP, WRITE moves to the worker and still owns its buffer. */
@@ -2807,7 +2940,7 @@ static void process_transfer_ack(struct active_peer *active_peer, uint32_t seque
             continue;
         }
         read->packet_waiting = false;
-        if (read->receiving) {
+        if (read->receiving || read->fetching) {
             /* ACK confirms REQ_DAT but does not complete receive processing. */
             if (!pump_all_transfers(active_peer)) {
                 runtime->failed = true;
@@ -3488,7 +3621,8 @@ static bool receive_connection_generation(
         const struct active_read *read = &runtime->reads[index];
         struct mscpd_scs_connection_info info;
 
-        if (!read->used || read->peer != active_peer || !read->receiving
+        if (!read->used || read->peer != active_peer
+            || (!read->receiving && !read->fetching)
             || !read->transfer_started) {
             continue;
         }
@@ -3594,7 +3728,7 @@ static void process_ppc(struct active_peer *active_peer, struct mscpd_span bytes
             struct active_read *read = read_from_transfer(active_peer,
                 completion.transfer);
 
-            if (read != NULL && read->receiving) {
+            if (read != NULL && (read->receiving || read->fetching)) {
                 finish_transfer(runtime, read,
                     completion.status == MSCPD_TRANSFER_COMPLETE
                         && completion.transferred == read->length);
