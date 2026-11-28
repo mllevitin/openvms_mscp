@@ -37,7 +37,6 @@ struct mscpd_packet {
     size_t bpf_size;
     size_t bpf_used;
     size_t bpf_offset;
-    bool multicast_joined;
     char interface_name[IFNAMSIZ];
 #endif
     enum mscpd_packet_mode mode;
@@ -218,14 +217,15 @@ static bool interface_link_address(
     return found;
 }
 
-static void multicast_request(struct ifreq *request, const struct mscpd_packet *packet)
+static uint32_t address_high(const uint8_t address[MSCPD_PACKET_ADDRESS_SIZE])
 {
-    memset(request, 0, sizeof(*request));
-    memcpy(request->ifr_name, packet->interface_name, sizeof(request->ifr_name));
-    request->ifr_addr.sa_family = AF_UNSPEC;
-    request->ifr_addr.sa_len = (uint8_t)sizeof(request->ifr_addr);
-    memcpy(request->ifr_addr.sa_data, packet->multicast_address,
-        MSCPD_PACKET_ADDRESS_SIZE);
+    return ((uint32_t)address[0] << 24) | ((uint32_t)address[1] << 16)
+        | ((uint32_t)address[2] << 8) | (uint32_t)address[3];
+}
+
+static uint32_t address_low(const uint8_t address[MSCPD_PACKET_ADDRESS_SIZE])
+{
+    return ((uint32_t)address[4] << 8) | (uint32_t)address[5];
 }
 #endif
 
@@ -327,20 +327,10 @@ enum mscpd_packet_status mscpd_packet_open(
     }
 #elif defined(__NetBSD__)
     {
-        struct bpf_insn filter[] = {
-            BPF_STMT(BPF_LD + BPF_H + BPF_ABS, 12),
-            BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, MSCPD_NISCA_ETHERTYPE, 0, 1),
-            BPF_STMT(BPF_RET + BPF_K, (u_int)-1),
-            BPF_STMT(BPF_RET + BPF_K, 0),
-        };
-        struct bpf_program program = {
-            (u_int)(sizeof(filter) / sizeof(filter[0])), filter
-        };
         struct ifreq request;
         u_int buffer_bytes = config->receive_buffer_bytes;
         u_int enable = 1U;
         u_int disable = 0U;
-        int membership_socket;
 
         memcpy(packet->interface_name, config->interface_name,
             strlen(config->interface_name) + 1U);
@@ -362,6 +352,25 @@ enum mscpd_packet_status mscpd_packet_open(
                 }
             }
         }
+        /* NISCA frames sent to this station or to the cluster group. The
+         * interface is promiscuous, so the destination is checked here. */
+        struct bpf_insn filter[] = {
+            BPF_STMT(BPF_LD + BPF_H + BPF_ABS, 12),
+            BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, MSCPD_NISCA_ETHERTYPE, 0, 8),
+            BPF_STMT(BPF_LD + BPF_W + BPF_ABS, 0),
+            BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, address_high(packet->local_address), 0, 2),
+            BPF_STMT(BPF_LD + BPF_H + BPF_ABS, 4),
+            BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, address_low(packet->local_address), 3, 4),
+            BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, address_high(packet->multicast_address), 0, 3),
+            BPF_STMT(BPF_LD + BPF_H + BPF_ABS, 4),
+            BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, address_low(packet->multicast_address), 0, 1),
+            BPF_STMT(BPF_RET + BPF_K, (u_int)-1),
+            BPF_STMT(BPF_RET + BPF_K, 0),
+        };
+        struct bpf_program program = {
+            (u_int)(sizeof(filter) / sizeof(filter[0])), filter
+        };
+
         packet->descriptor = open("/dev/bpf", O_RDWR | O_NONBLOCK | O_CLOEXEC);
         if (packet->descriptor < 0) {
             return close_with_errno(packet, errno, MSCPD_PACKET_SYSTEM_ERROR);
@@ -386,21 +395,13 @@ enum mscpd_packet_status mscpd_packet_open(
             || ioctl(packet->descriptor, BIOCSETF, &program) != 0) {
             return close_with_errno(packet, errno, MSCPD_PACKET_SYSTEM_ERROR);
         }
-        /* The interface multicast list is not tied to this socket, so
-         * mscpd_packet_close() removes the address again. */
-        membership_socket = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-        if (membership_socket < 0) {
+        /* SIOCADDMULTI would add an interface-wide reference that a killed
+         * process never removes. Promiscuous mode on the BPF descriptor is
+         * released by the kernel when the descriptor closes, however the
+         * process ends. */
+        if (ioctl(packet->descriptor, BIOCPROMISC, NULL) != 0) {
             return close_with_errno(packet, errno, MSCPD_PACKET_SYSTEM_ERROR);
         }
-        multicast_request(&request, packet);
-        if (ioctl(membership_socket, SIOCADDMULTI, &request) != 0) {
-            int saved_errno = errno;
-
-            (void)close(membership_socket);
-            return close_with_errno(packet, saved_errno, MSCPD_PACKET_SYSTEM_ERROR);
-        }
-        (void)close(membership_socket);
-        packet->multicast_joined = true;
     }
 #else
     free(packet);
@@ -416,17 +417,6 @@ void mscpd_packet_close(struct mscpd_packet *packet)
         return;
     }
 #ifdef __NetBSD__
-    if (packet->multicast_joined) {
-        int membership_socket = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-
-        if (membership_socket >= 0) {
-            struct ifreq request;
-
-            multicast_request(&request, packet);
-            (void)ioctl(membership_socket, SIOCDELMULTI, &request);
-            (void)close(membership_socket);
-        }
-    }
     free(packet->bpf_buffer);
 #endif
     if (packet->descriptor >= 0) {
