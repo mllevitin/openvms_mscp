@@ -276,7 +276,8 @@ static size_t encode_control(
     struct mscpd_wire_error error;
 
     memset(&control, 0, sizeof(control));
-    control.common.length = type == MSCPD_SCS_ACCP_RSP ? 18U : 14U;
+    control.common.length = type == MSCPD_SCS_ACCP_RSP
+        || type == MSCPD_SCS_DISC_REQ ? 18U : 14U;
     control.common.ppd_type = 4U;
     control.common.type = type;
     control.common.destination_connection = destination;
@@ -1020,7 +1021,8 @@ static bool hold_unit1_write(
     return false;
 }
 
-enum group_test { SINGLE, MIXED_DISK, GROUP_OK, BUSY_DISK, SYNC_ERROR, WRITE_ERROR, DETACH_DURING_SYNC };
+enum group_test { SINGLE, MIXED_DISK, GROUP_OK, BUSY_DISK, SYNC_ERROR, WRITE_ERROR, DETACH_DURING_SYNC,
+    DISCONNECT_DURING_SYNC };
 
 struct group_io {
     enum group_test mode;
@@ -1103,6 +1105,15 @@ static void exercise_group(struct active_runtime *runtime, struct group_io *io,
             CHECK(detach_mscp_host(&runtime->peers[0]));
             ++runtime->peers[0].vc_generation;
             CHECK(attach_mscp_host(&runtime->peers[0]));
+        } else if (io->mode == DISCONNECT_DURING_SYNC) {
+            /* The host closes while its writes are in the worker. Its END
+             * replies must be dropped, not sent on the closing connection. */
+            uint8_t control[MSCPD_SCS_CONTROL_MAX_SIZE];
+            size_t size = encode_control(control, MSCPD_SCS_DISC_REQ, 0U, 0U,
+                connections[0]->local_connection, connections[0]->remote_connection);
+            receive_scs(&runtime->peers[0], control, size);
+            acknowledge_all_transmitted(&runtime->peers[0]);
+            captured_count = 0U;
         }
         CHECK(write(io->proceed[1], &byte, 1U) == 1);
     }
@@ -1121,7 +1132,8 @@ static void exercise_group(struct active_runtime *runtime, struct group_io *io,
     unsigned expected_syncs = io->mode == BUSY_DISK ? 2U : 1U;
     CHECK(io->syncs == (io->mode == WRITE_ERROR ? 0U : expected_syncs));
     bool success = io->mode != WRITE_ERROR && io->mode != SYNC_ERROR;
-    unsigned next = io->mode == DETACH_DURING_SYNC ? 1U : 0U;
+    bool one_host = io->mode == DETACH_DURING_SYNC || io->mode == DISCONNECT_DURING_SYNC;
+    unsigned next = one_host ? 1U : 0U;
     for (size_t i = 0; i < captured_count; ++i) {
         struct mscpd_scs_message scs;
         struct mscpd_mscp_message end;
@@ -1134,9 +1146,9 @@ static void exercise_group(struct active_runtime *runtime, struct group_io *io,
         CHECK(scs.destination_connection == connections[next % 2U]->remote_connection);
         CHECK(end.header.modifier_status == (success ? 0U : 11U));
         CHECK(end.transfer.byte_count == (success ? sizeof(block) : 0U));
-        next += io->mode == DETACH_DURING_SYNC ? 2U : 1U;
+        next += one_host ? 2U : 1U;
     }
-    CHECK(next == (io->mode == DETACH_DURING_SYNC ? count + 1U : count));
+    CHECK(next == (one_host ? count + 1U : count));
     for (unsigned i = 0; i < count; ++i) {
         CHECK(pread(image, block, sizeof(block), (off_t)i * (off_t)sizeof(block)) == (ssize_t)sizeof(block));
         uint8_t expected = io->mode == WRITE_ERROR && i >= 5U ? 0U : (uint8_t)(i + 1U);
@@ -1145,6 +1157,27 @@ static void exercise_group(struct active_runtime *runtime, struct group_io *io,
         CHECK(memcmp(block, expected_block, sizeof(block)) == 0);
     }
     CHECK(mscpd_mscp_target_host_online(runtime->mscp, runtime->peers[1].mscp_host) == success);
+    if (io->mode == DISCONNECT_DURING_SYNC) {
+        uint8_t control[MSCPD_SCS_CONTROL_MAX_SIZE];
+        struct mscpd_scs_connection_info closing;
+        struct mscpd_mscp_message end;
+        size_t size;
+
+        /* The handshake finishes after the worker is done, and the other
+         * host's disk service carries on. */
+        CHECK(mscpd_scs_session_connection_info(runtime->peers[0].scs,
+            runtime->peers[0].current_mscp_connection, &closing)
+            && closing.state == MSCPD_SCS_CONNECTION_DISCONNECT_MATCH);
+        size = encode_control(control, MSCPD_SCS_DISC_RSP, 0U, 0U,
+            connections[0]->local_connection, connections[0]->remote_connection);
+        receive_scs(&runtime->peers[0], control, size);
+        CHECK(!mscpd_scs_session_connection_info(runtime->peers[0].scs,
+            runtime->peers[0].current_mscp_connection, &closing));
+        CHECK(!runtime->failed && runtime->peers[0].mscp_host_attached);
+        acknowledge_all_transmitted(&runtime->peers[1]);
+        end = send_mscp_command(&runtime->peers[1], 200U, UINT16_C(0x4001), 0x03U);
+        CHECK(end.is_end && end.header.modifier_status == 0U);
+    }
 }
 
 /* Each connection has eight credits. The burst fills both grants on one disk. */
@@ -2496,6 +2529,7 @@ int main(void)
     test_active_multipeer(WRITE_ERROR);
     test_active_multipeer(SYNC_ERROR);
     test_active_multipeer(DETACH_DURING_SYNC);
+    test_active_multipeer(DISCONNECT_DURING_SYNC);
     test_scs_timeout_isolates_peer();
     (void)printf("active multipeer checks=%u failures=%u sent=%zu\n",
         checks, failures, captured_count);

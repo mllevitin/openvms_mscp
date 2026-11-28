@@ -25,6 +25,8 @@ struct connection {
     uint64_t deadline_ms;
     uint8_t local_process[16];
     uint8_t remote_process[16];
+    /* DISCONNECTED was emitted when the host asked to close. */
+    bool disconnect_emitted;
 };
 
 struct mscpd_scs_session {
@@ -318,8 +320,10 @@ static void invalidate_connection(
     if (!connection->used) {
         return;
     }
-    emit(connection, slot, MSCPD_SCS_ACTION_DISCONNECTED, status,
-        (struct mscpd_span){NULL, 0U}, action, context);
+    if (!connection->disconnect_emitted) {
+        emit(connection, slot, MSCPD_SCS_ACTION_DISCONNECTED, status,
+            (struct mscpd_span){NULL, 0U}, action, context);
+    }
     connection->used = false;
     connection->state = MSCPD_SCS_CONNECTION_FREE;
     ++connection->generation;
@@ -887,6 +891,12 @@ static enum mscpd_scs_session_status receive_control(
             connection->state = MSCPD_SCS_CONNECTION_DISCONNECT_MATCH;
             connection->deadline_ms = deadline_after(session->last_now_ms,
                 session->config.handshake_timeout_ms);
+            /* The service stops using the connection now, so replies still
+             * owed are retired; SCS finishes the handshake on its own. */
+            connection->disconnect_emitted = true;
+            emit(connection, slot, MSCPD_SCS_ACTION_DISCONNECTED,
+                MSCPD_SCS_SESSION_OK, (struct mscpd_span){NULL, 0U},
+                action, context);
         } else if (connection->state == MSCPD_SCS_CONNECTION_DISCONNECT_SENT) {
             connection->state = MSCPD_SCS_CONNECTION_DISCONNECT_MATCH;
         } else {
