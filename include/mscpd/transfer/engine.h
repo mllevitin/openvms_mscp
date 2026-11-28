@@ -13,7 +13,8 @@
 
 #define MSCPD_TRANSFER_SINGLE_SERVICE_SLOTS 8U
 /* Runtime capacity for 16 disk commands and 8 tape commands on one peer. */
-#define MSCPD_TRANSFER_HARD_MAX 24U
+/* Per peer: every disk and tape command, plus one console transfer. */
+#define MSCPD_TRANSFER_HARD_MAX 25U
 #define MSCPD_TRANSFER_BUFFER_HARD_MAX MSCPD_TRANSFER_HARD_MAX
 #define MSCPD_TRANSFER_BYTES_HARD_MAX (UINT32_C(1024) * UINT32_C(1024))
 #define MSCPD_TRANSFER_TOTAL_BYTES_HARD_MAX (MSCPD_TRANSFER_BUFFER_HARD_MAX * MSCPD_TRANSFER_BYTES_HARD_MAX)

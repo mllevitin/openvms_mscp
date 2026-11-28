@@ -544,7 +544,9 @@ static bool run_dup_action(
         return false;
     }
     dup->buffer_registered = true;
-    response_id = UINT32_C(0xa0000000)
+    /* Disk and tape use the 0x9-0xc prefixes; the engine keys IDs by
+     * connection generation only, which another connection can share. */
+    response_id = UINT32_C(0xd0000000)
         | (++dup->transfers & UINT32_C(0x00ffffff));
     if (action->type == MSCPD_DUP_ACTION_SEND_TO_HOST) {
         uint8_t final_message[MSCPD_SCS_WIRE_HARD_MAX];
@@ -4312,11 +4314,13 @@ static struct mscpd_transfer_config active_transfer_config(const struct active_o
 {
     struct mscpd_transfer_config config = mscpd_transfer_target_ro_config();
     if (options->mscp_enabled) {
-        /* Each peer can occupy all disk slots plus the configured tape service. */
-        const uint8_t slots = MSCPD_MSCP_TARGET_MAX_COMMANDS
-            + (options->tmscp_enabled ? MSCPD_TMSCP_TARGET_MAX_COMMANDS : 0U);
+        /* Each peer can occupy all disk slots plus the configured tape
+         * service, and the console runs one transfer at a time beside them. */
+        const uint8_t slots = (uint8_t)(MSCPD_MSCP_TARGET_MAX_COMMANDS
+            + (options->tmscp_enabled ? MSCPD_TMSCP_TARGET_MAX_COMMANDS : 0U)
+            + (options->console_enabled ? 1U : 0U));
         _Static_assert(MSCPD_MSCP_TARGET_MAX_COMMANDS + MSCPD_TMSCP_TARGET_MAX_COMMANDS
-            <= MSCPD_TRANSFER_HARD_MAX, "mixed service transfers must fit");
+            + 1U <= MSCPD_TRANSFER_HARD_MAX, "mixed service transfers must fit");
         config.maximum_transfers = slots;
         config.maximum_buffers = slots;
         config.maximum_total_buffer_bytes = slots * config.maximum_transfer_bytes;
