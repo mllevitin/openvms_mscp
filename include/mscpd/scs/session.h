@@ -78,6 +78,9 @@ enum mscpd_scs_action_type {
     MSCPD_SCS_ACTION_SEND = 0,
     MSCPD_SCS_ACTION_APPLICATION,
     MSCPD_SCS_ACTION_CONNECTED,
+    /* Once per connection: it carries no more application messages. When
+     * the host asks to close, this comes with its DISCONNECT_REQ, and the
+     * session finishes the handshake and frees the slot later by itself. */
     MSCPD_SCS_ACTION_DISCONNECTED,
     MSCPD_SCS_ACTION_DIRECTORY_PRESENT,
     MSCPD_SCS_ACTION_CLOSE_CHANNEL

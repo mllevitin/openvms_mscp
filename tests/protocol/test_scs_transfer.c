@@ -397,7 +397,8 @@ static void test_scs_peer_disconnect(void)
     CHECK(control.common.destination_connection == info.remote_connection);
     CHECK(mscpd_scs_session_connection_info(session, handle, &info));
     CHECK(info.state == MSCPD_SCS_CONNECTION_DISCONNECT_MATCH);
-    CHECK(log.counts[MSCPD_SCS_ACTION_DISCONNECTED] == 0U);
+    /* The service hears of the close at once, and only once. */
+    CHECK(log.counts[MSCPD_SCS_ACTION_DISCONNECTED] == 1U);
 
     size = encode_control(bytes, MSCPD_SCS_DISC_RSP, 0U, 0U, 0U,
         info.local_connection, info.remote_connection);
@@ -525,6 +526,7 @@ static void test_scs_disconnect_timeouts(void)
             102U + config.handshake_timeout_ms, record_scs, &log)
             == MSCPD_SCS_SESSION_PROTOCOL);
         CHECK(log.counts[MSCPD_SCS_ACTION_CLOSE_CHANNEL] == 1U);
+        CHECK(log.counts[MSCPD_SCS_ACTION_DISCONNECTED] == 1U);
         mscpd_scs_session_destroy(session);
     }
 }
