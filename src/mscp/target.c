@@ -33,6 +33,7 @@
 #define MSCP_ST_AVLBL UINT16_C(4)
 #define MSCP_ST_WRTPR UINT16_C(6)
 #define MSCP_ST_COMP UINT16_C(7)
+#define MSCP_ST_HSTBF UINT16_C(9)
 #define MSCP_ST_DRIVE UINT16_C(11)
 
 #define MSCP_MD_NXUNT UINT16_C(0x0001)
@@ -67,6 +68,11 @@ struct request {
     bool abort_requested;
     bool end_committed;
     uint32_t abort_command_reference;
+    /* READ with the compare modifier (MSCP 4.15): after the data reaches
+     * the host, fetch the host buffer and compare it with a fresh read of
+     * the unit; retry the whole transfer once on a difference. */
+    enum { COMPARE_NONE = 0, COMPARE_FETCH, COMPARE_CHECK } compare_phase;
+    bool compare_retried;
 };
 
 struct host_state {
@@ -945,7 +951,7 @@ enum mscpd_mscp_target_status mscpd_mscp_target_host_detach(
 
 static bool modifier_supported(uint8_t opcode, uint16_t modifier)
 {
-    if ((opcode == MSCP_OP_WRITE || opcode == MSCP_OP_ERASE)
+    if ((opcode == MSCP_OP_READ || opcode == MSCP_OP_WRITE || opcode == MSCP_OP_ERASE)
         && (modifier & (uint16_t)~(MSCP_MD_COMP | MSCP_MD_CLSEX)) == 0U) {
         return true;
     }
@@ -1256,6 +1262,7 @@ static enum mscpd_mscp_target_status handle_transfer(
     emitted.remote_buffer_offset = request->remote_buffer_offset;
     emitted.remote_buffer_name = request->remote_buffer_name;
     emitted.remote_connection = request->remote_connection;
+    emitted.verify = !write && request->verify;
     emit(write ? MSCPD_MSCP_ACTION_WRITE_TRANSFER : MSCPD_MSCP_ACTION_READ_STORAGE,
         &emitted, action, context);
     return MSCPD_MSCP_TARGET_OK;
@@ -1642,6 +1649,45 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
     route.context = context;
     action = emit_routed_action;
     context = &route;
+    if (request->compare_phase == COMPARE_CHECK
+        && (result->status == MSCPD_STORAGE_OK
+            || result->status == MSCPD_STORAGE_COMPARE_FAILED)) {
+        if (request->detached) {
+            release_request(target, request);
+        } else if (request->abort_requested) {
+            finish_abort(target, request, action, context);
+        } else if (result->status == MSCPD_STORAGE_OK
+            && result->bytes_transferred == request->chunk_bytes) {
+            read_end(request, &emitted);
+            emitted.request = handle;
+            emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
+            release_request(target, request);
+        } else if (!request->compare_retried) {
+            /* A difference means the transfer failed: send it again. */
+            request->compare_retried = true;
+            request->compare_phase = COMPARE_NONE;
+            --request->progress;
+            memset(&emitted, 0, sizeof(emitted));
+            emitted.request = handle;
+            emitted.unit = request->unit;
+            emitted.storage_offset = (uint64_t)request->logical_block
+                * MSCPD_STORAGE_BLOCK_SIZE;
+            emitted.byte_count = request->byte_count;
+            emitted.remote_buffer_offset = request->remote_buffer_offset;
+            emitted.remote_buffer_name = request->remote_buffer_name;
+            emitted.remote_connection = request->remote_connection;
+            emitted.verify = true;
+            emit(MSCPD_MSCP_ACTION_READ_STORAGE, &emitted, action, context);
+        } else {
+            /* A compare error fails this command, not the unit. */
+            basic_end(&emitted, request->command_reference, request->unit,
+                request->opcode, MSCP_ST_COMP, transfer_end_size(request->opcode));
+            emitted.request = handle;
+            emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
+            release_request(target, request);
+        }
+        return MSCPD_MSCP_TARGET_OK;
+    }
     if (result->status == MSCPD_STORAGE_MEDIA_CHANGED
         || (unit->config.writable && (result->status == MSCPD_STORAGE_IO
             || result->status == MSCPD_STORAGE_NO_SPACE
@@ -1718,6 +1764,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
     emitted.remote_buffer_offset = request->remote_buffer_offset;
     emitted.remote_buffer_name = request->remote_buffer_name;
     emitted.remote_connection = request->remote_connection;
+    /* A compare READ sends its END only after the compare. */
+    emitted.verify = request->verify;
     emit(MSCPD_MSCP_ACTION_READ_TRANSFER, &emitted, action, context);
     return MSCPD_MSCP_TARGET_OK;
 }
@@ -1767,10 +1815,40 @@ enum mscpd_mscp_target_status mscpd_mscp_target_transfer_complete(
     context = &route;
     if (request->abort_requested) {
         finish_abort(target, request, action, context);
+    } else if (!transferred && request->compare_phase == COMPARE_FETCH) {
+        /* The host buffer could not be read back: fail this command only. */
+        struct mscpd_mscp_action emitted;
+
+        basic_end(&emitted, request->command_reference, request->unit,
+            request->opcode, MSCP_ST_HSTBF, transfer_end_size(request->opcode));
+        emitted.request = handle;
+        emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
+        release_request(target, request);
     } else if (!transferred) {
         release_request(target, request);
         clear_all_online(target);
         emit(MSCPD_MSCP_ACTION_FATAL, NULL, action, context);
+    } else if (request->opcode == MSCP_OP_READ && request->verify) {
+        struct mscpd_mscp_action emitted;
+
+        memset(&emitted, 0, sizeof(emitted));
+        emitted.request = handle;
+        emitted.unit = request->unit;
+        emitted.byte_count = request->byte_count;
+        emitted.storage_offset = (uint64_t)request->logical_block
+            * MSCPD_STORAGE_BLOCK_SIZE;
+        emitted.remote_buffer_offset = request->remote_buffer_offset;
+        emitted.remote_buffer_name = request->remote_buffer_name;
+        emitted.remote_connection = request->remote_connection;
+        --request->progress;
+        if (request->compare_phase == COMPARE_NONE) {
+            request->compare_phase = COMPARE_FETCH;
+            emit(MSCPD_MSCP_ACTION_COMPARE_TRANSFER, &emitted, action, context);
+        } else {
+            request->compare_phase = COMPARE_CHECK;
+            request->state = MSCPD_MSCP_REQUEST_STORAGE;
+            emit(MSCPD_MSCP_ACTION_COMPARE_STORAGE, &emitted, action, context);
+        }
     } else if (request->opcode == MSCP_OP_WRITE) {
         struct mscpd_mscp_action emitted;
 

@@ -214,7 +214,7 @@ def main() -> int:
                     continue
                 for client, _ in SCENARIOS[trial.scenario]:
                     stream = streams[(trial.label, client)]
-                    allowed = {0} if stream.operation == "READ" else {2, 4}
+                    allowed = {0, 5} if stream.operation == "READ" else {2, 4}
                     if stream.peer == peer and operation in allowed:
                         stream.completions.append((time_ms, byte_count, request, operation))
                         if status != "ok":

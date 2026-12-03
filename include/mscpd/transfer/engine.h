@@ -114,6 +114,8 @@ enum mscpd_transfer_status mscpd_transfer_buffer_unregister(
     struct mscpd_transfer_engine *engine,
     struct mscpd_transfer_buffer_handle handle
 );
+/* final_message rides on the last SNT_DATWM_LP packet. An empty one sends
+ * plain SNT_DAT packets, for a READ whose END must wait (read-compare). */
 enum mscpd_transfer_status mscpd_transfer_start_send_with_message(
     struct mscpd_transfer_engine *engine,
     uint32_t connection_generation,
