@@ -16,7 +16,9 @@
 enum mscpd_ppd_type {
     MSCPD_PPD_START = 0,
     MSCPD_PPD_STACK = 1,
-    MSCPD_PPD_ACK = 2
+    MSCPD_PPD_ACK = 2,
+    MSCPD_PPD_SCS_DG = 3,
+    MSCPD_PPD_SCS_MSG = 4
 };
 
 enum mscpd_scs_type {

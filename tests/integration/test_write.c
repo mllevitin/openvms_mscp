@@ -459,7 +459,7 @@ static void test_verify_errors(void)
         CHECK(buffer[i] == (i < 56U ? 0x5aU : 0xa5U));
     }
     /* The read-compare check: the unit against a copy of the host buffer.
-     * A difference reports where the differing chunk starts. */
+     * A difference reports the first differing byte. */
     CHECK(mscpd_storage_compare(storage, 0U, buffer, sizeof(buffer)).status
         == MSCPD_STORAGE_OK);
     buffer[0] ^= 1U;
@@ -471,7 +471,7 @@ static void test_verify_errors(void)
         struct mscpd_storage_result late = mscpd_storage_compare(
             storage, 0U, buffer, sizeof(buffer));
         CHECK(late.status == MSCPD_STORAGE_COMPARE_FAILED
-            && late.bytes_transferred == 4096U);
+            && late.bytes_transferred == 5000U);
     }
     buffer[5000] ^= 1U;
     io.fault = VERIFY_EIO;

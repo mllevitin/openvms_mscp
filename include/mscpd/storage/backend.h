@@ -168,8 +168,8 @@ struct mscpd_storage_result mscpd_storage_write_sync_verify(
     const uint8_t *buffer,
     uint32_t length
 );
-/* Read the range and compare it with buffer. The read-compare of a READ
- * with MD_COMP passes the copy of the host buffer it fetched back. */
+/* Compare a fresh unit read with the supplied bytes. On COMPARE_FAILED,
+ * bytes_transferred is the offset of the first differing byte in the range. */
 struct mscpd_storage_result mscpd_storage_compare(
     struct mscpd_storage *storage,
     uint64_t offset,

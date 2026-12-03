@@ -1066,6 +1066,58 @@ static void check_compare_end(struct action_log *log, uint32_t reference, uint16
     CHECK(end.transfer.byte_count == (status == 0U ? 512U : 0U));
 }
 
+/* The 28-bit disk header must never wrap a large disk address into another
+ * block or the reserved header-code bits. No disk image is needed here. */
+static void test_error_log_lbn_boundary(void)
+{
+    const uint8_t id[6] = {1U};
+    struct mscpd_mscp_target_config config = mscpd_mscp_target_ro_config(id, 1U, UINT32_C(0xfffffffe));
+    struct mscpd_mscp_target *target = NULL;
+    struct action_log log = {0};
+    uint8_t cmd[36];
+    CHECK(mscpd_mscp_target_create(&config, &target) == MSCPD_MSCP_TARGET_OK);
+    attach_test_host(target);
+    command(cmd, 1U, 0U, 4U, 0U);
+    cmd[14] = 0x10U;
+    CHECK(receive_target(target, (struct mscpd_span){cmd, sizeof(cmd)}, record_action, &log) == MSCPD_MSCP_TARGET_OK);
+    command(cmd, 2U, 0x4001U, 9U, 0U);
+    CHECK(receive_target(target, (struct mscpd_span){cmd, sizeof(cmd)}, record_action, &log) == MSCPD_MSCP_TARGET_OK);
+    for (unsigned i = 0U; i < 2U; ++i) {
+        uint32_t start = UINT32_C(0x0ffffffe) + i;
+        struct mscpd_storage_result ok = {MSCPD_STORAGE_OK, 1024U, 0};
+        struct mscpd_storage_result mismatch = {MSCPD_STORAGE_COMPARE_FAILED, 1000U, 0};
+        log.count = 0U;
+        command(cmd, 3U + i, 0x4001U, 0x21U, 0x4000U);
+        set_transfer(cmd, 1024U, 0U, 1U, 2U, start);
+        CHECK(receive_target(target, (struct mscpd_span){cmd, sizeof(cmd)}, record_action, &log) == MSCPD_MSCP_TARGET_OK);
+        struct mscpd_mscp_request_handle request = log.actions[0].request;
+        for (unsigned attempt = 0U; attempt < 2U; ++attempt) {
+            CHECK(mscpd_mscp_target_storage_complete(target, request, &ok, record_action, &log) == MSCPD_MSCP_TARGET_OK);
+            CHECK(mscpd_mscp_target_transfer_complete(target, request, true, record_action, &log) == MSCPD_MSCP_TARGET_OK);
+            CHECK(mscpd_mscp_target_transfer_complete(target, request, true, record_action, &log) == MSCPD_MSCP_TARGET_OK);
+            log.count = 0U;
+            CHECK(mscpd_mscp_target_storage_complete(target, request, &mismatch, record_action, &log) == MSCPD_MSCP_TARGET_OK);
+            CHECK(log.count == 2U && log.actions[0].type == MSCPD_MSCP_ACTION_SEND_ERROR_LOG);
+            uint8_t bytes[MSCPD_MSCP_TARGET_MESSAGE_MAX];
+            size_t size = 0U;
+            CHECK(mscpd_mscp_encode_compare_log(&log.actions[0].compare_log, false,
+                (struct mscpd_mut_span){bytes, sizeof(bytes)}, &size, NULL) == MSCPD_WIRE_OK);
+            struct mscpd_span dg = {bytes, size};
+            uint32_t lbn;
+            if (i == 0U) {
+                CHECK(dg.size == 44U && dg.data[8] == 2U);
+                CHECK(mscpd_wire_read_le32(dg, 40U, &lbn) == MSCPD_WIRE_OK && lbn == start + 1U);
+            } else {
+                uint16_t unit;
+                CHECK(dg.size == 28U && dg.data[8] == 0U && dg.data[4] == 0U && dg.data[5] == 0U);
+                CHECK(mscpd_wire_read_le16(dg, 22U, &unit) == MSCPD_WIRE_OK && unit == 0x4001U);
+                CHECK(mscpd_wire_read_le32(dg, 24U, &lbn) == MSCPD_WIRE_OK && lbn == start + 1U);
+            }
+        }
+    }
+    mscpd_mscp_target_destroy(target);
+}
+
 static void check_compare_read(struct mscpd_mscp_target *target, struct action_log *log)
 {
     const struct mscpd_storage_result mismatch = {MSCPD_STORAGE_COMPARE_FAILED, 0U, 0};
@@ -1584,6 +1636,7 @@ int main(void)
     test_writable_bounds();
     test_group_order_and_abort();
     test_compare_write_barrier();
+    test_error_log_lbn_boundary();
     test_compare_write_host_error(false);
     test_compare_write_host_error(true);
     test_compare_read();

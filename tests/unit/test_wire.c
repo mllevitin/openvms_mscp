@@ -672,6 +672,45 @@ static void test_abi_and_ranges(void)
     CHECK(mscpd_storage_range_valid(UINT64_MAX, UINT64_MAX, 0U));
 }
 
+static void test_compare_error_datagram(void)
+{
+    static const uint8_t expected[] = {
+        0x78,0x56,0x34,0x12, 0x05,0x40,0xff,0xff, 0x02,0x41,0x07,0x00,
+        0x08,0x07,0x06,0x05,0x04,0x03,0x02,0x01, 0x01,0x05,0x00,0x05,
+        0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88, 0x01,0x00,0x00,0x01,
+        0xef,0xcd,0xab,0x89, 0xff,0xff,0xff,0x0f
+    };
+    struct mscpd_mscp_compare_log log = {
+        .command_reference = UINT32_C(0x12345678), .unit = 0x4005U, .sequence = UINT16_MAX,
+        .controller_id = UINT64_C(0x0102030405060708), .controller_software = 1U, .controller_hardware = 5U,
+        .unit_id = UINT64_C(0x8877665544332211), .multiunit = 0x0500U, .unit_software = 1U,
+        .volume_serial = UINT32_C(0x89abcdef), .lbn = UINT32_C(0x0fffffff), .attempt = 1U, .continuing = true
+    };
+    uint8_t bytes[MSCPD_SCS_HEADER_SIZE + sizeof(expected) + 2U];
+    size_t written = 0U;
+    memset(bytes, 0xaa, sizeof(bytes));
+    CHECK(mscpd_mscp_encode_compare_log(&log, true,
+        (struct mscpd_mut_span){bytes + 1U, sizeof(expected) - 1U}, &written, NULL) == MSCPD_WIRE_NO_SPACE);
+    CHECK(bytes[1] == 0xaaU && written == 0U);
+    CHECK(mscpd_mscp_encode_compare_log(&log, true, (struct mscpd_mut_span){bytes + 1U, sizeof(expected)},
+        &written, NULL) == MSCPD_WIRE_OK);
+    CHECK(written == sizeof(expected) && memcmp(bytes + 1U, expected, sizeof(expected)) == 0);
+    CHECK(bytes[0] == 0xaaU && bytes[written + 1U] == 0xaaU);
+
+    struct mscpd_scs_message dg = {.ppd_type = 3U, .type = 11U, .length = 14U + sizeof(expected)};
+    struct mscpd_scs_message decoded;
+    struct mscpd_mut_span packet = {bytes + 1U, MSCPD_SCS_HEADER_SIZE + sizeof(expected)};
+    struct mscpd_span body = {expected, sizeof(expected)};
+    CHECK(mscpd_scs_encode_message(&dg, body, packet, NULL) == MSCPD_WIRE_OK);
+    CHECK(mscpd_scs_decode_message((struct mscpd_span){packet.data, packet.size}, &decoded, NULL) == MSCPD_WIRE_OK);
+    CHECK(decoded.body.size == sizeof(expected) && memcmp(decoded.body.data, expected, sizeof(expected)) == 0);
+    dg.ppd_type = 4U;
+    CHECK(mscpd_scs_encode_message(&dg, body, packet, NULL) == MSCPD_WIRE_UNSUPPORTED);
+    packet.data[2] = 4U;
+    CHECK(mscpd_scs_decode_message((struct mscpd_span){packet.data, packet.size}, &decoded, NULL)
+        == MSCPD_WIRE_UNSUPPORTED);
+}
+
 int main(void)
 {
     test_primitives();
@@ -680,6 +719,7 @@ int main(void)
     test_pure_ack_ignores_inactive_sequence_compatibility();
     test_ppd();
     test_mscp();
+    test_compare_error_datagram();
     test_mscp_unit_characteristics();
     test_block_lp();
     test_abi_and_ranges();
