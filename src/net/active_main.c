@@ -3668,6 +3668,15 @@ static bool receive_connection_generation(
     return found;
 }
 
+static void ignore_application_packet(struct active_peer *peer, uint8_t opcode)
+{
+    ++peer->application_packets_ignored;
+    (void)opcode;
+    FRAME_TRACE("time_ms=%" PRIu64
+        " layer=ppd action=hold_without_sysap ppc=%s\n",
+        peer->runtime->now_ms, mscpd_ppc_opcode_name(opcode));
+}
+
 static void process_ppc(struct active_peer *active_peer, struct mscpd_span bytes)
 {
     struct active_runtime *runtime = active_peer->runtime;
@@ -3708,20 +3717,27 @@ static void process_ppc(struct active_peer *active_peer, struct mscpd_span bytes
         }
         return;
     }
-    if ((runtime->options.mscp_writable || runtime->options.tmscp_writable)
-        && (ppc.opcode == MSCPD_PPC_RET_DAT || ppc.opcode == MSCPD_PPC_RET_DAT_LP)) {
+    if (ppc.opcode == MSCPD_PPC_RET_DAT || ppc.opcode == MSCPD_PPC_RET_DAT_LP) {
         struct mscpd_transfer_completion completion;
+        enum mscpd_transfer_status status = MSCPD_TRANSFER_BAD_STATE;
         uint32_t connection_generation;
-        bool duplicate;
+        bool duplicate = false;
 
-        if (!active_peer->ppd_opened
-            || !receive_connection_generation(active_peer, ppc.payload,
-                &connection_generation)
-            || mscpd_transfer_receive_segment(active_peer->transfer,
-                connection_generation, ppc.opcode,
-                ppc.payload, runtime->now_ms, &duplicate, &completion)
-                != MSCPD_TRANSFER_OK) {
-            request_peer_channel_close(active_peer);
+        if (active_peer->ppd_opened && receive_connection_generation(active_peer,
+                ppc.payload, &connection_generation)) {
+            status = mscpd_transfer_receive_segment(active_peer->transfer,
+                connection_generation, ppc.opcode, ppc.payload, runtime->now_ms,
+                &duplicate, &completion);
+        }
+        if (status != MSCPD_TRANSFER_OK) {
+            /* A read-only controller can request host data for a compare read.
+             * Keep ignoring unsolicited returns when no receive matches. */
+            if (status == MSCPD_TRANSFER_BAD_STATE && !runtime->options.mscp_writable
+                && !runtime->options.tmscp_writable) {
+                ignore_application_packet(active_peer, ppc.opcode);
+            } else {
+                request_peer_channel_close(active_peer);
+            }
             return;
         }
         if (ppc.opcode == MSCPD_PPC_RET_DAT_LP && !duplicate) {
@@ -3751,10 +3767,7 @@ static void process_ppc(struct active_peer *active_peer, struct mscpd_span bytes
         return;
     }
     if (ppc.opcode != MSCPD_PPC_SNT_DG) {
-        ++active_peer->application_packets_ignored;
-        FRAME_TRACE("time_ms=%" PRIu64
-            " layer=ppd action=hold_without_sysap ppc=%s\n",
-            runtime->now_ms, mscpd_ppc_opcode_name(ppc.opcode));
+        ignore_application_packet(active_peer, ppc.opcode);
         return;
     }
     if (ppc.payload.size == 4U) {
