@@ -4460,10 +4460,9 @@ static bool initialise_transport(
 static struct mscpd_transfer_config active_transfer_config(const struct active_options *options)
 {
     struct mscpd_transfer_config config = mscpd_transfer_target_ro_config();
-    if (options->mscp_enabled) {
-        /* Each peer can occupy all disk slots plus the configured tape
-         * service, and the console runs one transfer at a time beside them. */
-        const uint8_t slots = (uint8_t)(MSCPD_MSCP_TARGET_MAX_COMMANDS
+    if (options->mscp_enabled || options->tmscp_enabled) {
+        /* Reserve the advertised storage windows and one transfer for DUP. */
+        const uint8_t slots = (uint8_t)((options->mscp_enabled ? MSCPD_MSCP_TARGET_MAX_COMMANDS : 0U)
             + (options->tmscp_enabled ? MSCPD_TMSCP_TARGET_MAX_COMMANDS : 0U)
             + (options->console_enabled ? 1U : 0U));
         _Static_assert(MSCPD_MSCP_TARGET_MAX_COMMANDS + MSCPD_TMSCP_TARGET_MAX_COMMANDS

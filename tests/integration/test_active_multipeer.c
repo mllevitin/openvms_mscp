@@ -2220,7 +2220,7 @@ static void test_tmscp_only_accepts_scs_sequence(void)
     destroy_peer_protocols(&runtime);
 }
 
-static void test_shared_transfer_capacity(void)
+static void check_transfer_capacity(bool disk, bool tape, bool console, unsigned slots)
 {
     struct active_options options = {0};
     struct mscpd_transfer_config config;
@@ -2231,30 +2231,27 @@ static void test_shared_transfer_capacity(void)
     struct mscpd_transfer_packet packet;
     struct mscpd_transfer_buffer_handle extra;
     uint8_t *data;
-    const size_t slots = MSCPD_MSCP_TARGET_MAX_COMMANDS + MSCPD_TMSCP_TARGET_MAX_COMMANDS;
 
-    options.mscp_enabled = true;
-    config = active_transfer_config(&options);
-    CHECK(config.maximum_transfers == MSCPD_MSCP_TARGET_MAX_COMMANDS);
-    options.tmscp_enabled = true;
+    options.mscp_enabled = disk;
+    options.tmscp_enabled = tape;
+    options.console_enabled = console;
     config = active_transfer_config(&options);
     CHECK(config.maximum_transfers == slots && config.maximum_buffers == slots);
-    /* The console's one transfer fits beside full disk and tape windows. */
-    options.console_enabled = true;
-    config = active_transfer_config(&options);
-    CHECK(config.maximum_transfers == slots + 1U
-        && config.maximum_transfers == MSCPD_TRANSFER_HARD_MAX);
+    if (config.maximum_transfers != slots || config.maximum_buffers != slots) {
+        return;
+    }
     CHECK(mscpd_transfer_engine_create(&config, &engine) == MSCPD_TRANSFER_OK);
-    mscpd_transfer_engine_destroy(engine);
-    engine = NULL;
-    options.console_enabled = false;
-    config = active_transfer_config(&options);
-    CHECK(mscpd_transfer_engine_create(&config, &engine) == MSCPD_TRANSFER_OK);
+    if (engine == NULL) {
+        return;
+    }
     data = calloc(slots, config.maximum_transfer_bytes);
     CHECK(data != NULL);
     if (data != NULL) {
         for (uint32_t i = 0U; i < slots; ++i) {
-            uint32_t connection = i < MSCPD_MSCP_TARGET_MAX_COMMANDS ? 1U : 2U;
+            uint32_t connection = disk && i < MSCPD_MSCP_TARGET_MAX_COMMANDS ? 1U : 2U;
+            if (console && i == slots - 1U) {
+                connection = 3U;
+            }
             CHECK(mscpd_transfer_buffer_register(engine, connection,
                 data + (size_t)i * config.maximum_transfer_bytes, config.maximum_transfer_bytes,
                 MSCPD_TRANSFER_BUFFER_WRITE, &buffers[i]) == MSCPD_TRANSFER_OK);
@@ -2272,6 +2269,19 @@ static void test_shared_transfer_capacity(void)
         free(data);
     }
     mscpd_transfer_engine_destroy(engine);
+}
+
+static void test_shared_transfer_capacity(void)
+{
+    const unsigned disk = MSCPD_MSCP_TARGET_MAX_COMMANDS;
+    const unsigned tape = MSCPD_TMSCP_TARGET_MAX_COMMANDS;
+
+    check_transfer_capacity(true, false, false, disk);
+    check_transfer_capacity(true, false, true, disk + 1U);
+    check_transfer_capacity(false, true, false, tape);
+    check_transfer_capacity(false, true, true, tape + 1U);
+    check_transfer_capacity(true, true, false, disk + tape);
+    check_transfer_capacity(true, true, true, disk + tape + 1U);
 }
 
 static void test_mixed_disk_tape_receive_routing(void)

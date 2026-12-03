@@ -39,6 +39,9 @@ controller:
   # Initial SCS credits per MSCP disk connection (2..128, default 8).
   mscp_credits: 8
 
+  # Enable the read-only HSC console via SET HOST/HSC (default false).
+  console: false
+
 # List of 1..8 devices. Each service/unit pair must be unique. The packaged
 # service reaches explicit block-device paths through normal Linux group
 # permissions; it does not scan /dev or select a device automatically.
