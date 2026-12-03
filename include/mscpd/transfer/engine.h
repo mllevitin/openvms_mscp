@@ -13,7 +13,8 @@
 
 #define MSCPD_TRANSFER_SINGLE_SERVICE_SLOTS 8U
 /* Runtime capacity for 16 disk commands and 8 tape commands on one peer. */
-#define MSCPD_TRANSFER_HARD_MAX 24U
+/* Per peer: every disk and tape command, plus one console transfer. */
+#define MSCPD_TRANSFER_HARD_MAX 25U
 #define MSCPD_TRANSFER_BUFFER_HARD_MAX MSCPD_TRANSFER_HARD_MAX
 #define MSCPD_TRANSFER_BYTES_HARD_MAX (UINT32_C(1024) * UINT32_C(1024))
 #define MSCPD_TRANSFER_TOTAL_BYTES_HARD_MAX (MSCPD_TRANSFER_BUFFER_HARD_MAX * MSCPD_TRANSFER_BYTES_HARD_MAX)
@@ -113,6 +114,8 @@ enum mscpd_transfer_status mscpd_transfer_buffer_unregister(
     struct mscpd_transfer_engine *engine,
     struct mscpd_transfer_buffer_handle handle
 );
+/* final_message rides on the last SNT_DATWM_LP packet. An empty one sends
+ * plain SNT_DAT packets, for a READ whose END must wait (read-compare). */
 enum mscpd_transfer_status mscpd_transfer_start_send_with_message(
     struct mscpd_transfer_engine *engine,
     uint32_t connection_generation,

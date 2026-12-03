@@ -36,7 +36,8 @@ enum controller_field {
     CONTROLLER_PROFILE = 1U << 0,
     CONTROLLER_NODE = 1U << 1,
     CONTROLLER_CLASS = 1U << 2,
-    CONTROLLER_CREDITS = 1U << 3
+    CONTROLLER_CREDITS = 1U << 3,
+    CONTROLLER_CONSOLE = 1U << 4
 };
 
 enum device_field {
@@ -476,6 +477,13 @@ static bool parse_controller(
                 goto invalid;
             }
             config->mscp_credits = (uint16_t)number;
+        } else if (strcmp(key, "console") == 0) {
+            if (!set_unique(&fields, CONTROLLER_CONSOLE)
+                || !(scalar_equals(value, "true")
+                    || scalar_equals(value, "false"))) {
+                goto invalid;
+            }
+            config->console = scalar_equals(value, "true");
         } else {
             set_error(error, MSCPD_CONFIG_SCHEMA, 0U,
                 "unknown controller field '%s'", key);

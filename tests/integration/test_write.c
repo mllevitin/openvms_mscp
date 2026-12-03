@@ -432,6 +432,26 @@ static void test_verify_errors(void)
     for (size_t i = 0U; i < sizeof(buffer); ++i) {
         CHECK(buffer[i] == (i < 56U ? 0x5aU : 0xa5U));
     }
+    /* The read-compare check: the unit against a copy of the host buffer.
+     * A difference reports where the differing chunk starts. */
+    CHECK(mscpd_storage_compare(storage, 0U, buffer, sizeof(buffer)).status
+        == MSCPD_STORAGE_OK);
+    buffer[0] ^= 1U;
+    CHECK(mscpd_storage_compare(storage, 0U, buffer, sizeof(buffer)).status
+        == MSCPD_STORAGE_COMPARE_FAILED);
+    buffer[0] ^= 1U;
+    buffer[5000] ^= 1U;
+    {
+        struct mscpd_storage_result late = mscpd_storage_compare(
+            storage, 0U, buffer, sizeof(buffer));
+        CHECK(late.status == MSCPD_STORAGE_COMPARE_FAILED
+            && late.bytes_transferred == 4096U);
+    }
+    buffer[5000] ^= 1U;
+    io.fault = VERIFY_EIO;
+    CHECK(mscpd_storage_compare(storage, 0U, buffer, sizeof(buffer)).status
+        == MSCPD_STORAGE_IO);
+    io.fault = NO_FAULT;
     CHECK(mscpd_storage_close(&storage).status == MSCPD_STORAGE_OK);
     CHECK(pthread_cond_destroy(&io.condition) == 0);
     CHECK(pthread_mutex_destroy(&io.mutex) == 0);

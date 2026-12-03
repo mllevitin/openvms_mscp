@@ -281,6 +281,8 @@ static void test_scs_disk_credit_and_stale_connection(void)
     CHECK(info.state == MSCPD_SCS_CONNECTION_OPEN);
     CHECK(info.service == MSCPD_SCS_SERVICE_MSCP_DISK);
     CHECK(info.send_credit == 10U && info.peer_credit_available == 8U);
+    CHECK(memcmp(info.remote_process, "VMS$DISK_CL_DRVR", 16U) == 0);
+    CHECK(memcmp(info.local_process, config.disk.process, 16U) == 0);
 
     /*
      * CREDIT_REQ with zero CREDIT is valid: the peer still expects the paired
@@ -350,6 +352,185 @@ static void test_scs_disk_credit_and_stale_connection(void)
         (struct mscpd_span){payload, sizeof(payload)}, 126U, record_scs, &log)
         == MSCPD_SCS_SESSION_BAD_STATE);
     mscpd_scs_session_destroy(session);
+}
+
+/* SCA 6.3: when the peer disconnects first, answer DISCONNECT_RSP, send our
+ * own DISCONNECT_REQ, and close only on the peer's DISCONNECT_RSP. */
+static void test_scs_peer_disconnect(void)
+{
+    const uint8_t system_id[6] = {0xaaU, 0U, 4U, 0U, 0x99U, 4U};
+    const uint8_t connect_data[4] = {'V', '5', '.', '0'};
+    struct mscpd_scs_session_config config = mscpd_scs_target_ro_config(system_id);
+    struct mscpd_scs_session *session = NULL;
+    struct action_log log;
+    struct mscpd_scs_handle handle;
+    struct mscpd_scs_connection_info info;
+    struct mscpd_scs_control control;
+    struct mscpd_wire_error error;
+    uint8_t bytes[MSCPD_SCS_WIRE_HARD_MAX];
+    size_t sent_before;
+    size_t size;
+
+    memset(&log, 0, sizeof(log));
+    CHECK(mscpd_scs_session_create(&config, &session) == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_channel_open(session, 7U, 100U)
+        == MSCPD_SCS_SESSION_OK);
+    handle = open_service(session, &config, config.disk.process,
+        connect_data, sizeof(connect_data), UINT32_C(0xf3000006), 10U, 2U,
+        101U, &log);
+    CHECK(mscpd_scs_session_connection_info(session, handle, &info));
+
+    sent_before = log.sent_count;
+    size = encode_control(bytes, MSCPD_SCS_DISC_REQ, 0U, 0U, 0U,
+        info.local_connection, info.remote_connection);
+    CHECK(mscpd_scs_session_receive(session, 7U,
+        (struct mscpd_span){bytes, size}, 102U, record_scs, &log)
+        == MSCPD_SCS_SESSION_OK);
+    CHECK(log.sent_count == sent_before + 2U);
+    CHECK(mscpd_scs_decode_control(
+        (struct mscpd_span){log.sent[sent_before], log.sent_size[sent_before]},
+        &control, &error) == MSCPD_WIRE_OK);
+    CHECK(control.common.type == MSCPD_SCS_DISC_RSP);
+    CHECK(mscpd_scs_decode_control(
+        (struct mscpd_span){log.sent[sent_before + 1U],
+            log.sent_size[sent_before + 1U]}, &control, &error)
+        == MSCPD_WIRE_OK);
+    CHECK(control.common.type == MSCPD_SCS_DISC_REQ);
+    CHECK(control.common.destination_connection == info.remote_connection);
+    CHECK(mscpd_scs_session_connection_info(session, handle, &info));
+    CHECK(info.state == MSCPD_SCS_CONNECTION_DISCONNECT_MATCH);
+    /* The service hears of the close at once, and only once. */
+    CHECK(log.counts[MSCPD_SCS_ACTION_DISCONNECTED] == 1U);
+
+    size = encode_control(bytes, MSCPD_SCS_DISC_RSP, 0U, 0U, 0U,
+        info.local_connection, info.remote_connection);
+    CHECK(mscpd_scs_session_receive(session, 7U,
+        (struct mscpd_span){bytes, size}, 103U, record_scs, &log)
+        == MSCPD_SCS_SESSION_OK);
+    CHECK(!mscpd_scs_session_connection_info(session, handle, &info));
+    CHECK(log.counts[MSCPD_SCS_ACTION_DISCONNECTED] == 1U);
+    mscpd_scs_session_destroy(session);
+}
+
+/* After this side sends DISCONNECT_REQ, messages the peer sent earlier are
+ * still in transit; they are dropped, not treated as protocol errors. */
+static void test_scs_messages_during_disconnect(void)
+{
+    const uint8_t system_id[6] = {0xaaU, 0U, 4U, 0U, 0x99U, 4U};
+    const uint8_t connect_data[4] = {'V', '5', '.', '0'};
+    const uint8_t payload[4] = {1U, 2U, 3U, 4U};
+    struct mscpd_scs_session_config config = mscpd_scs_target_ro_config(system_id);
+    struct mscpd_scs_session *session = NULL;
+    struct action_log log;
+    struct mscpd_scs_handle handle;
+    struct mscpd_scs_connection_info info;
+    uint8_t bytes[MSCPD_SCS_WIRE_HARD_MAX];
+    size_t applications;
+    size_t size;
+
+    memset(&log, 0, sizeof(log));
+    CHECK(mscpd_scs_session_create(&config, &session) == MSCPD_SCS_SESSION_OK);
+    if (session == NULL) {
+        return;
+    }
+    CHECK(mscpd_scs_session_channel_open(session, 7U, 100U)
+        == MSCPD_SCS_SESSION_OK);
+    handle = open_service(session, &config, config.disk.process,
+        connect_data, sizeof(connect_data), UINT32_C(0xf3000006), 10U, 2U,
+        101U, &log);
+    CHECK(mscpd_scs_session_connection_info(session, handle, &info));
+    CHECK(mscpd_scs_session_disconnect(session, handle, 0U, 102U,
+        record_scs, &log) == MSCPD_SCS_SESSION_OK);
+    applications = log.counts[MSCPD_SCS_ACTION_APPLICATION];
+
+    size = encode_application(bytes, sizeof(bytes), info.local_connection,
+        info.remote_connection, 0U, payload, sizeof(payload));
+    CHECK(mscpd_scs_session_receive(session, 7U,
+        (struct mscpd_span){bytes, size}, 103U, record_scs, &log)
+        == MSCPD_SCS_SESSION_OK);
+    size = encode_control(bytes, MSCPD_SCS_DISC_RSP, 0U, 0U, 0U,
+        info.local_connection, info.remote_connection);
+    CHECK(mscpd_scs_session_receive(session, 7U,
+        (struct mscpd_span){bytes, size}, 104U, record_scs, &log)
+        == MSCPD_SCS_SESSION_OK);
+    size = encode_application(bytes, sizeof(bytes), info.local_connection,
+        info.remote_connection, 0U, payload, sizeof(payload));
+    CHECK(mscpd_scs_session_receive(session, 7U,
+        (struct mscpd_span){bytes, size}, 105U, record_scs, &log)
+        == MSCPD_SCS_SESSION_OK);
+    CHECK(log.counts[MSCPD_SCS_ACTION_APPLICATION] == applications);
+    CHECK(log.counts[MSCPD_SCS_ACTION_CLOSE_CHANNEL] == 0U);
+
+    size = encode_control(bytes, MSCPD_SCS_DISC_REQ, 0U, 0U, 0U,
+        info.local_connection, info.remote_connection);
+    CHECK(mscpd_scs_session_receive(session, 7U,
+        (struct mscpd_span){bytes, size}, 106U, record_scs, &log)
+        == MSCPD_SCS_SESSION_OK);
+    CHECK(!mscpd_scs_session_connection_info(session, handle, &info));
+    CHECK(log.counts[MSCPD_SCS_ACTION_DISCONNECTED] == 1U);
+    mscpd_scs_session_destroy(session);
+}
+
+/* A peer that stops answering mid-disconnect cannot hold a slot: both new
+ * states time out like DISCONNECT_SENT and close the channel. */
+static void test_scs_disconnect_timeouts(void)
+{
+    const uint8_t system_id[6] = {0xaaU, 0U, 4U, 0U, 0x99U, 4U};
+    const uint8_t connect_data[4] = {'V', '5', '.', '0'};
+    struct mscpd_scs_session_config config = mscpd_scs_target_ro_config(system_id);
+    struct mscpd_scs_session *session = NULL;
+    struct action_log log;
+    struct mscpd_scs_handle handle;
+    struct mscpd_scs_connection_info info;
+    uint8_t bytes[MSCPD_SCS_WIRE_HARD_MAX];
+    size_t size;
+    unsigned int pass;
+
+    for (pass = 0U; pass < 2U; ++pass) {
+        memset(&log, 0, sizeof(log));
+        session = NULL;
+        CHECK(mscpd_scs_session_create(&config, &session)
+            == MSCPD_SCS_SESSION_OK);
+        if (session == NULL) {
+            return;
+        }
+        CHECK(mscpd_scs_session_channel_open(session, 7U, 100U)
+            == MSCPD_SCS_SESSION_OK);
+        handle = open_service(session, &config, config.disk.process,
+            connect_data, sizeof(connect_data), UINT32_C(0xf3000006), 10U, 2U,
+            101U, &log);
+        CHECK(mscpd_scs_session_connection_info(session, handle, &info));
+        if (pass == 0U) {
+            /* The peer disconnects and never answers our DISCONNECT_REQ. */
+            size = encode_control(bytes, MSCPD_SCS_DISC_REQ, 0U, 0U, 0U,
+                info.local_connection, info.remote_connection);
+            CHECK(mscpd_scs_session_receive(session, 7U,
+                (struct mscpd_span){bytes, size}, 102U, record_scs, &log)
+                == MSCPD_SCS_SESSION_OK);
+            CHECK(mscpd_scs_session_connection_info(session, handle, &info));
+            CHECK(info.state == MSCPD_SCS_CONNECTION_DISCONNECT_MATCH);
+        } else {
+            /* We disconnect; the peer answers but never sends its own. */
+            CHECK(mscpd_scs_session_disconnect(session, handle, 0U, 102U,
+                record_scs, &log) == MSCPD_SCS_SESSION_OK);
+            size = encode_control(bytes, MSCPD_SCS_DISC_RSP, 0U, 0U, 0U,
+                info.local_connection, info.remote_connection);
+            CHECK(mscpd_scs_session_receive(session, 7U,
+                (struct mscpd_span){bytes, size}, 103U, record_scs, &log)
+                == MSCPD_SCS_SESSION_OK);
+            CHECK(mscpd_scs_session_connection_info(session, handle, &info));
+            CHECK(info.state == MSCPD_SCS_CONNECTION_DISCONNECT_ACK);
+        }
+        CHECK(mscpd_scs_session_tick(session, 7U,
+            102U + config.handshake_timeout_ms - 1U, record_scs, &log)
+            == MSCPD_SCS_SESSION_OK);
+        CHECK(mscpd_scs_session_tick(session, 7U,
+            102U + config.handshake_timeout_ms, record_scs, &log)
+            == MSCPD_SCS_SESSION_PROTOCOL);
+        CHECK(log.counts[MSCPD_SCS_ACTION_CLOSE_CHANNEL] == 1U);
+        CHECK(log.counts[MSCPD_SCS_ACTION_DISCONNECTED] == 1U);
+        mscpd_scs_session_destroy(session);
+    }
 }
 
 static void test_scs_tape_listener(void)
@@ -422,6 +603,67 @@ static void test_scs_tape_listener(void)
         CHECK(response.status == MSCPD_SCS_STNOMAT);
         mscpd_scs_session_destroy(session);
     }
+}
+
+static void test_scs_dup_listener(void)
+{
+    const uint8_t system_id[6] = {1U, 2U, 3U, 4U, 5U, 6U};
+    const uint8_t dup_process[16] = {
+        'M', 'S', 'C', 'P', '$', 'D', 'U', 'P', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '
+    };
+    struct mscpd_scs_session_config config =
+        mscpd_scs_target_ro_config(system_id);
+    struct mscpd_scs_session *session = NULL;
+    struct action_log log;
+    struct mscpd_scs_handle handle;
+    struct mscpd_scs_connection_info info;
+    struct mscpd_scs_control response;
+    struct mscpd_wire_error error;
+    uint8_t bytes[MSCPD_SCS_CONNECT_SIZE];
+    size_t size;
+
+    /* Off by default: a DUP connect finds no listener. */
+    CHECK(!config.dup_enabled);
+    CHECK(mscpd_scs_session_create(&config, &session)
+        == MSCPD_SCS_SESSION_OK);
+    if (session != NULL) {
+        memset(&log, 0, sizeof(log));
+        CHECK(mscpd_scs_session_channel_open(session, 7U, 0U)
+            == MSCPD_SCS_SESSION_OK);
+        size = encode_connect_request(bytes, dup_process,
+            UINT32_C(0xf4000001), 20U, 3U, NULL, 0U);
+        CHECK(mscpd_scs_session_receive(session, 7U,
+            (struct mscpd_span){bytes, size}, 1U, record_scs, &log)
+            == MSCPD_SCS_SESSION_OK);
+        CHECK(log.sent_count == 1U);
+        CHECK(mscpd_scs_decode_control(
+            (struct mscpd_span){log.sent[0], log.sent_size[0]},
+            &response, &error) == MSCPD_WIRE_OK);
+        CHECK(response.status == MSCPD_SCS_STNOMAT);
+        mscpd_scs_session_destroy(session);
+        session = NULL;
+    }
+
+    /* Enabled: the connection opens with the credits VMS offers. */
+    CHECK(mscpd_scs_session_config_enable_dup(&config));
+    CHECK(config.dup_enabled && config.disk_enabled);
+    CHECK(memcmp(config.dup.process, dup_process, 16U) == 0);
+    CHECK(mscpd_scs_session_config_valid(&config));
+    CHECK(mscpd_scs_session_create(&config, &session)
+        == MSCPD_SCS_SESSION_OK);
+    if (session == NULL) {
+        return;
+    }
+    memset(&log, 0, sizeof(log));
+    CHECK(mscpd_scs_session_channel_open(session, 7U, 0U)
+        == MSCPD_SCS_SESSION_OK);
+    handle = open_service(session, &config, dup_process, NULL, 0U,
+        UINT32_C(0xf4000002), 20U, 3U, 1U, &log);
+    CHECK(mscpd_scs_session_connection_info(session, handle, &info));
+    CHECK(info.service == MSCPD_SCS_SERVICE_DUP);
+    CHECK(info.state == MSCPD_SCS_CONNECTION_OPEN);
+    CHECK(info.send_credit == 20U && info.peer_credit_available == 4U);
+    mscpd_scs_session_destroy(session);
 }
 
 static void test_scs_directory_reject_and_timeout(void)
@@ -529,6 +771,20 @@ static void test_scs_directory_reject_and_timeout(void)
     CHECK(mscpd_scs_session_receive(session, 7U,
         (struct mscpd_span){bytes, size}, 7U, record_scs, &log)
         == MSCPD_SCS_SESSION_OK);
+    /* SCA 6.3: the connection stays until the peer's SYSAP disconnects too. */
+    CHECK(mscpd_scs_session_connection_info(session, handle, &info));
+    CHECK(info.state == MSCPD_SCS_CONNECTION_DISCONNECT_ACK);
+    sent_before = log.sent_count;
+    size = encode_control(bytes, MSCPD_SCS_DISC_REQ, 0U, 0U, 0U,
+        info.local_connection, info.remote_connection);
+    CHECK(mscpd_scs_session_receive(session, 7U,
+        (struct mscpd_span){bytes, size}, 8U, record_scs, &log)
+        == MSCPD_SCS_SESSION_OK);
+    CHECK(log.sent_count == sent_before + 1U);
+    CHECK(mscpd_scs_decode_control(
+        (struct mscpd_span){log.sent[sent_before], log.sent_size[sent_before]},
+        &control, &error) == MSCPD_WIRE_OK);
+    CHECK(control.common.type == MSCPD_SCS_DISC_RSP);
     CHECK(!mscpd_scs_session_connection_info(session, handle, &info));
     mscpd_scs_session_destroy(session);
 
@@ -1393,7 +1649,11 @@ int main(void)
 {
     test_control_codecs();
     test_scs_disk_credit_and_stale_connection();
+    test_scs_peer_disconnect();
+    test_scs_disconnect_timeouts();
+    test_scs_messages_during_disconnect();
     test_scs_tape_listener();
+    test_scs_dup_listener();
     test_scs_directory_reject_and_timeout();
     test_scs_clock_monotonicity_and_saturation();
     test_scs_reply_application();

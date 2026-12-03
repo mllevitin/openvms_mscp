@@ -110,6 +110,11 @@ target_link_libraries(mscpd_scs PUBLIC mscpd_wire)
 mscpd_set_warnings(mscpd_scs)
 mscpd_set_sanitizers(mscpd_scs)
 
+add_library(mscpd_dup STATIC src/dup/console.c src/dup/server.c)
+target_include_directories(mscpd_dup PUBLIC include)
+mscpd_set_warnings(mscpd_dup)
+mscpd_set_sanitizers(mscpd_dup)
+
 add_library(mscpd_transfer STATIC src/transfer/engine.c)
 target_include_directories(mscpd_transfer PUBLIC include)
 target_link_libraries(mscpd_transfer PUBLIC mscpd_wire)
@@ -183,6 +188,7 @@ target_link_libraries(mscpd-nisca-active PRIVATE
   mscpd_config
   mscpd_nisca
   mscpd_scs
+  mscpd_dup
   mscpd_net
   mscpd_wire
   mscpd_mscp
@@ -197,7 +203,7 @@ mscpd_set_sanitizers(mscpd-nisca-active)
 
 if(MSCPD_BUILD_LAB_RUNTIME)
   add_executable(mscpd-nisca-active-lab src/net/active_main.c tests/lab/packet_fault.c tests/lab/storage_fault.c tests/lab/receive_fault.c)
-  target_link_libraries(mscpd-nisca-active-lab PRIVATE mscpd_config mscpd_nisca mscpd_scs
+  target_link_libraries(mscpd-nisca-active-lab PRIVATE mscpd_config mscpd_nisca mscpd_scs mscpd_dup
     mscpd_net mscpd_wire mscpd_mscp mscpd_tmscp mscpd_transfer mscpd_daemon mscpd_storage mscpd_tape Threads::Threads)
   target_link_options(mscpd-nisca-active-lab PRIVATE
     "-Wl,--wrap=mscpd_packet_send"
@@ -280,6 +286,18 @@ if(BUILD_TESTING)
   mscpd_set_warnings(mscpd-tmscp-target-tests)
   mscpd_set_sanitizers(mscpd-tmscp-target-tests)
   add_test(NAME tmscp-target COMMAND mscpd-tmscp-target-tests)
+
+  add_executable(mscpd-dup-console-tests tests/unit/test_dup_console.c)
+  target_link_libraries(mscpd-dup-console-tests PRIVATE mscpd_dup)
+  mscpd_set_warnings(mscpd-dup-console-tests)
+  mscpd_set_sanitizers(mscpd-dup-console-tests)
+  add_test(NAME dup-console COMMAND mscpd-dup-console-tests)
+
+  add_executable(mscpd-dup-server-tests tests/protocol/test_dup_server.c)
+  target_link_libraries(mscpd-dup-server-tests PRIVATE mscpd_dup)
+  mscpd_set_warnings(mscpd-dup-server-tests)
+  mscpd_set_sanitizers(mscpd-dup-server-tests)
+  add_test(NAME dup-server COMMAND mscpd-dup-server-tests)
 
   add_executable(mscpd-shutdown-tests tests/unit/test_shutdown.c)
   target_link_libraries(mscpd-shutdown-tests PRIVATE mscpd_daemon)
@@ -412,7 +430,7 @@ if(BUILD_TESTING)
     tests/integration/test_active_multipeer.c
   )
   target_link_libraries(mscpd-active-multipeer-tests PRIVATE
-    mscpd_config mscpd_nisca mscpd_scs mscpd_net mscpd_wire mscpd_mscp
+    mscpd_config mscpd_nisca mscpd_scs mscpd_dup mscpd_net mscpd_wire mscpd_mscp
     mscpd_tmscp mscpd_transfer mscpd_daemon mscpd_storage mscpd_tape Threads::Threads)
   target_link_options(mscpd-active-multipeer-tests PRIVATE
     "-Wl,--wrap=mscpd_packet_send"

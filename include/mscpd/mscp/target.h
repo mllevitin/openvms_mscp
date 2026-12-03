@@ -48,7 +48,13 @@ enum mscpd_mscp_action_type {
     MSCPD_MSCP_ACTION_SYNC_STORAGE,
     MSCPD_MSCP_ACTION_ERASE_STORAGE,
     MSCPD_MSCP_ACTION_WRITE_GROUP,
-    MSCPD_MSCP_ACTION_RELEASE_WRITE
+    MSCPD_MSCP_ACTION_RELEASE_WRITE,
+    /* READ with the compare modifier, after its data reached the host:
+     * fetch the host buffer back into a separate buffer. */
+    MSCPD_MSCP_ACTION_COMPARE_TRANSFER,
+    /* Then read the unit again and compare it with that buffer; the result
+     * comes back through mscpd_mscp_target_storage_complete(). */
+    MSCPD_MSCP_ACTION_COMPARE_STORAGE
 };
 
 struct mscpd_mscp_request_handle {
@@ -202,6 +208,13 @@ size_t mscpd_mscp_target_outstanding(const struct mscpd_mscp_target *target);
 bool mscpd_mscp_target_host_online(
     const struct mscpd_mscp_target *target,
     struct mscpd_mscp_host_handle host
+);
+/* Copy one unit's configuration, addressed by its wire unit number
+ * (MSCPD_MSCP_SLUN | unit); false if there is no such unit. */
+bool mscpd_mscp_target_unit_config(
+    const struct mscpd_mscp_target *target,
+    uint16_t wire_unit,
+    struct mscpd_mscp_unit_config *result
 );
 bool mscpd_mscp_target_host_unit_online(
     const struct mscpd_mscp_target *target,

@@ -175,6 +175,45 @@ the volumes again. Copy or back up disk images only after confirming
 the old process has released them. Recover uncertain writes or tape
 position from the OpenVMS client and the media state.
 
+## HSC console
+
+With `controller.console: true`, a VMS node can open the controller's
+console the way it did on an HSC:
+
+```
+$ SET HOST/HSC HSC001
+%HSCPAD-I-LOCPROGEXE, Local program executing - type ^\ to exit, ^Y for prompt
+HSC> SHOW DISKS
+```
+
+VMS needs the console driver loaded once per boot, from `MCR SYSMAN`:
+`IO CONNECT FYA0/NOADAPTER/DRIVER=SYS$FYDRIVER`.
+
+The console accepts `SHOW SYSTEM`, `SHOW DISKS`, `SHOW Dn`,
+`SHOW CONNECTIONS`, `SHOW LINES`, `SHOW MEMORY`, `SHOW POOL`,
+`SHOW REQUESTORS`, `SHOW SERVER CACHE` and `SHOW SERVER DISK`, in the
+layout of the HSC V6.5 software user guide. An abbreviation must fit only
+one SHOW command in the guide. `SHOW LINES` lists one pseudo-terminal per
+open console session.
+Ctrl/Y gives a new prompt and Ctrl/\ returns to VMS. Fields for hardware
+the controller does not have, such as requestor, port, CI node number and
+HSC memory, show `--`; `SHOW REQUESTORS` lists no requestors.
+
+Not yet done:
+
+- Each host gets one console session; a second `SET HOST/HSC` from the
+  same host is disconnected. A console fault ends that session only.
+- Only OpenVMS Alpha 8.4-2L2 has been tested. VAX and x86 hosts are
+  untested, as are two hosts using the console at once.
+- On Ctrl/\ the HSC manual shows `%HSCPAD-F-NOLOCEXE` and
+  `-SYSTEM-F-ABORT` before `%HSCPAD-S-END`; this console shows only
+  `%HSCPAD-S-END`.
+- Other KMON and SETSHO commands (`SHOW TAPES`, `SHOW HOSTS`, `SET`,
+  `RUN`, `DIRECT`) answer `KMON-F Invalid or Ambiguous Command`. Tape
+  units do not appear in `SHOW DISKS`.
+- `SHOW CONNECTIONS` lists disk, tape and console connections, not the
+  `SCS$DIRECTORY` connection.
+
 ## Troubleshooting
 
 | Symptom | Checks |
