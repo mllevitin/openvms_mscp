@@ -11,6 +11,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef ENOMEDIUM
+#define ENOMEDIUM ENXIO /* Linux-only errno; the value is only carried here. */
+#endif
+
 static unsigned int checks;
 static unsigned int failures;
 

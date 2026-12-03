@@ -5,7 +5,8 @@
 
 ## Build and install
 
-Use a Linux toolchain with C11, POSIX threads, and Linux UAPI headers.
+Use a C11 toolchain and POSIX threads. Linux builds use Linux UAPI headers.
+NetBSD builds use the native BPF and interface headers.
 The build requires 8-bit bytes and 64-bit file offsets. CMake 3.16 or newer
 builds the daemon, the passive diagnostic tool, and the offline wire decoder.
 The source tree includes the YAML parser.
@@ -21,13 +22,37 @@ DESTDIR="$PWD/build/stage" cmake --install build
 Inspect the staging tree before installing its contents on a host. It
 contains the binaries, systemd unit, sysusers and tmpfiles definitions,
 configuration examples, and documentation. Build a binary TGZ with
-`cpack --config build/CPackConfig.cmake -B dist`. On a system without CMake,
+`cpack --config build/CPackConfig.cmake -B dist`. On a Linux system without CMake,
 use `sh tools/test_native_cc.sh build/native-cc`, then
 `sh tools/stage_fallback_install.sh build/native-cc "$PWD/build/stage" /usr`.
 The [README](../README.md#toolchain-requirements) lists all build tools and
 the [Docker build targets](../README.md#docker-build) for native testing
 and PPC32 big-endian package export.
 See [Docker Compose](COMPOSE.md) to export a package or run the x64 service in a container.
+
+## NetBSD file-image disks
+
+On NetBSD/amd64, configure the cluster Ethernet interface by name (for
+example, `wm0`) and each disk with `service: mscp` and `backend.type` set to `file-image`.
+The daemon opens `/dev/bpf` for reading and writing. Its account also needs
+access to the cluster password file and to each image in its configured
+access mode.
+
+BPF puts the selected interface in promiscuous mode while the descriptor
+is open. A kernel filter selects NISCA frames for the interface MAC or the
+configured cluster group. NetBSD releases the descriptor's promiscuous
+mode reference when the process exits, including after an abnormal exit.
+
+Use the CMake binaries directly on NetBSD. With your configured images
+and password file in place, run the preflight and then start the daemon.
+
+```sh
+mscpd-nisca-active --config /etc/mscpd/mscpd.yaml --preflight-config
+mscpd-nisca-active --config /etc/mscpd/mscpd.yaml
+```
+
+Physical block, optical and tape backends and the packaged systemd service
+are Linux features.
 
 ## Measure file-image reads and durable writes
 

@@ -10,6 +10,10 @@ int mscpd_active_main_entry(int argc, char **argv);
 
 #include <stdio.h>
 
+#ifndef ENOMEDIUM
+#define ENOMEDIUM ENXIO /* Linux-only errno; the value is only carried here. */
+#endif
+
 static unsigned int checks;
 static unsigned int failures;
 

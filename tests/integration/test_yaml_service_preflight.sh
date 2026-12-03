@@ -19,8 +19,8 @@ trap 'rm -rf "$test_dir"' EXIT HUP INT TERM
 umask 077
 
 printf '%s' 'testpass' > "$test_dir/password"
-dd if=/dev/zero of="$test_dir/unit1.img" bs=512 count=8 status=none
-dd if=/dev/zero of="$test_dir/unit7.img" bs=512 count=8 status=none
+dd if=/dev/zero of="$test_dir/unit1.img" bs=512 count=8 2>/dev/null
+dd if=/dev/zero of="$test_dir/unit7.img" bs=512 count=8 2>/dev/null
 sed -e "s|/etc/mscpd/cluster-password|$test_dir/password|" \
     -e "s|/var/lib/mscpd/unit1.img|$test_dir/unit1.img|" \
     -e "s|/var/lib/mscpd/unit7.img|$test_dir/unit7.img|" \
@@ -40,7 +40,7 @@ rm -f "$test_dir/unit7.img"
     --preflight-wait-ms 2000 > "$test_dir/wait.out" 2> "$test_dir/wait.err" &
 wait_pid=$!
 sleep 1
-dd if=/dev/zero of="$test_dir/unit7.img" bs=512 count=8 status=none
+dd if=/dev/zero of="$test_dir/unit7.img" bs=512 count=8 2>/dev/null
 wait "$wait_pid"
 if ! grep -Fq 'Runtime backends not ready:' "$test_dir/wait.err" \
     || ! grep -Fxq "$expected" "$test_dir/wait.out"; then

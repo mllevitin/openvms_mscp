@@ -21,6 +21,10 @@ option(MSCPD_ENABLE_SANITIZERS "Enable ASan and UBSan for host testing" OFF)
 option(MSCPD_BUILD_LAB_RUNTIME "Build a separate runtime with test fault injection" OFF)
 
 add_compile_definitions(_POSIX_C_SOURCE=200809L _FILE_OFFSET_BITS=64)
+# NetBSD hides flock(), BPF and interface declarations under _POSIX_C_SOURCE.
+if(CMAKE_SYSTEM_NAME STREQUAL "NetBSD")
+  add_compile_definitions(_NETBSD_SOURCE)
+endif()
 
 set(CMAKE_REQUIRED_DEFINITIONS -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64)
 check_c_source_compiles(
@@ -119,11 +123,15 @@ mscpd_set_sanitizers(mscpd_transfer)
 
 add_library(mscpd_storage STATIC
   src/storage/backend.c
-  src/storage/block_backend.c
   src/storage/file_backend.c
-  src/storage/optical_backend.c
   src/storage/range.c
 )
+# Block and optical devices use Linux ioctls; elsewhere only file images work.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources(mscpd_storage PRIVATE
+    src/storage/block_backend.c
+    src/storage/optical_backend.c)
+endif()
 target_include_directories(mscpd_storage PUBLIC include)
 mscpd_set_warnings(mscpd_storage)
 mscpd_set_sanitizers(mscpd_storage)
@@ -256,20 +264,22 @@ if(BUILD_TESTING)
   mscpd_set_sanitizers(mscpd-tmscp-wire-tests)
   add_test(NAME tmscp-wire COMMAND mscpd-tmscp-wire-tests)
 
-  add_executable(mscpd-tape-backend-tests tests/tape/test_tape_backend.c)
-  target_include_directories(mscpd-tape-backend-tests PRIVATE src/tape)
-  target_link_libraries(mscpd-tape-backend-tests PRIVATE mscpd_tape mscpd_daemon)
-  mscpd_set_warnings(mscpd-tape-backend-tests)
-  mscpd_set_sanitizers(mscpd-tape-backend-tests)
-  add_test(NAME tape-backend COMMAND mscpd-tape-backend-tests)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(mscpd-tape-backend-tests tests/tape/test_tape_backend.c)
+    target_include_directories(mscpd-tape-backend-tests PRIVATE src/tape)
+    target_link_libraries(mscpd-tape-backend-tests PRIVATE mscpd_tape mscpd_daemon)
+    mscpd_set_warnings(mscpd-tape-backend-tests)
+    mscpd_set_sanitizers(mscpd-tape-backend-tests)
+    add_test(NAME tape-backend COMMAND mscpd-tape-backend-tests)
 
-  # Built but never registered with CTest: it requires an explicitly named
-  # empty physical non-rewinding tape drive and performs no positioning I/O.
-  add_executable(mscpd-tape-device-live-test
-    tests/tape/test_tape_device_live.c)
-  target_link_libraries(mscpd-tape-device-live-test PRIVATE mscpd_tape)
-  mscpd_set_warnings(mscpd-tape-device-live-test)
-  mscpd_set_sanitizers(mscpd-tape-device-live-test)
+    # Built but never registered with CTest: it requires an explicitly named
+    # empty physical non-rewinding tape drive and performs no positioning I/O.
+    add_executable(mscpd-tape-device-live-test
+      tests/tape/test_tape_device_live.c)
+    target_link_libraries(mscpd-tape-device-live-test PRIVATE mscpd_tape)
+    mscpd_set_warnings(mscpd-tape-device-live-test)
+    mscpd_set_sanitizers(mscpd-tape-device-live-test)
+  endif()
 
   add_executable(mscpd-tmscp-target-tests tests/protocol/test_tmscp_target.c)
   target_link_libraries(mscpd-tmscp-target-tests PRIVATE mscpd_tmscp)
@@ -331,32 +341,36 @@ if(BUILD_TESTING)
   mscpd_set_warnings(mscpd-storage-tests)
   mscpd_set_sanitizers(mscpd-storage-tests)
 
-  add_executable(mscpd-block-storage-tests tests/storage/test_block_backend.c)
-  target_link_libraries(mscpd-block-storage-tests PRIVATE mscpd_storage)
-  mscpd_set_warnings(mscpd-block-storage-tests)
-  mscpd_set_sanitizers(mscpd-block-storage-tests)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_executable(mscpd-block-storage-tests tests/storage/test_block_backend.c)
+    target_link_libraries(mscpd-block-storage-tests PRIVATE mscpd_storage)
+    mscpd_set_warnings(mscpd-block-storage-tests)
+    mscpd_set_sanitizers(mscpd-block-storage-tests)
+    add_test(NAME block-storage-backend COMMAND mscpd-block-storage-tests)
 
-  add_executable(mscpd-optical-storage-tests
-    tests/storage/test_optical_backend.c)
-  target_link_libraries(mscpd-optical-storage-tests PRIVATE mscpd_storage)
-  mscpd_set_warnings(mscpd-optical-storage-tests)
-  mscpd_set_sanitizers(mscpd-optical-storage-tests)
+    add_executable(mscpd-optical-storage-tests
+      tests/storage/test_optical_backend.c)
+    target_link_libraries(mscpd-optical-storage-tests PRIVATE mscpd_storage)
+    mscpd_set_warnings(mscpd-optical-storage-tests)
+    mscpd_set_sanitizers(mscpd-optical-storage-tests)
+    add_test(NAME optical-storage-backend COMMAND mscpd-optical-storage-tests)
 
-  # Built but never registered with CTest: it requires an explicit disposable
-  # Linux loop device and a destructive command-line acknowledgement.
-  add_executable(mscpd-block-device-live-test
-    tests/storage/test_block_device_live.c)
-  target_link_libraries(mscpd-block-device-live-test PRIVATE mscpd_storage)
-  mscpd_set_warnings(mscpd-block-device-live-test)
-  mscpd_set_sanitizers(mscpd-block-device-live-test)
+    # Built but never registered with CTest: it requires an explicit disposable
+    # Linux loop device and a destructive command-line acknowledgement.
+    add_executable(mscpd-block-device-live-test
+      tests/storage/test_block_device_live.c)
+    target_link_libraries(mscpd-block-device-live-test PRIVATE mscpd_storage)
+    mscpd_set_warnings(mscpd-block-device-live-test)
+    mscpd_set_sanitizers(mscpd-block-device-live-test)
 
-  # Built but never registered with CTest: it requires an explicit physical
-  # optical device with inserted media and performs read-only I/O.
-  add_executable(mscpd-optical-device-live-test
-    tests/storage/test_optical_device_live.c)
-  target_link_libraries(mscpd-optical-device-live-test PRIVATE mscpd_storage)
-  mscpd_set_warnings(mscpd-optical-device-live-test)
-  mscpd_set_sanitizers(mscpd-optical-device-live-test)
+    # Built but never registered with CTest: it requires an explicit physical
+    # optical device with inserted media and performs read-only I/O.
+    add_executable(mscpd-optical-device-live-test
+      tests/storage/test_optical_device_live.c)
+    target_link_libraries(mscpd-optical-device-live-test PRIVATE mscpd_storage)
+    mscpd_set_warnings(mscpd-optical-device-live-test)
+    mscpd_set_sanitizers(mscpd-optical-device-live-test)
+  endif()
 
   add_executable(mscpd-nisca-tests tests/protocol/test_nisca_transport.c)
   target_link_libraries(mscpd-nisca-tests PRIVATE mscpd_nisca mscpd_net mscpd_wire)
@@ -431,8 +445,6 @@ if(BUILD_TESTING)
 
   add_test(NAME unit-wire COMMAND mscpd-unit-tests)
   add_test(NAME storage-backend COMMAND mscpd-storage-tests)
-  add_test(NAME block-storage-backend COMMAND mscpd-block-storage-tests)
-  add_test(NAME optical-storage-backend COMMAND mscpd-optical-storage-tests)
   add_test(NAME nisca-transport COMMAND mscpd-nisca-tests)
   add_executable(mscpd-authorization-tests tests/unit/test_authorization.c)
   target_link_libraries(mscpd-authorization-tests PRIVATE mscpd_nisca)
