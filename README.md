@@ -4,8 +4,8 @@
 # mscpd
 
 `mscpd` is a standalone HSC-compatible storage controller for OpenVMS. The
-Linux daemon serves disks and tapes over Ethernet from userspace. It
-operates outside cluster membership.
+daemon serves storage over Ethernet from userspace and operates outside cluster
+membership. Linux supports disks and tapes. NetBSD/amd64 supports file-image disks.
 
 - The protocol stack includes NISCA, PPD path establishment, SCS services
   and data transfer, MSCP for disks, and TMSCP for tapes.
@@ -26,7 +26,7 @@ operates outside cluster membership.
 
 | Purpose | Required tools and libraries |
 | --- | --- |
-| Native build | Linux with a C11 compiler such as GCC, the target's C library development files and Linux UAPI headers, POSIX threads, and an assembler, linker, and archiver. The target must have 8-bit bytes and support 64-bit file offsets. |
+| Native build | A C11 compiler such as GCC, the target's C library headers, POSIX threads, an assembler, a linker, and an archiver. Linux builds use Linux UAPI headers. NetBSD builds use the native BPF and network interface headers. The target must have 8-bit bytes and support 64-bit file offsets. |
 | CMake build | CMake 3.16 or later and a build tool supported by the selected generator, such as GNU Make or Ninja. CTest is included with CMake. |
 | Full test suite | A POSIX shell and standard command-line utilities, including `dd`, `grep`, `sed`, and `mktemp`. The Python tests and publication checks use Python 3 and Git. The Docker build uses Debian 12's Python 3.11. |
 | Binary package | CPack, included with CMake. The build produces a gzip-compressed tar archive. The host needs systemd to use the supplied service unit. |
@@ -45,6 +45,11 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 python3 -m unittest discover -s tests
 ```
+
+On NetBSD/amd64, use the CMake build above. The storage tests create large
+temporary files in `/tmp`. The NetBSD port was tested with an 8 GiB
+temporary filesystem on NetBSD 11.1. See the [operations guide](docs/OPERATIONS.md#netbsd-file-image-disks)
+for interface and device configuration.
 
 On Linux systems without CMake, use `sh tools/test_native_cc.sh build/native-cc`.
 

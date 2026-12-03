@@ -5254,8 +5254,8 @@ int main(int argc, char **argv)
     packet_config.active_identity_complete = true;
     packet_config.active_confirmed = runtime.options.active_confirmed;
     if (mscpd_packet_open(&packet_config, &runtime.packet) != MSCPD_PACKET_OK) {
-        (void)fprintf(stderr, "Active AF_PACKET open rejected: %s\n",
-            strerror(errno));
+        (void)fprintf(stderr, "Failed to open %s for active Ethernet I/O: %s\n",
+            runtime.options.interface_name, strerror(errno));
         goto cleanup;
     }
     if (!mscpd_packet_local_address(runtime.packet, interface_mac)

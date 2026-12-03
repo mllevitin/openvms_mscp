@@ -4,7 +4,7 @@
 # Architecture
 
 `mscpd` presents OpenVMS clients with an HSC-compatible storage controller
-over Ethernet. Linux owns the backing devices. OpenVMS owns Files-11
+over Ethernet. The server host owns the backing storage. OpenVMS owns Files-11
 metadata, mounts, and cluster-wide filesystem coordination. The daemon
 participates as a storage endpoint and runs outside cluster membership.
 
@@ -12,7 +12,7 @@ participates as a storage endpoint and runs outside cluster membership.
 
 | Layer | Implementation | Responsibility |
 | --- | --- | --- |
-| Ethernet | [`src/net/`](../src/net/) | Bind Linux AF_PACKET to the configured interface, receive and send raw frames, and route traffic to transport peers. |
+| Ethernet | [`src/net/`](../src/net/) | Send and receive frames on the configured interface through Linux AF_PACKET or NetBSD BPF, then route them to transport peers. |
 | NISCA | [`src/nisca/`](../src/nisca/) | Group discovery, channel establishment, acknowledgement, sequencing, retransmission, and timers. |
 | PPD | [`src/net/active_main.c`](../src/net/active_main.c) and [`src/wire/scs.c`](../src/wire/scs.c) | Establish a path, exchange node identities and limits, and track the remote software incarnation. |
 | SCS | [`src/scs/`](../src/scs/) and [`src/transfer/`](../src/transfer/) | Directory registration and queries, service connections, credits, and segmented block transfer. |
@@ -21,7 +21,7 @@ participates as a storage endpoint and runs outside cluster membership.
 | Local storage | [`src/storage/`](../src/storage/), [`src/tape/`](../src/tape/), and [`src/daemon/`](../src/daemon/) | Open and claim backends, check identity and capacity, perform I/O, and notify the event loop of completions. |
 
 The [wire codecs](../src/wire/) use explicit byte-order helpers, fixed-width
-integers, and checked bounds. Linux and OpenVMS may have different CPU byte
+integers, and checked bounds. The server and OpenVMS clients may have different CPU byte
 orders and ABIs. Frame parsing and serialization are independent of host
 structure layout, pointer size, and alignment.
 
@@ -34,7 +34,7 @@ the controller online. Both run under the same service account.
 
 The active daemon runs one event loop and one worker thread per configured
 backend. The event loop owns transport channels, SCS connections, credits,
-command slots, and timers. It polls the Ethernet socket and worker notification
+command slots, and timers. It polls the Ethernet descriptor and worker notification
 descriptors. Workers perform blocking file, block, optical, or tape I/O. Each
 worker returns a typed completion through its queue and signals the event
 loop through a pipe. The event loop alone sends protocol replies. A slow

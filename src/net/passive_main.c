@@ -163,7 +163,7 @@ int main(int argc, char **argv)
     config.receive_buffer_bytes = UINT32_C(1024) * UINT32_C(1024);
     mscpd_nisca_group_address((uint16_t)group_value, config.multicast_address);
     if (mscpd_packet_open(&config, &packet) != MSCPD_PACKET_OK) {
-        (void)fprintf(stderr, "Failed to open a passive AF_PACKET socket on %s: %s\n",
+        (void)fprintf(stderr, "Failed to open %s for passive Ethernet capture: %s\n",
             interface_name, strerror(errno));
         return EXIT_FAILURE;
     }
