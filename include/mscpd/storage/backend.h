@@ -168,6 +168,14 @@ struct mscpd_storage_result mscpd_storage_write_sync_verify(
     const uint8_t *buffer,
     uint32_t length
 );
+/* Read the range and compare it with buffer. The read-compare of a READ
+ * with MD_COMP passes the copy of the host buffer it fetched back. */
+struct mscpd_storage_result mscpd_storage_compare(
+    struct mscpd_storage *storage,
+    uint64_t offset,
+    const uint8_t *buffer,
+    uint32_t length
+);
 const char *mscpd_storage_status_name(enum mscpd_storage_status status);
 const char *mscpd_storage_backend_type_name(enum mscpd_storage_backend_type type);
 const char *mscpd_storage_media_type_name(enum mscpd_storage_media_type type);
