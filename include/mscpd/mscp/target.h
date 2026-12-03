@@ -209,6 +209,13 @@ bool mscpd_mscp_target_host_online(
     const struct mscpd_mscp_target *target,
     struct mscpd_mscp_host_handle host
 );
+/* Copy one unit's configuration, addressed by its wire unit number
+ * (MSCPD_MSCP_SLUN | unit); false if there is no such unit. */
+bool mscpd_mscp_target_unit_config(
+    const struct mscpd_mscp_target *target,
+    uint16_t wire_unit,
+    struct mscpd_mscp_unit_config *result
+);
 bool mscpd_mscp_target_host_unit_online(
     const struct mscpd_mscp_target *target,
     struct mscpd_mscp_host_handle host,

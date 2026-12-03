@@ -17,6 +17,7 @@ participates as a storage endpoint and runs outside cluster membership.
 | PPD | [`src/net/active_main.c`](../src/net/active_main.c) and [`src/wire/scs.c`](../src/wire/scs.c) | Establish a path, exchange node identities and limits, and track the remote software incarnation. |
 | SCS | [`src/scs/`](../src/scs/) and [`src/transfer/`](../src/transfer/) | Directory registration and queries, service connections, credits, and segmented block transfer. |
 | MSCP and TMSCP | [`src/mscp/`](../src/mscp/) and [`src/tmscp/`](../src/tmscp/) | Track unit state and access, validate requests, dispatch I/O, and translate completion into protocol status. |
+| DUP | [`src/dup/`](../src/dup/) | The optional `MSCP$DUP` server and the HSC console program it runs. |
 | Local storage | [`src/storage/`](../src/storage/), [`src/tape/`](../src/tape/), and [`src/daemon/`](../src/daemon/) | Open and claim backends, check identity and capacity, perform I/O, and notify the event loop of completions. |
 
 The [wire codecs](../src/wire/) use explicit byte-order helpers, fixed-width
