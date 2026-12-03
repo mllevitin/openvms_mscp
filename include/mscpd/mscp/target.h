@@ -49,11 +49,9 @@ enum mscpd_mscp_action_type {
     MSCPD_MSCP_ACTION_ERASE_STORAGE,
     MSCPD_MSCP_ACTION_WRITE_GROUP,
     MSCPD_MSCP_ACTION_RELEASE_WRITE,
-    /* READ with the compare modifier, after its data reached the host:
-     * fetch the host buffer back into a separate buffer. */
+    /* Re-fetch host memory after READ delivery or durable WRITE. */
     MSCPD_MSCP_ACTION_COMPARE_TRANSFER,
-    /* Then read the unit again and compare it with that buffer; the result
-     * comes back through mscpd_mscp_target_storage_complete(). */
+    /* Compare a fresh unit read with the newly received host data. */
     MSCPD_MSCP_ACTION_COMPARE_STORAGE
 };
 

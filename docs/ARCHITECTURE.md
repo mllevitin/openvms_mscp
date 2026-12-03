@@ -53,6 +53,14 @@ write data, durable storage completion, or a final ACK can be skipped.
 GTCMD can report the status of a waiting command. ABORT can remove it
 from the disk queue. Both look up the command in its client connection.
 
+For `WRITE` with `MD_COMP`, the controller fetches the client buffer, writes
+the data and waits for durable completion. It then requests the same client
+range again and compares those bytes with a fresh read of the disk. The
+request keeps its place in the disk queue through verification. A mismatch
+retries the entire write once, including both host transfers. A second
+mismatch returns Compare Error for that command. An ordinary write completes
+after durable storage, with a single host transfer.
+
 The client grants SCS credits for traffic in the reply direction. When a
 client runs out of reply credits or the transport transmit cache fills,
 the event loop holds disk output for that connection. A new credit grant
