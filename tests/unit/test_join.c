@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Created by mlevitin & Codex.
  */
+#include "mscpd/cluster/initial.h"
 #include "mscpd/cluster/join.h"
 #include <stdio.h>
 #include <string.h>
@@ -16,8 +17,49 @@ static void node_description(uint8_t *p, const struct mscpd_cluster_identity *no
     (void)mscpd_wire_write_le32(out, 36U, csid);
 }
 
+static int test_initial_connect(void)
+{
+    struct mscpd_cluster_initial link = {
+        .local_system = {2, 1}, .remote_system = {1, 0xff},
+        .local_max_message = 216U, .remote_max_message = 216U,
+        .local = {.eco = 1U, .version = 27U, .kind = 1U, .ack_limit = 3U, .cluster_version = 6U}
+    };
+    static const uint8_t name[16] = "VMS$VAXcluster  ";
+    uint8_t p27[16] = {1, 27, 1, 3, 2, 0, 1, 0, 1, 0, 1, 8, 0, 0, 6, 0};
+    uint8_t p30[16] = {0, 30, 1, 25, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 6, 0};
+    uint8_t reply[16] = {0};
+    struct mscpd_cluster_connect peer = {0};
+    CHECK(mscpd_cluster_initial_accept(&link, name, p27, reply) == 0U);
+    CHECK(reply[1] == 27U && reply[4] == 0U && reply[10] == 0U);
+    CHECK(mscpd_cluster_initial_accept(&link, name, p30, reply) == 0x8004U);
+    CHECK(!mscpd_cluster_initial_confirm(&link, (struct mscpd_span){p30, 16}, &peer));
+    link.outbound_pending = true;
+    CHECK(mscpd_cluster_initial_accept(&link, name, p27, reply) == 0U);
+    link.remote_system[0] = 3;
+    CHECK(mscpd_cluster_initial_accept(&link, name, p27, reply) == 0x8004U);
+    CHECK(mscpd_cluster_initial_confirm(&link, (struct mscpd_span){p30, 16}, &peer));
+    CHECK(peer.version == 30U && peer.ack_limit == 25U);
+    link.connected = true;
+    CHECK(!mscpd_cluster_initial_confirm(&link, (struct mscpd_span){p30, 16}, &peer));
+    link.connected = false;
+    p30[2] = 2U;
+    CHECK(!mscpd_cluster_initial_confirm(&link, (struct mscpd_span){p30, 16}, &peer));
+    p30[2] = 1U; p30[14] = 4U;
+    CHECK(!mscpd_cluster_initial_confirm(&link, (struct mscpd_span){p30, 16}, &peer));
+    p30[14] = 5U;
+    CHECK(mscpd_cluster_initial_confirm(&link, (struct mscpd_span){p30, 16}, &peer));
+    link.remote_max_message = 131U;
+    CHECK(!mscpd_cluster_initial_confirm(&link, (struct mscpd_span){p30, 16}, &peer));
+    link.remote_max_message = 132U;
+    CHECK(mscpd_cluster_initial_confirm(&link, (struct mscpd_span){p30, 16}, &peer));
+    memcpy(link.remote_system, link.local_system, sizeof(link.remote_system));
+    CHECK(!mscpd_cluster_initial_confirm(&link, (struct mscpd_span){p30, 16}, &peer));
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_initial_connect() == 0);
     const struct mscpd_cluster_identity local = {{2, 1}, UINT64_C(0x100000002)};
     const struct mscpd_cluster_identity peer = {{3, 1}, UINT64_C(0x200000003)};
     struct mscpd_cluster_identity stale = local;
