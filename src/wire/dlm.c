@@ -63,6 +63,77 @@ enum mscpd_wire_status mscpd_dlm_decode_new_lock(
     return MSCPD_WIRE_OK;
 }
 
+static uint32_t rotate_left_nine(uint32_t value)
+{
+    return (value << 9U) | (value >> 23U);
+}
+
+enum mscpd_wire_status mscpd_dlm_root_hash(uint16_t group, uint8_t access_mode,
+    struct mscpd_span name, uint32_t *hash)
+{
+    if (hash == NULL || name.data == NULL || name.size == 0U || name.size > 31U) {
+        return MSCPD_WIRE_INVALID;
+    }
+    uint32_t scope = (uint32_t)group | ((uint32_t)access_mode << 16U) | ((uint32_t)name.size << 24U);
+    uint32_t value = rotate_left_nine(scope);
+    for (size_t offset = 0U; offset < name.size; offset += 4U) {
+        uint32_t word = 0U;
+        for (size_t byte = 0U; byte < 4U && offset + byte < name.size; ++byte) {
+            word |= (uint32_t)name.data[offset + byte] << (8U * byte);
+        }
+        value = rotate_left_nine(value ^ word);
+    }
+    *hash = value * UINT32_C(0xa53f19b7);
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_dlm_encode_root_request(
+    uint16_t sequence, uint16_t acknowledged, uint32_t response_id,
+    const struct mscpd_dlm_root_request *request, struct mscpd_mut_span output)
+{
+    if (request == NULL || (output.data == NULL && output.size != 0U) || response_id == 0U
+        || request->process_lock == 0U || request->requested_mode > 5U) {
+        return MSCPD_WIRE_INVALID;
+    }
+    uint32_t hash;
+    if (mscpd_dlm_root_hash(request->group, request->access_mode, request->name, &hash) != MSCPD_WIRE_OK) {
+        return MSCPD_WIRE_INVALID;
+    }
+    if (output.size < MSCPD_DLM_P27_SIZE) {
+        return MSCPD_WIRE_NO_SPACE;
+    }
+
+    /* Preserve counted name bytes even when reusing an incoming message buffer. */
+    memmove(output.data + 48U, request->name.data, request->name.size);
+    memset(output.data, 0, 48U);
+    size_t end = 48U + request->name.size;
+    memset(output.data + end, 0, MSCPD_DLM_P27_SIZE - end);
+    (void)mscpd_wire_write_le16(output, 0U, sequence);
+    (void)mscpd_wire_write_le16(output, 2U, acknowledged);
+    (void)mscpd_wire_write_le32(output, 4U, response_id);
+    output.data[8] = MSCPD_CLUSTER_LOCK_MANAGER;
+    output.data[9] = MSCPD_DLM_NEW_LOCK;
+    (void)mscpd_wire_write_le16(output, 12U, request->rebuild_sequence);
+    (void)mscpd_wire_write_le16(output, 14U, request->directory_sequence);
+    (void)mscpd_wire_write_le16(output, 16U, request->activity);
+    (void)mscpd_wire_write_le16(output, 18U, request->priority);
+    (void)mscpd_wire_write_le32(output, 20U, request->process_id);
+    (void)mscpd_wire_write_le32(output, 24U, request->process_lock);
+    (void)mscpd_wire_write_le16(output, 28U, request->flags);
+    output.data[30] = request->requested_mode;
+    (void)mscpd_wire_write_le32(output, 32U, request->task_pid);
+    (void)mscpd_wire_write_le16(output, 44U, request->group);
+    output.data[46] = request->access_mode;
+    output.data[47] = (uint8_t)request->name.size;
+    (void)mscpd_wire_write_le32(output, 80U, request->deadlock_priority);
+    (void)mscpd_wire_write_le16(output, 86U, request->lock_status_high);
+    output.data[111] = request->blocking_ast ? 1U : 0U;
+    (void)mscpd_wire_write_le32(output, 120U, request->requested_start);
+    (void)mscpd_wire_write_le32(output, 124U, request->requested_end);
+    (void)mscpd_wire_write_le32(output, 128U, hash);
+    return MSCPD_WIRE_OK;
+}
+
 /* The resource status byte in an asynchronous grant is separate from the
  * requested and granted modes. Only its value-invalid bit is consumed. */
 #define GRANT_VALUE_INVALID 0x02U

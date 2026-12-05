@@ -251,3 +251,19 @@ Replaying the directory exchanges from two OpenVMS recordings on Linux and
 NetBSD reproduced 100 root lookup replies and 95 removals. Each removal
 matched a preceding assignment to the sending member. Replies that granted
 locks at the master were outside this directory replay.
+
+### Originating a root lock request
+
+A new process lock identifies its root resource by group, access mode and
+one to 31 bytes of binary name. The sender folds that scope and the name,
+in zero-padded little-endian 32-bit words, into the full resource hash. The
+high 16 bits select the directory node in the committed membership vector.
+All bytes of a counted name, including embedded or trailing NULs, affect
+the resource identity.
+
+The P27 encoder starts a new root lock in NL, sends the requested mode and
+range, and includes the response ID, process lock ID and current directory
+and rebuild sequences. A directory reply may direct the requester to a
+different master. Completion at the requesting process depends on the
+master's grant. Linux and NetBSD reproduced the defined fields of 104 root
+requests from OpenVMS recordings and the hashes in 95 directory removals.

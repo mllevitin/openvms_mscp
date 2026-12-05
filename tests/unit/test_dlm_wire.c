@@ -141,6 +141,64 @@ static int test_directory_routing(void)
     return 0;
 }
 
+static int test_root_request(void)
+{
+    static const struct { size_t length; uint32_t hash; } cases[] = {
+        {1, 0x0540784bU}, {2, 0x88ab544bU}, {3, 0x6dd31694U}, {4, 0x273e12bcU},
+        {5, 0x2d573b3dU}, {7, 0xb5142186U}, {10, 0xea70f8f6U}, {31, 0x40eccfabU}
+    };
+    uint8_t name[31];
+    for (size_t i = 0; i < sizeof(name); ++i) {
+        name[i] = (uint8_t)(0x91U + i);
+    }
+    uint32_t hash = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        CHECK(mscpd_dlm_root_hash(0x5ca7U, 3U, (struct mscpd_span){name, cases[i].length}, &hash)
+            == MSCPD_WIRE_OK && hash == cases[i].hash);
+    }
+    CHECK(mscpd_dlm_root_hash(0, 0, (struct mscpd_span){name, 32}, &hash) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_dlm_root_hash(0, 0, (struct mscpd_span){NULL, 1}, &hash) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_dlm_root_hash(0, 0, (struct mscpd_span){name, 0}, &hash) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_dlm_root_hash(0, 0, (struct mscpd_span){name, 1}, NULL) == MSCPD_WIRE_INVALID);
+    CHECK(hash == cases[7].hash);
+
+    static const uint8_t expected[MSCPD_DLM_P27_SIZE] = {
+        [0] = 4, 3, 6, 5, 4, 3, 2, 1, 2, 1,
+        [12] = 8, 7, 10, 9, 12, 11, 14, 13,
+        [20] = 4, 3, 2, 1, 8, 7, 6, 5, 0x98, 0x76, 5, 0, 0x88, 0x77, 0x66, 0x55,
+        [44] = 0x81, 0xf2, 3, 5, 0x41, 0x00, 0x80, 0xff, 0x00,
+        [80] = 4, 3, 2, 1, [86] = 0x34, 0x12, [111] = 1,
+        [120] = 2, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xcc, 0xb4, 0xad, 0x25
+    };
+    uint8_t storage[sizeof(expected) + 2U];
+    struct mscpd_mut_span out = {storage + 1U, sizeof(expected)};
+    struct mscpd_dlm_root_request request = {
+        .rebuild_sequence = 0x0708, .directory_sequence = 0x090a, .activity = 0x0b0c, .priority = 0x0d0e,
+        .process_id = 0x01020304U, .process_lock = 0x05060708U, .task_pid = 0x55667788U,
+        .deadlock_priority = 0x01020304U, .flags = 0x7698, .lock_status_high = 0x1234,
+        .group = 0xf281, .requested_mode = 5, .access_mode = 3, .blocking_ast = true,
+        .requested_start = 2, .requested_end = UINT32_MAX, .name = {storage + 47U, 5}
+    };
+    memset(storage, 0xa5, sizeof(storage));
+    memcpy(storage + 47U, expected + 48U, 5U); /* Overlap source and destination. */
+    CHECK(mscpd_dlm_encode_root_request(0x0304, 0x0506, 0x01020304U, &request, out) == MSCPD_WIRE_OK);
+    CHECK(memcmp(out.data, expected, sizeof(expected)) == 0);
+    CHECK(storage[0] == 0xa5 && storage[sizeof(storage) - 1U] == 0xa5);
+    request.name = (struct mscpd_span){expected + 48U, 5};
+    for (size_t n = 0; n < sizeof(expected); ++n) {
+        CHECK(mscpd_dlm_encode_root_request(0, 0, 1, &request, (struct mscpd_mut_span){out.data, n})
+            == MSCPD_WIRE_NO_SPACE);
+    }
+    CHECK(mscpd_dlm_encode_root_request(0, 0, 0, &request, out) == MSCPD_WIRE_INVALID);
+    request.process_lock = 0;
+    CHECK(mscpd_dlm_encode_root_request(0, 0, 1, &request, out) == MSCPD_WIRE_INVALID);
+    request.process_lock = 1;
+    request.requested_mode = 6;
+    CHECK(mscpd_dlm_encode_root_request(0, 0, 1, &request, out) == MSCPD_WIRE_INVALID);
+    CHECK(memcmp(out.data, expected, sizeof(expected)) == 0);
+    return 0;
+}
+
 int main(void)
 {
     /* Byte zero precedes the message to exercise an unaligned buffer. */
@@ -186,6 +244,7 @@ int main(void)
     CHECK(lock.name.size == 31);
     input.data = NULL;
     CHECK(mscpd_dlm_decode_new_lock(input, &lock) == MSCPD_WIRE_INVALID);
+    CHECK(test_root_request() == 0);
     CHECK(test_grant() == 0);
     CHECK(test_enter_dir() == 0);
     CHECK(test_directory_routing() == 0);

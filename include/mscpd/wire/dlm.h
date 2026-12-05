@@ -39,6 +39,25 @@ struct mscpd_dlm_new_lock {
     struct mscpd_span name;
 };
 
+/* The high 16 bits select the directory node in the current cluster view. */
+enum mscpd_wire_status mscpd_dlm_root_hash(uint16_t group, uint8_t access_mode,
+    struct mscpd_span name, uint32_t *hash);
+
+/* A fresh process-owned root lock starts in NL and has no parent.
+ * The caller supplies negotiated generations and process/lock identifiers. */
+struct mscpd_dlm_root_request {
+    uint16_t rebuild_sequence, directory_sequence, activity, priority;
+    uint32_t process_id, process_lock, task_pid, deadlock_priority;
+    uint16_t flags, lock_status_high, group;
+    uint8_t requested_mode, access_mode;
+    bool blocking_ast;
+    uint32_t requested_start, requested_end;
+    struct mscpd_span name;
+};
+enum mscpd_wire_status mscpd_dlm_encode_root_request(
+    uint16_t sequence, uint16_t acknowledged, uint32_t response_id,
+    const struct mscpd_dlm_root_request *request, struct mscpd_mut_span output);
+
 /* Full P27 lock messages exchanged with P27 and P30 peers. */
 #define MSCPD_DLM_P27_SIZE 132U
 #define MSCPD_DLM_GRANT_SIZE MSCPD_DLM_P27_SIZE
