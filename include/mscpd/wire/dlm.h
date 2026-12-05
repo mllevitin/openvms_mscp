@@ -37,6 +37,20 @@ struct mscpd_dlm_new_lock {
     struct mscpd_span name;
 };
 
+/* Full P27 lock messages exchanged with P27 and P30 peers. */
+#define MSCPD_DLM_GRANT_SIZE 132U
+struct mscpd_dlm_grant {
+    uint16_t rebuild_sequence, directory_sequence;
+    uint32_t master_lock, process_lock;
+    uint16_t lock_status, lock_status_high;
+    uint8_t requested_mode, granted_mode;
+    uint8_t value[16];
+    uint32_t value_sequence;
+    bool value_invalid;
+    uint32_t granted_start, granted_end;
+    uint32_t requested_start, requested_end;
+};
+
 /* These readers consume only the indicated fields. Transport framing,
  * negotiated protocol version and membership are checked by the caller.
  * A resource name is counted binary data borrowed from the input. */
@@ -44,5 +58,13 @@ enum mscpd_wire_status mscpd_cluster_decode_header(
     struct mscpd_span message, struct mscpd_cluster_header *result);
 enum mscpd_wire_status mscpd_dlm_decode_new_lock(
     struct mscpd_span message, struct mscpd_dlm_new_lock *result);
+
+enum mscpd_wire_status mscpd_dlm_decode_grant(
+    struct mscpd_span message, struct mscpd_dlm_grant *result);
+
+/* Writes one complete asynchronous grant including the common header. */
+enum mscpd_wire_status mscpd_dlm_encode_grant(
+    uint16_t sequence, uint16_t acknowledged, uint32_t response_id,
+    const struct mscpd_dlm_grant *grant, struct mscpd_mut_span output);
 
 #endif

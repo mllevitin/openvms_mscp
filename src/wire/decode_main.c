@@ -298,6 +298,19 @@ static int print_cluster(struct mscpd_span input)
         }
         (void)putchar('\n');
     }
+    if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && !header.response
+        && header.function == MSCPD_DLM_GRANTED) {
+        struct mscpd_dlm_grant grant;
+        status = mscpd_dlm_decode_grant(input, &grant);
+        if (status != MSCPD_WIRE_OK) {
+            (void)fprintf(stderr, "GRANTED: %s\n", mscpd_wire_status_name(status));
+            return 2;
+        }
+        (void)printf("GRANTED master_lock=%08" PRIx32 " process_lock=%08" PRIx32
+            " mode=%u value_sequence=%" PRIu32 " value_invalid=%u\n",
+            grant.master_lock, grant.process_lock, (unsigned int)grant.granted_mode,
+            grant.value_sequence, grant.value_invalid ? 1U : 0U);
+    }
     return 0;
 }
 
