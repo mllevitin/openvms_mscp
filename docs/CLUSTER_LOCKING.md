@@ -25,9 +25,13 @@ RMS documents both the organization-specific sharing rules and options that deli
 
 The MSCP target advertises multi-host support, tracks each host's online state and arbitrates exclusive access to a whole unit. Commands from all clients share a per-disk queue. The target checks overlapping write ranges and submits ready writes in order. Those mechanisms implement the storage side of the contract. Previously, two OpenVMS nodes mounted the same disk, wrote separate files concurrently and verified each other's data. The test below adds an observable conflict on the very same record. [Unit access](../src/mscp/unit_access.c) · [MSCP dispatch and write completion](../src/mscp/target.c) · [Controller architecture](ARCHITECTURE.md) · [Project history](HISTORY.md)
 
-## Hardware and timing
+## Virtual and physical test environments
 
-Planning, client development and offline controller regression can proceed with the cluster powered down. Book the cluster for step 2, starting with compilation and the reference run. The acceptance setup needs two physical cluster members (VAX 7.3 and Alpha 8.4), an existing writable test directory on a cluster-mounted OpenVMS-served Files-11 disk, and a separate writable test volume served by Linux x86-64 on the cluster Ethernet. An existing scratch disk image suffices. Both paths use ordinary file operations on mounted volumes. Fibre Channel, tape, Itanium and PowerPC are outside the equipment requirements. The member-departure experiment additionally requires the survivor to retain quorum.
+The two-node RMS test runs under OpenVMS VAX 7.3 and OpenVMS Alpha 8.4. The operating systems can run on emulated machines. Use a cluster-mounted Files-11 scratch directory on an OpenVMS-served disk for the reference run and a second scratch volume served by Linux x86-64 for the comparison. The member-departure experiment also requires the survivor to retain quorum.
+
+A virtual setup can use SIMH (MicroVAX 3900), AXPbox (AlphaServer ES40 with a DE500) and QEMU (Linux x86-64 with a virtio Ethernet interface). Connect the three NICs to a single isolated Ethernet bridge with distinct addresses. NISCA uses Ethernet type `0x6007`; check frame delivery across the bridge. Use private system disk copies and a dedicated writable data image. AXPbox provides an [OpenVMS installation guide](https://github.com/lenticularis39/axpbox/wiki/OpenVMS-installation-guide).
+
+Before recording a result, confirm both guest versions, both members in the same OpenVMS cluster, and the same mounted volume on both nodes. Run both test roles and retain their transcripts. A firmware prompt, installer boot or visible Ethernet traffic is an intermediate milestone. Record the emulator versions with virtual results. Physical hardware remains useful for hardware timing, adapter and link-failure qualification.
 
 ## Running the first same-record test
 
