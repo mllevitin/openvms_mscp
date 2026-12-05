@@ -81,6 +81,7 @@ mscpd_set_sanitizers(mscpd_config)
 
 add_library(mscpd_wire STATIC
   src/wire/base.c
+  src/wire/dlm.c
   src/wire/mscp.c
   src/wire/nisca.c
   src/wire/scs.c
@@ -238,6 +239,12 @@ install(FILES README.md LICENSE NOTICE docs/ARCHITECTURE.md docs/CONFIGURATION.m
   DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
 if(BUILD_TESTING)
+  add_executable(mscpd-dlm-wire-tests tests/unit/test_dlm_wire.c)
+  target_link_libraries(mscpd-dlm-wire-tests PRIVATE mscpd_wire)
+  mscpd_set_warnings(mscpd-dlm-wire-tests)
+  mscpd_set_sanitizers(mscpd-dlm-wire-tests)
+  add_test(NAME dlm-wire COMMAND mscpd-dlm-wire-tests)
+
   add_test(
     NAME service-yaml-packaging
     COMMAND /bin/sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_yaml_service.sh

@@ -91,4 +91,6 @@ The implementation target is a Linux x86-64 or NetBSD amd64 member of the same l
 
 The first cross-platform acceptance test must use a system-wide named resource with identical name bytes on both platforms, no parent and compatible access scope. Exercise compatible grants, a conflicting no-queue request, an outstanding waiter, release, and transfer of a 16-byte value block. Repeat with the Unix and OpenVMS roles swapped. A successful RMS run with a Unix storage server does not exercise this interface.
 
+The offline utility accepts `mscpd-wire-decode cluster FILE.hex` for an SCS application payload from the cluster connection. It prints the cluster header and decodes a new-lock request, including the counted resource name in hex. A response uses a different payload layout even when it carries the same function number.
+
 Membership and recovery require separate evidence. Establish a normal connection-manager join and quorum before accepting operations. Verify that a Unix node can master a resource and recover ownership after an orderly departure and after an unexpected member loss. Observe the surviving members, their agreed membership, resource master, grants and value-block validity. A participant without quorum must suspend lock grants. Run the same acceptance tests on Linux and NetBSD, then with both present.

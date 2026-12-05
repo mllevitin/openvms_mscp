@@ -2,6 +2,7 @@
  * Created by mlevitin & Codex.
  */
 
+#include "mscpd/wire/dlm.h"
 #include "mscpd/wire/mscp.h"
 #include "mscpd/wire/nisca.h"
 #include "mscpd/wire/scs.h"
@@ -247,6 +248,36 @@ static int print_ppd(struct mscpd_span bytes)
     return 0;
 }
 
+static int print_cluster(struct mscpd_span input)
+{
+    struct mscpd_cluster_header header;
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(input, &header);
+    if (status != MSCPD_WIRE_OK) {
+        (void)fprintf(stderr, "cluster header: %s\n", mscpd_wire_status_name(status));
+        return 2;
+    }
+    (void)printf("cluster seq=%" PRIu16 " ack=%" PRIu16 " rspid=%08" PRIx32
+        " facility=%u function=%u response=%u\n",
+        header.sequence, header.acknowledged, header.response_id,
+        (unsigned int)header.facility, (unsigned int)header.function, header.response ? 1U : 0U);
+    if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && !header.response
+        && header.function == MSCPD_DLM_NEW_LOCK) {
+        struct mscpd_dlm_new_lock lock;
+        status = mscpd_dlm_decode_new_lock(input, &lock);
+        if (status != MSCPD_WIRE_OK) {
+            (void)fprintf(stderr, "NEWLOCK: %s\n", mscpd_wire_status_name(status));
+            return 2;
+        }
+        (void)printf("NEWLOCK mode=%u process_lock=%08" PRIx32 " name_hex=",
+            (unsigned int)lock.mode, lock.process_lock);
+        for (size_t i = 0; i < lock.name.size; ++i) {
+            (void)printf("%02x", (unsigned int)lock.name.data[i]);
+        }
+        (void)putchar('\n');
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     uint8_t bytes[INPUT_LIMIT];
@@ -254,7 +285,7 @@ int main(int argc, char **argv)
     struct mscpd_span input;
 
     if (argc != 3) {
-        (void)fprintf(stderr, "usage: %s frame|mscp|block-lp|ppd FILE.hex\n", argv[0]);
+        (void)fprintf(stderr, "usage: %s frame|mscp|block-lp|ppd|cluster FILE.hex\n", argv[0]);
         return 64;
     }
     if (!load_hex(argv[2], bytes, sizeof(bytes), &length)) {
@@ -271,6 +302,9 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "block-lp") == 0) {
         return print_block_lp(input);
+    }
+    if (strcmp(argv[1], "cluster") == 0) {
+        return print_cluster(input);
     }
     if (strcmp(argv[1], "ppd") == 0) {
         return print_ppd(input);
