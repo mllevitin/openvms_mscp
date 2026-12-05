@@ -1,0 +1,52 @@
+<!-- SPDX-License-Identifier: Apache-2.0
+     Created by mlevitin & Codex. -->
+
+# Cluster locking on MSCP-served disks
+
+This plan covers two OpenVMS nodes sharing a writable Files-11 volume served by one instance of `mscpd`. The first deliverable is a two-node RMS test that detects a lost update to a single record. Test results are pending.
+
+## Who owns each resource?
+
+OpenVMS XQP and RMS request locks from the OpenVMS distributed lock manager (DLM). The cluster member mastering a resource arbitrates incompatible requests. A standalone storage controller receives block requests. An application can hold a record lock while the controller sees no traffic at all. [OpenVMS Cluster Systems, §§2.6–2.8](https://docs.vmssoftware.com/vsi-openvms-cluster-systems/)
+
+| Scenario | What requires coordination | Observable result |
+| --- | --- | --- |
+| RMS file sharing | A process opens a file for particular operations and grants other streams specific sharing rights. | Compatible opens succeed on both nodes. A conflicting open fails while the first is held and succeeds after close. |
+| RMS record updates | Two streams open the same indexed or relative file for shared update and request incompatible access to the same key or relative record number. | A no-wait request reports a locked record. A waiting request obtains it after release and sees the preceding update. A different record can be updated while the first record remains locked when the chosen organization and access modes permit it. |
+| RMS buckets and buffers | Different keys in an indexed file can occupy a common bucket. Insertions can split buckets. RMS coordinates bucket access and the validity of cached data across nodes. | Every inserted key and acknowledged update survives lookup from the other node and a close and reopen. Repeat with RMS global buffers enabled and disabled. |
+| Files-11 metadata | XQP coordinates file access, directory changes, space allocation and cached file information. Two writers can contend here even when they use different files. | Concurrent creation, extension and rename within one directory leave the expected file identities, contents and lengths after reopen. Volume structure checks pass. |
+| Application-defined resources | Cooperating programs can use a named lock for a database object, a shared sequence number, or election of a single worker. Applications using user-interlocked file sharing must supply their own coordination. | Compatible modes coexist, an incompatible request waits or fails as requested, and a waiting peer proceeds after release. A database's transaction and recovery guarantees require tests of that database. |
+| Cluster services | Distributed queues use the DLM for notifications, device allocation coordinates ownership, and host-based volume shadowing uses it to coordinate a shadow set. | These are OpenVMS service workloads. Exercising them requires the relevant service or devices and has a separate acceptance criterion from RMS shared update. |
+| Owner loss | Process rundown releases process-owned locks. Loss of a member can also require the surviving cluster to rebuild lock state. | A surviving waiter makes progress after rundown or cluster recovery. Previously confirmed data is readable. Loss of a storage path with both members alive is a separate case. |
+
+RMS documents both the organization-specific sharing rules and options that deliberately bypass ordinary record locking. Use regular RMS locking for the record conflict tests. A user-interlocked sequential file, for example, leaves buffer and end-of-file coordination to the application. [Guide to OpenVMS File Applications, §§3.7 and 7.1–7.3](https://docs.vmssoftware.com/guide-to-openvms-file-applications/) · [Programming Concepts Manual, vol. I, ch. 7](https://docs.vmssoftware.com/vsi-openvms-programming-concepts-manual-volume-i/) · [Volume Shadowing Guide, §1.4](https://docs.vmssoftware.com/docs/vsi-openvms-volume-shadowing-guide.pdf#page=18)
+
+## Current controller behavior
+
+The MSCP target advertises multi-host support, tracks each host's online state and arbitrates exclusive access to a whole unit. Commands from all clients share a per-disk queue. The target checks overlapping write ranges and submits ready writes in order. Those mechanisms implement the storage side of the contract. Previously, two OpenVMS nodes mounted the same disk, wrote separate files concurrently and verified each other's data. The test below adds an observable conflict on the very same record. [Unit access](../src/mscp/unit_access.c) · [MSCP dispatch and write completion](../src/mscp/target.c) · [Controller architecture](ARCHITECTURE.md) · [Project history](HISTORY.md)
+
+## Hardware and timing
+
+Planning, client development and offline controller regression can proceed with the cluster powered down. Book the cluster for step 2, starting with compilation and the reference run. The acceptance setup needs two physical cluster members (VAX 7.3 and Alpha 8.4), an existing writable test directory on a cluster-mounted OpenVMS-served Files-11 disk, and a separate writable test volume served by Linux x86-64 on the cluster Ethernet. An existing scratch disk image suffices. Both paths use ordinary file operations on mounted volumes. Fibre Channel, tape, Itanium and PowerPC are outside the equipment requirements. The member-departure experiment additionally requires the survivor to retain quorum.
+
+## Implementation and acceptance
+
+1. **Build the two-node test harness.** Write portable OpenVMS C clients with holder and contender roles. Use native RMS and lock system services on VAX 7.3 and Alpha 8.4. Use a separate control channel for phase acknowledgments, bounded deadlines and cleanup. Record the volume identity, file ID, key, role, immediate and completion status where applicable, old value and new value. Ensure both roles agree on the file ID and volume. A timeout alone cannot establish that a lock conflict occurred.
+
+2. **Prove the same-record case first.** Run each case on a known-good, cluster-mounted OpenVMS-served Files-11 disk, then on a scratch Files-11 volume served by Linux x86-64. Use identical file definitions, seed data, sharing modes and binaries on the two storage paths. Swap VAX and Alpha roles. Start with an indexed file, then repeat with a relative file.
+
+   - Seed value 0. A reads the record for update and holds it. B requests it for update without waiting and must receive `RMS$_RLK`. A updates it to 1 and releases it. B must read 1, update it to 2, and release it. Both nodes must read 2 after reopen.
+   - Repeat with `RAB$V_WAT` and an outstanding asynchronous request. Establish that B is waiting before A releases. Record the completion status and returned value. Check that the wait ends after release. Use the ordinary update/unlock semantics of the selected RMS mode.
+   - Use a second record in a different bucket as a control for independent updates. Run a separate repeated increment workload on one record with both writers and assert the exact total after reopen.
+
+3. **Cover file and filesystem sharing.** Test compatible and conflicting file opens. Add disjoint keys in the same indexed file, enough inserts to force a bucket split, and verification by sequential scan and key lookup. Run the buffer variants from the table. On both nodes create, extend and rename files in one test directory. Verify their IDs, lengths and data. Run `ANALYZE/DISK_STRUCTURE` on the quiescent scratch volume.
+
+4. **Exercise DLM independently of the disk.** Have both programs request the same resource name, scope and parent. Check compatible protected reads, an incompatible exclusive request, no-queue and waiting behavior, a blocking AST, conversion, and explicit release. Pass a generation number through a 16-byte lock value block for VAX/Alpha compatibility. Follow with a run in which the named lock protects a small, flushed on-disk update. The first run isolates VMS lock behavior. The second also tests data visibility through the controller. [Lock modes, conversions and value blocks](https://docs.vmssoftware.com/vsi-openvms-programming-concepts-manual-volume-i/)
+
+5. **Separate failure domains.** First exercise exit of the holder process with a process-owned lock outstanding. Then cover a storage path interruption while the holder remains a live cluster member, using the reference run to establish expected RMS behavior. Record I/O errors or retries separately from lock grants. Test departure of a VMS member separately with a surviving quorate configuration. Use markers for the last application-confirmed value and the operation still in flight. Report ambiguous completions as such.
+
+6. **Classify differences and fix the responsible layer.** A reference run with an unexpected result calls for checking RMS flags, process resource scope or cluster state first. If only the MSCP-served disk differs, correlate the two client transcripts with unit identity, MSCP status, block request ordering, durable write completion and reconnect handling. Add a regression for the first demonstrated controller defect, make the smallest fix on this branch, and rerun both storage paths. Acceptance requires matching documented outcomes and final data in both role assignments. Record failures and untested cases explicitly.
+
+## If Linux must own a cluster lock
+
+A different product requirement would be for a Linux process to request an OpenVMS lock, receive a blocking AST or master a resource after an OpenVMS member departs. A disk I/O test cannot demonstrate that capability. Start with an architecture decision naming the Linux consumer, how it joins the same lock domain, and which failure guarantees it requires. For native cluster participation, specify membership and quorum transitions, resource directories and mastering, lock grants and conversions, wait queues, notifications, value blocks, and recovery after node loss or partition. The first acceptance case would be contention between one Linux owner and one OpenVMS owner on a named resource without disk I/O. This work has a separate scope from shared RMS access on a served disk.
