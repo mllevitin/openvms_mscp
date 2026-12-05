@@ -56,7 +56,11 @@ done
 
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/wire/tmscp.c tests/unit/test_tmscp_wire.c -o "$build_dir/mscpd-tmscp-wire-tests"
 
-"$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/wire/mscp.c src/wire/nisca.c src/wire/scs.c src/wire/decode_main.c -o "$build_dir/mscpd-wire-decode"
+"$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/wire/cluster.c src/wire/dlm.c src/wire/mscp.c src/wire/nisca.c src/wire/scs.c src/wire/decode_main.c -o "$build_dir/mscpd-wire-decode"
+
+"$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/wire/dlm.c src/wire/cluster.c tests/unit/test_cluster_wire.c -o "$build_dir/mscpd-cluster-wire-tests"
+"$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/wire/dlm.c tests/unit/test_dlm_wire.c -o "$build_dir/mscpd-dlm-wire-tests"
+"$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/dlm/resource.c tests/unit/test_dlm_resource.c -o "$build_dir/mscpd-dlm-resource-tests"
 
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror -pthread src/storage/backend.c src/storage/block_backend.c src/storage/file_backend.c src/storage/optical_backend.c src/storage/range.c src/daemon/storage_worker.c tests/storage/test_storage.c -o "$build_dir/mscpd-storage-tests"
 
@@ -104,6 +108,9 @@ done
 
 if [ "${MSCPD_BUILD_ONLY:-0}" != 1 ]; then
     run_test "$build_dir/mscpd-yaml-config-tests"
+    run_test "$build_dir/mscpd-cluster-wire-tests"
+    run_test "$build_dir/mscpd-dlm-wire-tests"
+    run_test "$build_dir/mscpd-dlm-resource-tests"
     run_test "$build_dir/mscpd-shutdown-tests"
     run_test "$build_dir/mscpd-unit-tests"
     run_test "$build_dir/mscpd-tmscp-wire-tests"
