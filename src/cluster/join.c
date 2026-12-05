@@ -14,18 +14,52 @@ static bool same_incarnation(const struct mscpd_cluster_identity *a, const struc
     return same_system(a, b) && a->incarnation == b->incarnation;
 }
 
-bool mscpd_join_begin(struct mscpd_join *join, uint32_t transaction,
-    const struct mscpd_cluster_identity *local, const struct mscpd_cluster_identity *coordinator)
+enum mscpd_wire_status mscpd_join_receive_lock(struct mscpd_join *join,
+    uint32_t *highest_seen, bool ready, const struct mscpd_cluster_identity *local,
+    const struct mscpd_cluster_identity *peer, struct mscpd_span input, bool *accepted)
 {
-    if (join == NULL || local == NULL || coordinator == NULL
-        || join->phase != MSCPD_JOIN_IDLE || same_system(local, coordinator)) {
-        return false;
+    static const uint8_t zero[6] = {0};
+    struct mscpd_cluster_header header;
+    uint32_t transaction;
+    uint64_t timestamp;
+    if (join == NULL || highest_seen == NULL || accepted == NULL || local == NULL || peer == NULL
+        || local->incarnation == 0U || peer->incarnation == 0U
+        || same_system(local, peer) || memcmp(local->system_id, zero, sizeof(zero)) == 0
+        || memcmp(peer->system_id, zero, sizeof(zero)) == 0) {
+        return MSCPD_WIRE_INVALID;
     }
-    join->local = *local;
-    join->coordinator = *coordinator;
-    join->transaction = transaction;
-    join->phase = MSCPD_JOIN_COLLECTING;
-    return true;
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(input, &header);
+    if (status != MSCPD_WIRE_OK) {
+        return status;
+    }
+    if (header.facility != 1U || header.response || header.function != 3U) {
+        return MSCPD_WIRE_UNSUPPORTED;
+    }
+    if (input.size < 28U) {
+        return MSCPD_WIRE_TRUNCATED;
+    }
+    if (input.data[16] != 0x20U || input.data[17] != 2U) {
+        return MSCPD_WIRE_UNSUPPORTED;
+    }
+    (void)mscpd_wire_read_le32(input, 12U, &transaction);
+    (void)mscpd_wire_read_le64(input, 20U, &timestamp);
+    /* The comparison is modulo 2^32. Only a strictly newer transaction can
+     * claim the transition. A busy node still remembers the new number. */
+    uint32_t difference = *highest_seen - transaction;
+    *accepted = false;
+    if ((difference & UINT32_C(0x80000000)) == 0U) {
+        return MSCPD_WIRE_OK;
+    }
+    *highest_seen = transaction;
+    if (ready && join->phase == MSCPD_JOIN_IDLE) {
+        join->local = *local;
+        join->coordinator = *peer;
+        join->transaction = transaction;
+        join->timestamp = timestamp;
+        join->phase = MSCPD_JOIN_COLLECTING;
+        *accepted = true;
+    }
+    return MSCPD_WIRE_OK;
 }
 
 /* The data on either side of the standard transaction subheader is

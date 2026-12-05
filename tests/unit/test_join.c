@@ -68,8 +68,34 @@ int main(void)
     uint8_t *p = bytes + 1U;
     struct mscpd_span msg = {p, 132U};
 
-    CHECK(mscpd_join_begin(&view, 9U, &local, &peer));
-    CHECK(!mscpd_join_begin(&view, 10U, &local, &peer));
+    uint32_t highest_seen = 0U;
+    bool accepted = false;
+    p[8] = 1U; p[9] = 3U; p[16] = 0x20U; p[17] = 2U;
+    highest_seen = UINT32_MAX;
+    CHECK(mscpd_join_receive_lock(&view, &highest_seen, false, &local, &peer, msg, &accepted)
+        == MSCPD_WIRE_OK && !accepted && highest_seen == 0U);
+    highest_seen = UINT32_C(0x80000000);
+    CHECK(mscpd_join_receive_lock(&view, &highest_seen, false, &local, &peer, msg, &accepted)
+        == MSCPD_WIRE_OK && !accepted && highest_seen == 0U);
+    p[12] = 8U;
+    CHECK(mscpd_join_receive_lock(&view, &highest_seen, false, &local, &peer, msg, &accepted)
+        == MSCPD_WIRE_OK && !accepted && highest_seen == 8U);
+    for (size_t size = 0U; size < 28U; ++size) {
+        CHECK(mscpd_join_receive_lock(&view, &highest_seen, true, &local, &peer,
+            (struct mscpd_span){p, size}, &accepted) == MSCPD_WIRE_TRUNCATED);
+    }
+    CHECK(mscpd_join_receive_lock(&view, &highest_seen, true, &local, &peer, msg, &accepted)
+        == MSCPD_WIRE_OK && !accepted && view.phase == MSCPD_JOIN_IDLE);
+    p[9] = 4U;
+    CHECK(mscpd_join_receive_lock(&view, &highest_seen, true, &local, &peer, msg, &accepted)
+        == MSCPD_WIRE_UNSUPPORTED);
+    p[9] = 3U; p[12] = 9U; p[20] = 32U;
+    CHECK(mscpd_join_receive_lock(&view, &highest_seen, true, &local, &peer, msg, &accepted)
+        == MSCPD_WIRE_OK && accepted && view.timestamp == 32U);
+    p[12] = 10U;
+    CHECK(mscpd_join_receive_lock(&view, &highest_seen, true, &local, &peer, msg, &accepted)
+        == MSCPD_WIRE_OK && !accepted && highest_seen == 10U && view.transaction == 9U);
+    p[12] = 9U;
     p[8] = 1U; p[12] = 9U; p[16] = 0x20U; p[17] = 2U;
     node_description(p, &local, UINT32_C(0x50006));
     ++stale.incarnation;

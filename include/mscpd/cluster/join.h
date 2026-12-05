@@ -24,12 +24,13 @@ struct mscpd_cluster_member {
 };
 
 /* Staging for a node joining an existing cluster. The caller owns the
- * coordinator connection and validates the coordination lock before begin.
+ * verified SCS connection to the coordinator.
  * Bind the staging object to that connection generation. Discard its state
  * on channel loss. A committed view still requires recovery and quorum. */
 struct mscpd_join {
     enum mscpd_join_phase phase;
     uint32_t transaction;
+    uint64_t timestamp;
     struct mscpd_cluster_identity local, coordinator;
     struct mscpd_cluster_member members[MSCPD_CLUSTER_SLOTS];
     uint16_t previous_sequence[MSCPD_CLUSTER_SLOTS];
@@ -37,8 +38,12 @@ struct mscpd_join {
     struct mscpd_cluster_join proposal;
 };
 
-bool mscpd_join_begin(struct mscpd_join *join, uint32_t transaction,
-    const struct mscpd_cluster_identity *local, const struct mscpd_cluster_identity *coordinator);
+/* Share highest_seen across peer connections for the local incarnation.
+ * A valid request can be declined while another transition is active.
+ * On a decoding error, both the join and the observed transaction remain intact. */
+enum mscpd_wire_status mscpd_join_receive_lock(struct mscpd_join *join,
+    uint32_t *highest_seen, bool ready, const struct mscpd_cluster_identity *local,
+    const struct mscpd_cluster_identity *peer, struct mscpd_span message, bool *accepted);
 /* For DESC, supply the described endpoint's independently established identity
  * (including the local endpoint). VEC needs no endpoint argument. */
 enum mscpd_wire_status mscpd_join_description(struct mscpd_join *join,
