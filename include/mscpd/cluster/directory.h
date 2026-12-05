@@ -1,0 +1,28 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Created by mlevitin & Codex.
+ */
+#ifndef MSCPD_CLUSTER_DIRECTORY_H
+#define MSCPD_CLUSTER_DIRECTORY_H
+
+#include "mscpd/cluster/join.h"
+
+struct mscpd_directory_range {
+    uint32_t csid;
+    uint32_t end; /* Exclusive upper bound of this member's directory slots. */
+};
+
+struct mscpd_dlm_directory {
+    size_t count;
+    struct mscpd_directory_range ranges[MSCPD_CLUSTER_SLOTS];
+};
+
+/* Build from the prepared or committed membership and each occupied CSID
+ * slot's STATUS weight. A directory built from a proposal is provisional. */
+bool mscpd_directory_build(const struct mscpd_join *view,
+    const uint16_t weights[MSCPD_CLUSTER_SLOTS], struct mscpd_dlm_directory *directory);
+
+/* Return a full CSID for the resource's 16-bit directory hash, including
+ * local destinations. An empty directory has no owner and returns zero. */
+uint32_t mscpd_directory_lookup(const struct mscpd_dlm_directory *directory, uint16_t hash);
+
+#endif

@@ -5,6 +5,7 @@
 #include "mscpd/net/packet.h"
 #include "mscpd/cluster/initial.h"
 #include "mscpd/cluster/admission.h"
+#include "mscpd/cluster/directory.h"
 #include "mscpd/config/yaml.h"
 #include "mscpd/daemon/storage_worker.h"
 #include "mscpd/daemon/tape_worker.h"
@@ -4123,6 +4124,46 @@ static bool candidate_status(struct active_peer *peer, struct mscpd_span input)
     return request_admission(runtime);
 }
 
+/* Use weights from the same authenticated paths that supplied the identities
+ * during DESC. Keep this table provisional throughout a preparation probe. */
+static bool prepare_directory(const struct active_runtime *runtime)
+{
+    const struct mscpd_join *join = runtime->admission;
+    uint16_t weights[MSCPD_CLUSTER_SLOTS] = {0};
+    struct mscpd_dlm_directory directory;
+    for (size_t slot = 0U; slot < MSCPD_CLUSTER_SLOTS; ++slot) {
+        const struct mscpd_cluster_member *m = &join->members[slot];
+        if (m->csid == 0U || memcmp(m->identity.system_id, join->local.system_id, 6U) == 0) {
+            continue;
+        }
+        size_t i;
+        for (i = 0U; i < runtime->peer_count; ++i) {
+            const struct active_peer *peer = &runtime->peers[i];
+            if (peer->cluster_link.connected && peer->cm_has_status && peer->cm_status.member
+                && peer->remote_ppd_incarnation == m->identity.incarnation
+                && memcmp(peer->remote_scs_system_id, m->identity.system_id, 6U) == 0) {
+                weights[slot] = peer->cm_status.lock_directory_weight;
+                break;
+            }
+        }
+        if (i == runtime->peer_count) {
+            return false;
+        }
+    }
+    if (!mscpd_directory_build(join, weights, &directory)) {
+        return false;
+    }
+    uint32_t start = 0U;
+    for (size_t i = 0U; i < directory.count; ++i) {
+        const struct mscpd_directory_range *range = &directory.ranges[i];
+        (void)printf("layer=dlm action=proposed_directory csid=%08" PRIx32
+            " weight=%u first=%" PRIu32 " last=%" PRIu32 "\n", range->csid,
+            (unsigned int)weights[range->csid & UINT16_MAX], start, range->end - 1U);
+        start = range->end;
+    }
+    return true;
+}
+
 static bool stage_admission_request(struct active_peer *peer, struct mscpd_span input,
     const struct mscpd_cluster_header *header)
 {
@@ -4161,6 +4202,9 @@ static bool stage_admission_request(struct active_peer *peer, struct mscpd_span 
         if (mscpd_cm_slots_complete(join) && mscpd_wire_read_le64(input, 32U, &formation) == MSCPD_WIRE_OK
             && formation == peer->cm_status.formation_time) {
             status = mscpd_join_prepare(join, input);
+            if (status == MSCPD_WIRE_OK && !prepare_directory(runtime)) {
+                status = MSCPD_WIRE_INVALID;
+            }
         }
         /* This mode ends before commitment. A positive JOIN reply permits
          * the coordinator to change cluster membership and start recovery. */

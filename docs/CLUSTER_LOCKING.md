@@ -192,3 +192,18 @@ Linux x86-64 and NetBSD amd64 each completed this exchange with a cluster of
 OpenVMS VAX 7.3 and Alpha 8.3 under emulation. Alpha coordinated both attempts.
 The two OpenVMS nodes remained members and passed a conflicting named-lock
 test after each attempt.
+
+### Resource directory placement
+
+The resource directory tells a requester where to look for the current
+resource master. Each prepared proposal reports the directory ranges that
+would take effect on commitment. Members contribute slots in ascending CSID
+index order. Their `LOCKDIRWT` values set the lengths of those ranges. When
+every member advertises zero, each member contributes one slot. This means a
+joining Unix node with zero weight can acquire directory duties. Voting weight
+and directory weight are independent.
+
+The directory slot for a resource is its unsigned 16-bit directory hash
+modulo the total number of slots. `mscpd_directory_lookup` returns the full
+CSID of the responsible directory node. The member runtime must use the
+committed view and the appropriate recovery state before routing a lock.

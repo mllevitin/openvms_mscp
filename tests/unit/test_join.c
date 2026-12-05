@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Created by mlevitin & Codex.
  */
+#include "mscpd/cluster/directory.h"
 #include "mscpd/cluster/initial.h"
 #include "mscpd/cluster/admission.h"
 #include "mscpd/cluster/join.h"
@@ -201,9 +202,48 @@ static int test_admission(void)
     return 0;
 }
 
+static int test_directory(void)
+{
+    struct mscpd_join view = {0};
+    struct mscpd_dlm_directory directory = {0};
+    uint16_t weights[MSCPD_CLUSTER_SLOTS] = {0};
+    const uint32_t a = UINT32_C(0x70004), b = UINT32_C(0x30018), c = UINT32_C(0x100ff);
+    view.phase = MSCPD_JOIN_PREPARED;
+    CHECK(mscpd_directory_lookup(&directory, 0U) == 0U);
+    CHECK(!mscpd_directory_build(&view, weights, &directory));
+    view.members[4].csid = a;
+    view.members[24].csid = b;
+    view.members[255].csid = c;
+    weights[1] = UINT16_MAX; /* Stale weight for an empty slot. */
+    CHECK(mscpd_directory_build(&view, weights, &directory) && directory.count == 3U);
+    const uint32_t equal[] = {a, b, c};
+    for (uint32_t h = 0U; h <= UINT16_MAX; ++h) {
+        CHECK(mscpd_directory_lookup(&directory, (uint16_t)h) == equal[h % 3U]);
+    }
+    weights[4] = 2U;
+    weights[255] = 3U;
+    view.phase = MSCPD_JOIN_REBUILD;
+    CHECK(mscpd_directory_build(&view, weights, &directory) && directory.count == 2U);
+    for (uint32_t h = 0U; h <= UINT16_MAX; ++h) {
+        CHECK(mscpd_directory_lookup(&directory, (uint16_t)h) == (h % 5U < 2U ? a : c));
+    }
+    weights[4] = UINT16_MAX;
+    weights[255] = UINT16_MAX;
+    CHECK(mscpd_directory_build(&view, weights, &directory));
+    CHECK(directory.ranges[1].end == UINT32_C(131070));
+    CHECK(mscpd_directory_lookup(&directory, UINT16_MAX) == c);
+    view.members[4].csid = c;
+    CHECK(!mscpd_directory_build(&view, weights, &directory));
+    CHECK(mscpd_directory_lookup(&directory, UINT16_MAX) == c);
+    view.phase = MSCPD_JOIN_COLLECTING;
+    CHECK(!mscpd_directory_build(&view, weights, &directory));
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_admission() == 0);
+    CHECK(test_directory() == 0);
     CHECK(test_initial_connect() == 0);
     const struct mscpd_cluster_identity local = {{2, 1}, UINT64_C(0x100000002)};
     const struct mscpd_cluster_identity peer = {{3, 1}, UINT64_C(0x200000003)};
