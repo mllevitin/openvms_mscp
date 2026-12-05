@@ -1716,6 +1716,30 @@ static void test_scs_outbound_directory(void)
     CHECK(!mscpd_scs_session_connection_info(client, rejected, &info));
     CHECK(mscpd_scs_session_connection_info(client, handle, &info));
     CHECK(info.state == MSCPD_SCS_CONNECTION_OPEN);
+
+    /* The directory's credit confirmation can arrive after local close starts. */
+    CHECK(mscpd_scs_session_release_application(client, handle, 11, record_scs, &from_client)
+        == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_disconnect(client, handle, 0, 12, record_scs, &from_client)
+        == MSCPD_SCS_SESSION_OK);
+    for (size_t i = 4; i < 6; ++i) {
+        CHECK(mscpd_scs_session_receive(server, 2,
+            (struct mscpd_span){from_client.sent[i], from_client.sent_size[i]},
+            13, record_scs, &from_server) == MSCPD_SCS_SESSION_OK);
+    }
+    CHECK(from_server.sent_count == 7U);
+    for (size_t i = 4; i < 7; ++i) {
+        CHECK(mscpd_scs_session_receive(client, 1,
+            (struct mscpd_span){from_server.sent[i], from_server.sent_size[i]},
+            14, record_scs, &from_client) == MSCPD_SCS_SESSION_OK);
+    }
+    CHECK(from_client.sent_count == 7U);
+    CHECK(mscpd_scs_session_receive(server, 2,
+        (struct mscpd_span){from_client.sent[6], from_client.sent_size[6]},
+        15, record_scs, &from_server) == MSCPD_SCS_SESSION_OK);
+    CHECK(!mscpd_scs_session_connection_info(client, handle, &info));
+    CHECK(from_client.counts[MSCPD_SCS_ACTION_CLOSE_CHANNEL] == 0U);
+    CHECK(from_server.counts[MSCPD_SCS_ACTION_CLOSE_CHANNEL] == 0U);
     mscpd_scs_session_destroy(client);
     mscpd_scs_session_destroy(server);
 }

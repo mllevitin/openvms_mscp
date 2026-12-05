@@ -865,7 +865,11 @@ static enum mscpd_scs_session_status receive_control(
             connection->local_connection, action, context);
         return MSCPD_SCS_SESSION_OK;
     case MSCPD_SCS_CR_RSP:
-        if (connection->state != MSCPD_SCS_CONNECTION_OPEN
+        /* A confirmation for credits already offered may cross our disconnect
+         * request. It settles the earlier credit grant until the peer closes. */
+        if ((connection->state != MSCPD_SCS_CONNECTION_OPEN
+                && connection->state != MSCPD_SCS_CONNECTION_DISCONNECT_SENT
+                && connection->state != MSCPD_SCS_CONNECTION_DISCONNECT_ACK)
             || control.common.credit > connection->credit_confirmation_pending) {
             return protocol_failure(session, action, context);
         }

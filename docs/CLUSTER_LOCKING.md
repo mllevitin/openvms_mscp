@@ -94,3 +94,9 @@ The first cross-platform acceptance test must use a system-wide named resource w
 The offline utility accepts `mscpd-wire-decode cluster FILE.hex` for an SCS application payload from the cluster connection. It prints the cluster header and decodes a new-lock request, including the counted resource name in hex. A response uses a different payload layout even when it carries the same function number.
 
 Membership and recovery require separate evidence. Establish a normal connection-manager join and quorum before accepting operations. Verify that a Unix node can master a resource and recover ownership after an orderly departure and after an unexpected member loss. Observe the surviving members, their agreed membership, resource master, grants and value-block validity. A participant without quorum must suspend lock grants. Run the same acceptance tests on Linux and NetBSD, then with both present.
+
+## Discovering the cluster service
+
+The finite-duration Ethernet diagnostic accepts `--lookup-process 'VMS$VAXcluster'` with its standard interface, controller identity and peer options. Use a distinct identity on the cluster LAN. The diagnostic opens the remote SCS directory, submits the case-sensitive process name and closes the connection after the reply. Each peer produces a `present` flag and its directory status word. OpenVMS returns `0001` for a registered process and `20a4` for an unknown name. A successful diagnostic exit means every configured peer answered and completed disconnect. The diagnostic publishes no disks or tapes.
+
+This exchange discovers a SYSAP. Cluster membership additionally requires the Connection Manager transaction and recovery steps described above.
