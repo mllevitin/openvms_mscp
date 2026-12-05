@@ -3,7 +3,7 @@
 
 # Cluster locking on MSCP-served disks
 
-This plan covers two OpenVMS nodes sharing a writable Files-11 volume served by one instance of `mscpd`. The first deliverable is a two-node RMS test that detects a lost update to a single record. Test results are pending.
+This plan covers two OpenVMS nodes sharing a writable Files-11 volume served by one instance of `mscpd`. The first deliverable is a two-node RMS test that detects a lost update to a single record. The indexed-file tests passed on emulated OpenVMS VAX 7.3 and Alpha 8.3.
 
 ## Who owns each resource?
 
@@ -27,7 +27,7 @@ The MSCP target advertises multi-host support, tracks each host's online state a
 
 ## Virtual and physical test environments
 
-The two-node RMS test runs under OpenVMS VAX 7.3 and OpenVMS Alpha 8.4. The operating systems can run on emulated machines. Use a cluster-mounted Files-11 scratch directory on an OpenVMS-served disk for the reference run and a second scratch volume served by Linux x86-64 for the comparison. The member-departure experiment also requires the survivor to retain quorum.
+The two-node RMS test has run under OpenVMS VAX 7.3 and OpenVMS Alpha 8.3. Alpha 8.4 remains a physical qualification target. The operating systems can run on emulated machines. Use a cluster-mounted Files-11 scratch directory on an OpenVMS-served disk for the reference run and a second scratch volume served by Linux x86-64 for the comparison. The member-departure experiment also requires the survivor to retain quorum.
 
 A virtual setup can use SIMH (MicroVAX 3900), AXPbox (AlphaServer ES40 with a DE500) and QEMU (Linux x86-64 with a virtio Ethernet interface). Connect the three NICs to a single isolated Ethernet bridge with distinct addresses. NISCA uses Ethernet type `0x6007`; check frame delivery across the bridge. Use private system disk copies and a dedicated writable data image. AXPbox provides an [OpenVMS installation guide](https://github.com/lenticularis39/axpbox/wiki/OpenVMS-installation-guide).
 
@@ -35,7 +35,7 @@ Before recording a result, confirm both guest versions, both members in the same
 
 ## Running the first same-record test
 
-The [native OpenVMS C client](../tests/openvms/rms_pair.c) implements the no-wait indexed-file case. Native compilation and cluster acceptance are pending. Copy the source to each member and run these DCL commands from the directory containing it. Define the foreign command in each terminal.
+The [native OpenVMS C client](../tests/openvms/rms_pair.c) implements both immediate and waiting requests for the same indexed record. Copy the source to each member and run these DCL commands from the directory containing it. Define the foreign command in each terminal.
 
 ```text
 $ CC RMS_PAIR.C
@@ -49,6 +49,10 @@ Choose a **new file name** in an existing shared scratch directory. In the examp
 2. On B, start `RMS_PAIR contender TEST_DISK:[SCRATCH]PAIR01.IDX;1`. Paste A's `HELD` line into B. B must receive `RMS$_RLK` from its own synchronous keyed GET before it prints `LOCKED`. Paste that line into A.
 3. A updates the value to 1 and closes the file. Paste its `RELEASED` line into B. B reads 1, writes 2, closes, reopens and reads 2. Paste B's `UPDATED` line into A. A also reopens and checks for 2.
 4. Require `PASS` and successful OpenVMS image status on **both** nodes. Keep both transcripts. Repeat with the roles reversed, then run both directions on the other storage path. A file-ID or device-ID mismatch is a setup failure. Resolve naming or routing before interpreting the locking result.
+
+For the waiting case, append `wait` to both commands. Relay `PENDING` in place of `LOCKED`. After the immediate conflict, the contender submits a second GET with the asynchronous, wait and timeout options. It checks for `RMS$_PENDING` and a zero initial completion status before signaling the holder. The holder updates and releases. The contender calls `SYS$WAIT` on the outstanding request and verifies the returned record contains 1. Use the remaining phase lines as above.
+
+Eight runs passed across the two OpenVMS architectures. Both assignments of holder and contender passed on the OpenVMS-served reference disk and the Linux-served disk, with and without waiting. In the four waiting runs both the wait return and the completed GET reported success. In all eight runs each process reopened the file, read 2 and returned `SS$_NORMAL`. Linux served the disk. The two OpenVMS members managed the record locks.
 
 Console input is independent of the disk under test. Missing input, EOF, a phase from the same node, a changed peer, a wrong file identity, unexpected RMS status or data all prevent a passing pair. On interruption, exit the remaining image before starting a fresh run.
 
@@ -70,6 +74,10 @@ Console input is independent of the disk under test. Missing input, EOF, a phase
 
 6. **Classify differences and fix the responsible layer.** A reference run with an unexpected result calls for checking RMS flags, process resource scope or cluster state first. If only the MSCP-served disk differs, correlate the two client transcripts with unit identity, MSCP status, block request ordering, durable write completion and reconnect handling. Add a regression for the first demonstrated controller defect, make the smallest fix on this branch, and rerun both storage paths. Acceptance requires matching documented outcomes and final data in both role assignments. Record failures and untested cases explicitly.
 
-## If Linux must own a cluster lock
+## Native DLM membership on Unix
 
-A different product requirement would be for a Linux process to request an OpenVMS lock, receive a blocking AST or master a resource after an OpenVMS member departs. A disk I/O test cannot demonstrate that capability. Start with an architecture decision naming the Linux consumer, how it joins the same lock domain, and which failure guarantees it requires. For native cluster participation, specify membership and quorum transitions, resource directories and mastering, lock grants and conversions, wait queues, notifications, value blocks, and recovery after node loss or partition. The first acceptance case would be contention between one Linux owner and one OpenVMS owner on a named resource without disk I/O. This work has a separate scope from shared RMS access on a served disk.
+The implementation target is a Linux x86-64 or NetBSD amd64 member of the same lock domain as OpenVMS VAX and Alpha. A Unix process must be able to hold a named resource that blocks an OpenVMS process, and vice versa. Test this independently of the storage service. Give each member its own identity. Keep the standalone controller usable on its own.
+
+The first cross-platform acceptance test must use a system-wide named resource with identical name bytes on both platforms, no parent and compatible access scope. Exercise compatible grants, a conflicting no-queue request, an outstanding waiter, release, and transfer of a 16-byte value block. Repeat with the Unix and OpenVMS roles swapped. A successful RMS run with a Unix storage server does not exercise this interface.
+
+Membership and recovery require separate evidence. Establish a normal connection-manager join and quorum before accepting operations. Verify that a Unix node can master a resource and recover ownership after an orderly departure and after an unexpected member loss. Observe the surviving members, their agreed membership, resource master, grants and value-block validity. A participant without quorum must suspend lock grants. Run the same acceptance tests on Linux and NetBSD, then with both present.

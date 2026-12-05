@@ -133,11 +133,8 @@ static int close_file(struct indexed_file *f)
     return success("CLOSE", status, f->fab.fab$l_stv);
 }
 
-static int read_value(struct indexed_file *f, char value)
+static int check_value(struct indexed_file *f, char value)
 {
-    unsigned long status = sys$get(&f->rab);
-    if (!success("GET", status, f->rab.rab$l_stv))
-        return 0;
     if (f->rab.rab$w_rsz != RECORD_SIZE || memcmp(f->record, TEST_KEY, KEY_SIZE) != 0
         || f->record[KEY_SIZE] != value) {
         fprintf(stderr, "GET returned the wrong record or value (expected %c)\n", value);
@@ -145,6 +142,12 @@ static int read_value(struct indexed_file *f, char value)
     }
     printf("GET key=%s value=%c\n", TEST_KEY, value);
     return 1;
+}
+
+static int read_value(struct indexed_file *f, char value)
+{
+    unsigned long status = sys$get(&f->rab);
+    return success("GET", status, f->rab.rab$l_stv) && check_value(f, value);
 }
 
 static int write_value(struct indexed_file *f, char value)
@@ -193,16 +196,47 @@ static int receive_phase(struct run *run, const char *phase)
     return 1;
 }
 
-static int holder(struct indexed_file *f, struct run *run)
+static int holder(struct indexed_file *f, struct run *run, int wait_for_lock)
 {
     return open_file(f, run, 1) && write_value(f, '0') && close_file(f)
         && open_file(f, run, 0) && read_value(f, '0') && announce(run, "HELD")
-        && receive_phase(run, "LOCKED") && write_value(f, '1') && close_file(f)
+        && receive_phase(run, wait_for_lock ? "PENDING" : "LOCKED") && write_value(f, '1') && close_file(f)
         && announce(run, "RELEASED") && receive_phase(run, "UPDATED")
         && open_file(f, run, 0) && read_value(f, '2');
 }
 
-static int contender(struct indexed_file *f, struct run *run)
+/* Use the same outstanding GET through completion. The holder may update
+ * only after receiving PENDING, so a completed request cannot pass as a wait. */
+static int wait_for_record(struct indexed_file *f, const struct run *run)
+{
+    unsigned long status, initial, completion;
+    unsigned long saved_options = f->rab.rab$l_rop;
+    int pending;
+
+    f->rab.rab$l_rop |= RAB$M_WAT | RAB$M_TMO | RAB$M_ASY;
+    f->rab.rab$b_tmo = 90;
+    status = sys$get(&f->rab);
+    initial = f->rab.rab$l_sts;
+    printf("ASYNC GET returned=%08lX initial=%08lX\n", status, initial);
+    if (status != RMS$_PENDING) {
+        fprintf(stderr, "Expected RMS$_PENDING while holder owns the record\n");
+        return 0;
+    }
+    pending = initial == 0 && announce(run, "PENDING");
+    /* Drain the request even if the control channel failed. TMO bounds the
+     * record-lock wait and the alarm bounds the overall service wait. */
+    alarm(180);
+    status = sys$wait(&f->rab);
+    alarm(0);
+    completion = f->rab.rab$l_sts;
+    f->rab.rab$l_rop = saved_options;
+    printf("WAIT returned=%08lX completion=%08lX\n", status, completion);
+    return pending && success("WAIT", status, f->rab.rab$l_stv)
+        && success("ASYNC GET", completion, f->rab.rab$l_stv)
+        && check_value(f, '1');
+}
+
+static int contender(struct indexed_file *f, struct run *run, int wait_for_lock)
 {
     unsigned long status;
     if (!open_file(f, run, 0) || !receive_phase(run, "HELD"))
@@ -214,8 +248,14 @@ static int contender(struct indexed_file *f, struct run *run)
         return 0;
     }
     printf("GET key=%s RMS$_RLK=%08lX\n", TEST_KEY, status);
-    return announce(run, "LOCKED") && receive_phase(run, "RELEASED")
-        && read_value(f, '1') && write_value(f, '2') && close_file(f)
+    if (wait_for_lock) {
+        if (!wait_for_record(f, run) || !receive_phase(run, "RELEASED"))
+            return 0;
+    } else if (!announce(run, "LOCKED") || !receive_phase(run, "RELEASED")
+        || !read_value(f, '1')) {
+        return 0;
+    }
+    return write_value(f, '2') && close_file(f)
         && open_file(f, run, 0) && read_value(f, '2') && close_file(f)
         && announce(run, "UPDATED");
 }
@@ -225,9 +265,9 @@ int main(int argc, char **argv)
     struct indexed_file file = {0};
     struct run run = {0};
     size_t length;
-    int ok;
-    if (argc != 3 || (strcmp(argv[1], "holder") && strcmp(argv[1], "contender"))) {
-        fprintf(stderr, "Usage: rms_pair holder|contender device:[directory]fresh.idx;1\n");
+    int ok, wait_for_lock = argc == 4 && strcmp(argv[3], "wait") == 0;
+    if ((argc != 3 && !wait_for_lock) || (strcmp(argv[1], "holder") && strcmp(argv[1], "contender"))) {
+        fprintf(stderr, "Usage: rms_pair holder|contender device:[directory]fresh.idx;1 [wait]\n");
         return SS$_ABORT;
     }
     run.path = argv[2];
@@ -239,7 +279,8 @@ int main(int argc, char **argv)
     }
     if (!local_node(run.node))
         return SS$_ABORT;
-    ok = strcmp(argv[1], "holder") == 0 ? holder(&file, &run) : contender(&file, &run);
+    ok = strcmp(argv[1], "holder") == 0 ? holder(&file, &run, wait_for_lock)
+        : contender(&file, &run, wait_for_lock);
     if (!close_file(&file) || !ok || !announce(&run, "PASS"))
         return SS$_ABORT;
     return SS$_NORMAL;
