@@ -74,6 +74,17 @@ Console input is independent of the disk under test. Missing input, EOF, a phase
 
 6. **Classify differences and fix the responsible layer.** A reference run with an unexpected result calls for checking RMS flags, process resource scope or cluster state first. If only the MSCP-served disk differs, correlate the two client transcripts with unit identity, MSCP status, block request ordering, durable write completion and reconnect handling. Add a regression for the first demonstrated controller defect, make the smallest fix on this branch, and rerun both storage paths. Acceptance requires matching documented outcomes and final data in both role assignments. Record failures and untested cases explicitly.
 
+## Direct named-lock test on OpenVMS
+
+Build `tests/openvms/dlm_pair.c` using `CC DLM_PAIR.C` and `LINK DLM_PAIR.OBJ` on each member. Define the foreign command as for RMS_PAIR above. Use accounts with SYSLCK privilege and choose a fresh resource name of 1 to 31 bytes. Use the same name on both nodes.
+
+1. Run `DLM_PAIR holder named01` on the first member and wait for `HELD`. This image holds an exclusive system-wide lock and reports the master CSID returned by GETLKIW.
+2. Run `DLM_PAIR contender named01` on the other member. It acquires a null lock, checks that a no-queue conversion to exclusive returns `SS$_NOTQUEUED`, and submits a waiting conversion.
+3. Relay the contender's complete `QUEUED` line to the holder. The holder checks both its blocking AST and the master's conversion count before dequeuing with a 16-byte binary value. The contender waits for completion, checks all 16 bytes, queries the master CSID and dequeues.
+4. Require `PASS` and `SS$_NORMAL` from both images. Reverse the roles with a new name. Each image times out after 120 seconds.
+
+This test passed in both directions on emulated VAX 7.3 and Alpha 8.3. In these runs each initial holder mastered its resource. Both members reported the same master for each resource. Each holder observed one queued conversion. There was no mounted-volume dependency in this test.
+
 ## Native DLM membership on Unix
 
 The implementation target is a Linux x86-64 or NetBSD amd64 member of the same lock domain as OpenVMS VAX and Alpha. A Unix process must be able to hold a named resource that blocks an OpenVMS process, and vice versa. Test this independently of the storage service. Give each member its own identity. Keep the standalone controller usable on its own.

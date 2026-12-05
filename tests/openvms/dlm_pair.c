@@ -1,0 +1,153 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Created by mlevitin & Codex.
+ *
+ * Direct named-lock interoperation test. Build with the default 32-bit
+ * OpenVMS pointer ABI on both VAX and Alpha.
+ */
+#include <descrip.h>
+#include <lckdef.h>
+#include <lkidef.h>
+#include <lib$routines.h>
+#include <ssdef.h>
+#include <starlet.h>
+#include <signal.h>
+#include <stddef.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+struct lock_status {
+    volatile unsigned short status;
+    unsigned short reserved;
+    unsigned int id;
+    unsigned char value[16];
+};
+
+struct item {
+    unsigned short length, code;
+    void *address;
+    unsigned int *returned;
+};
+
+static const unsigned char payload[16] = {
+    0x00, 0x21, 0x43, 0x65, 0x87, 0xa9, 0xcb, 0xed,
+    0xff, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12
+};
+static volatile sig_atomic_t blocked;
+
+static void blocking_ast(void)
+{
+    blocked = 1;
+}
+
+static int success(const char *name, unsigned int status)
+{
+    if ((status & 1) != 0)
+        return 1;
+    fprintf(stderr, "%s status=%08X\n", name, status);
+    return 0;
+}
+
+static int lock_info(unsigned int id, unsigned int *master, unsigned int *converting)
+{
+    unsigned short iosb[4] = {0};
+    unsigned int ml = 0, cl = 0;
+    struct item items[3] = {{4, LKI$_MSTCSID, master, &ml},
+                            {4, LKI$_CVTCOUNT, converting, &cl}, {0}};
+    unsigned int s = sys$getlkiw(0, &id, items, iosb, 0, 0, 0);
+    if (ml != 4 || cl != 4 || *master == 0)
+        fprintf(stderr, "GETLKI lengths=%u/%u master=%08X conversions=%u\n",
+            (unsigned int)ml, (unsigned int)cl, *master, *converting);
+    return success("GETLKIW", s) && success("GETLKI completion", iosb[0])
+        && ml == 4 && cl == 4 && *master != 0;
+}
+
+static int holder(struct dsc$descriptor_s *name)
+{
+    struct lock_status lock = {0};
+    char input[80], expected[80];
+    unsigned int master = 0, converting = 0, s;
+    s = sys$enqw(0, LCK$K_EXMODE, &lock, LCK$M_SYSTEM, name,
+                 0, 0, 0, blocking_ast, 0, 0);
+    if (!success("ENQW EX", s) || !success("EX completion", lock.status)
+        || !lock_info(lock.id, &master, &converting))
+        return 0;
+    printf("HELD %s master=%08X\n", name->dsc$a_pointer, master);
+    fflush(stdout);
+    sprintf(expected, "QUEUED %s\n", name->dsc$a_pointer);
+    if (!fgets(input, sizeof(input), stdin) || strcmp(input, expected) != 0) {
+        fprintf(stderr, "Missing contender acknowledgement\n");
+        return 0;
+    }
+    /* Remote ENQ can return before the master has received the request. */
+    do {
+        if (!lock_info(lock.id, &master, &converting))
+            return 0;
+        if (!blocked || converting == 0)
+            sleep(1);
+    } while (!blocked || converting == 0);
+    printf("BLOCKING_AST conversions=%u master=%08X\n", converting, master);
+    return success("DEQ EX with value", sys$deq(lock.id, (void *)payload, 0, 0));
+}
+
+static int contender(struct dsc$descriptor_s *name)
+{
+    struct lock_status lock = {0};
+    unsigned int master = 0, converting = 0, ef = 0, s;
+    if (!success("LIB$GET_EF", lib$get_ef(&ef)))
+        return 0;
+    s = sys$enqw(ef, LCK$K_NLMODE, &lock, LCK$M_SYSTEM, name, 0, 0, 0, 0, 0, 0);
+    if (!success("ENQW NL", s) || !success("NL completion", lock.status))
+        return 0;
+    lock.status = 0;
+    s = sys$enqw(ef, LCK$K_EXMODE, &lock, LCK$M_CONVERT | LCK$M_NOQUEUE,
+                 0, 0, 0, 0, 0, 0, 0);
+    printf("NOQUEUE return=%08X completion=%04X\n", s, (unsigned int)lock.status);
+    if (s != SS$_NOTQUEUED && (!(s & 1) || lock.status != SS$_NOTQUEUED)) {
+        fprintf(stderr, "Expected SS$_NOTQUEUED\n");
+        return 0;
+    }
+    lock.status = 0;
+    s = sys$enq(ef, LCK$K_EXMODE, &lock, LCK$M_CONVERT | LCK$M_VALBLK,
+                0, 0, 0, 0, 0, 0, 0);
+    if (!success("ENQ conversion", s) || lock.status != 0) {
+        fprintf(stderr, "Conversion did not remain pending\n");
+        return 0;
+    }
+    printf("QUEUED %s\n", name->dsc$a_pointer);
+    fflush(stdout);
+    if (!success("WAITFR", sys$waitfr(ef)) || !success("conversion completion", lock.status)
+        || memcmp(lock.value, payload, sizeof(payload)) != 0
+        || !lock_info(lock.id, &master, &converting)) {
+        fprintf(stderr, "Conversion, value block or master verification failed\n");
+        return 0;
+    }
+    printf("GRANTED EX master=%08X value_bytes=%u\n", master, (unsigned int)sizeof(payload));
+    return success("DEQ EX", sys$deq(lock.id, 0, 0, 0))
+        && success("LIB$FREE_EF", lib$free_ef(&ef));
+}
+
+int main(int argc, char **argv)
+{
+    struct dsc$descriptor_s resource = {0, DSC$K_DTYPE_T, DSC$K_CLASS_S, 0};
+    int ok;
+    if (argc != 3 || (strcmp(argv[1], "holder") && strcmp(argv[1], "contender"))
+        || !argv[2][0] || strlen(argv[2]) > 31) {
+        fprintf(stderr, "Usage: DLM_PAIR holder|contender resource-name (1..31 bytes)\n");
+        return SS$_ABORT;
+    }
+    if (offsetof(struct lock_status, value) != 8 || sizeof(struct item) != 12) {
+        fprintf(stderr, "Wrong lock or item-list layout\n");
+        return SS$_ABORT;
+    }
+    resource.dsc$a_pointer = argv[2];
+    resource.dsc$w_length = (unsigned short)strlen(argv[2]);
+    /* A failed test exits the image, which runs down its process-owned locks. */
+    alarm(120);
+    ok = strcmp(argv[1], "holder") == 0 ? holder(&resource) : contender(&resource);
+    alarm(0);
+    if (!ok)
+        return SS$_ABORT;
+    printf("PASS %s %s\n", argv[1], argv[2]);
+    return SS$_NORMAL;
+}
