@@ -171,3 +171,24 @@ disabled. Each peer must supply its own STATUS. The reported quorum and votes
 belong to the sending node. A remote STATUS grants no membership or locks to
 the client. The offline decoder also displays the sender's expected votes,
 lock directory weight, and software version.
+
+Select `--cluster-prepare` to exercise admission of a fresh, nonvoting Unix
+candidate into an existing cluster. Configure a separate Unix identity and a
+path to each current member. Each peer receives a candidate STATUS with zero
+votes, zero lock directory weight and no saved cluster generation. Once the
+members report a common formation time, the client sends ENTER to the member
+with the highest advertised protocol version and ECO.
+
+The coordinator assigns a transition number and sends its coordination LOCK,
+node descriptions, empty vector slots and a phase-one JOIN. The client matches
+each described system and incarnation to its local identity or an established
+PPD path and checks all 256 slots against the proposed view. It declines the
+proposal using the coordinator's response ID. Success requires UNLOCK for that
+transaction and a completed SCS disconnect on every path. The coordination
+LOCK serializes a membership change. A named application lock requires a
+committed member, quorum and a functioning distributed lock manager.
+
+Linux x86-64 and NetBSD amd64 each completed this exchange with a cluster of
+OpenVMS VAX 7.3 and Alpha 8.3 under emulation. Alpha coordinated both attempts.
+The two OpenVMS nodes remained members and passed a conflicting named-lock
+test after each attempt.

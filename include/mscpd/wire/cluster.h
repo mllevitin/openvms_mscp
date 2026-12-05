@@ -39,7 +39,8 @@ struct mscpd_cluster_connect {
 /* Standard Connection Manager status on a negotiated P27 connection. */
 struct mscpd_cluster_status {
     struct mscpd_cluster_header header;
-    bool member;
+    bool member, shutting_down;
+    uint32_t highest_transaction;
     uint16_t members, node_quorum, node_votes, expected_votes, lock_directory_weight;
     uint64_t formation_time;
     uint8_t software_version[8];

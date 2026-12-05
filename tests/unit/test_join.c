@@ -2,6 +2,7 @@
  * Created by mlevitin & Codex.
  */
 #include "mscpd/cluster/initial.h"
+#include "mscpd/cluster/admission.h"
 #include "mscpd/cluster/join.h"
 #include <stdio.h>
 #include <string.h>
@@ -125,8 +126,84 @@ static int test_barriers(struct mscpd_join *view)
     return 0;
 }
 
+static int test_admission(void)
+{
+    struct mscpd_cm_stream stream = {0};
+    struct mscpd_cluster_header incoming = {.sequence = 1U};
+    struct mscpd_candidate_status node = {.software_version = "10.1    ",
+        .reference_time = UINT64_C(0x10aabbccddeeff11), .vc_timeout_seconds = 8U, .uptime_seconds = 19U};
+    struct mscpd_cluster_header h;
+    struct mscpd_cluster_status report;
+    struct mscpd_join join = {0};
+    uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE + 2U];
+    struct mscpd_mut_span out = {bytes + 1U, MSCPD_CLUSTER_P27_MESSAGE_SIZE};
+    struct mscpd_span input = {out.data, out.size};
+    memset(bytes, 0xee, sizeof(bytes));
+    CHECK(mscpd_cm_received(&stream, &incoming));
+    CHECK(!mscpd_cm_received(&stream, &incoming));
+    incoming.sequence = 2U;
+    incoming.acknowledged = 1U;
+    CHECK(!mscpd_cm_received(&stream, &incoming) && stream.received == 1U);
+    for (size_t size = 0U; size < out.size; ++size) {
+        struct mscpd_mut_span small = {out.data, size};
+        CHECK(mscpd_cm_candidate_status(&node, &stream, small) == MSCPD_WIRE_NO_SPACE);
+        CHECK(mscpd_cm_first_enter(&stream, small) == MSCPD_WIRE_NO_SPACE);
+        CHECK(mscpd_cm_ack(&stream, small) == MSCPD_WIRE_NO_SPACE);
+        CHECK(out.data[0] == 0xeeU);
+    }
+    CHECK(mscpd_cm_candidate_status(&node, &stream, out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_OK);
+    CHECK(!report.member && report.members == 0U && report.node_votes == 0U);
+    CHECK(report.node_quorum == 1U && report.expected_votes == 1U && report.formation_time == 0U);
+    CHECK(report.header.sequence == 1U && report.header.acknowledged == 1U);
+    CHECK(memcmp(report.software_version, node.software_version, 8U) == 0);
+    uint64_t reference;
+    CHECK(mscpd_wire_read_le64(input, 64U, &reference) == MSCPD_WIRE_OK && reference == node.reference_time);
+    stream.sent = 1U;
+    CHECK(mscpd_cm_received(&stream, &incoming));
+    CHECK(mscpd_cm_first_enter(&stream, out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cluster_decode_header(input, &h) == MSCPD_WIRE_OK);
+    CHECK(h.sequence == 2U && h.acknowledged == 2U && h.facility == 1U && h.function == 2U && !h.response);
+    CHECK(h.response_id == 0U && out.data[17] == 2U);
+    for (size_t i = 12U; i < input.size; ++i) {
+        CHECK(i == 17U || input.data[i] == 0U);
+    }
+    join.transaction = 17U;
+    join.phase = MSCPD_JOIN_COLLECTING;
+    h.function = 3U;
+    h.response_id = UINT32_C(0xadca1234);
+    CHECK(mscpd_cm_join_response(&join, &stream, &h, true, out) == MSCPD_WIRE_OK);
+    CHECK(out.data[8] == 0x81U && out.data[9] == 3U && out.data[12] == 17U);
+    CHECK(out.data[16] == 0x20U && out.data[17] == 2U && out.data[18] == 1U);
+    CHECK(!mscpd_cm_slots_complete(&join));
+    memset(join.vector_received, 0xff, sizeof(join.vector_received));
+    join.vector_received[31] &= 0x7fU;
+    CHECK(!mscpd_cm_slots_complete(&join));
+    join.members[255].csid = UINT32_C(0x000100ff);
+    CHECK(mscpd_cm_slots_complete(&join));
+    h.function = 9U;
+    CHECK(mscpd_cm_join_response(&join, &stream, &h, true, out) == MSCPD_WIRE_INVALID);
+    join.phase = MSCPD_JOIN_PREPARED;
+    CHECK(mscpd_cm_join_response(&join, &stream, &h, false, out) == MSCPD_WIRE_OK);
+    CHECK(out.data[16] == 0x40U && out.data[18] == 0U && out.data[4] == 0x34U && out.data[7] == 0xadU);
+    CHECK(bytes[0] == 0xeeU && bytes[sizeof(bytes)-1U] == 0xeeU);
+    CHECK(mscpd_cm_ack(&stream, out) == MSCPD_WIRE_OK && out.data[8] == 4U && out.data[4] == 0U);
+    CHECK(!mscpd_cm_ack_due(&stream, 3U));
+    stream.received = UINT16_MAX;
+    stream.sent = 1U;
+    stream.peer_ack = UINT16_MAX;
+    stream.last_ack_sent = UINT16_MAX;
+    incoming.sequence = 1U;
+    incoming.acknowledged = 0U;
+    CHECK(!mscpd_cm_received(&stream, &incoming));
+    incoming.acknowledged = 1U;
+    CHECK(mscpd_cm_received(&stream, &incoming) && mscpd_cm_ack_due(&stream, 1U));
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_admission() == 0);
     CHECK(test_initial_connect() == 0);
     const struct mscpd_cluster_identity local = {{2, 1}, UINT64_C(0x100000002)};
     const struct mscpd_cluster_identity peer = {{3, 1}, UINT64_C(0x200000003)};

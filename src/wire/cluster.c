@@ -77,6 +77,8 @@ enum mscpd_wire_status mscpd_cluster_decode_p27_status(
         return MSCPD_WIRE_UNSUPPORTED;
     }
     report.member = (input.data[12] & 1U) != 0U;
+    report.shutting_down = (input.data[12] & 4U) != 0U;
+    (void)mscpd_wire_read_le32(input, 44U, &report.highest_transaction);
     /* Offsets 14 and 16 are obsolete. The node's quorum and votes follow the member count. */
     (void)mscpd_wire_read_le16(input, 18U, &report.members);
     (void)mscpd_wire_read_le16(input, 20U, &report.node_quorum);

@@ -3191,11 +3191,14 @@ static void test_multiunit_runtime_initialization(void)
     CHECK(unlink(second_path) == 0);
 }
 
-enum cluster_probe_test { PROBE_ACCEPT, PROBE_RECEIVE_STATUS, PROBE_INCOMPLETE_STATUS };
+enum cluster_probe_test { PROBE_ACCEPT, PROBE_RECEIVE_STATUS, PROBE_INCOMPLETE_STATUS, PROBE_PREPARE, PROBE_MIXED_FORMATION };
 
 static void test_cluster_connect(enum cluster_probe_test scenario)
 {
     bool wait_status = scenario != PROBE_ACCEPT;
+    bool prepare = scenario == PROBE_PREPARE || scenario == PROBE_MIXED_FORMATION;
+    struct mscpd_join join = {0};
+    enum cluster_probe_mode mode = prepare ? CLUSTER_PREPARE : (wait_status ? CLUSTER_STATUS : CLUSTER_CONNECT);
     struct active_runtime runtime;
     struct active_options options;
     struct mscpd_scs_session_config config;
@@ -3209,11 +3212,11 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
     };
     int count = (int)(sizeof(args) / sizeof(args[0]));
     if (wait_status) {
-        args[count - 3] = "--cluster-status";
+        args[count - 3] = prepare ? "--cluster-prepare" : "--cluster-status";
     }
 #if defined(__x86_64__) && (defined(__linux__) || defined(__NetBSD__))
-    CHECK(parse_options(count - 2, args, &options) && options.cluster_connect && options.unix_node);
-    CHECK(options.wait_cluster_status == wait_status);
+    CHECK(parse_options(count - 2, args, &options) && options.cluster_probe != CLUSTER_NONE && options.unix_node);
+    CHECK(options.cluster_probe == mode);
 #endif
     CHECK(!parse_options(count, args, &options));
     args[count - 5] = "--controller-profile";
@@ -3222,8 +3225,9 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
 
     initialise_runtime(&runtime);
     runtime.options.scs_probe = true;
-    runtime.options.cluster_connect = true;
-    runtime.options.wait_cluster_status = wait_status;
+    runtime.options.cluster_probe = mode;
+    runtime.admission_reference_time = UINT64_C(0x10000009);
+    runtime.admission = &join;
     runtime.options.unix_node = true;
     runtime.options.mscp_enabled = false;
     config = active_scs_config(&runtime.options);
@@ -3294,8 +3298,24 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
             status[9] = 1U;
             status[12] = 1U;
             status[18] = 2U;
+            status[28] = scenario == PROBE_MIXED_FORMATION ? (uint8_t)(i + 1U) : 1U;
             size = encode_application(application, sizeof(application), local, remote, status, sizeof(status));
-            receive_scs(peer, application, size);
+            if (scenario == PROBE_MIXED_FORMATION && i == 1U) {
+                CHECK(mscpd_scs_session_receive(peer->scs, peer->vc_generation,
+                    (struct mscpd_span){application, size}, runtime.now_ms, process_scs_action, peer)
+                    == MSCPD_SCS_SESSION_OK);
+            } else {
+                receive_scs(peer, application, size);
+            }
+            if (prepare) {
+                CHECK(peer->cm_has_status && peer->cm_stream.received == 1U);
+                CHECK(!peer->outbound_verified && !peer->outbound_closed);
+                bool selected = scenario == PROBE_PREPARE && i == 1U;
+                CHECK(runtime.admission_coordinator == (selected ? peer : NULL));
+                CHECK(peer->cm_stream.sent == (selected ? 2U : 1U));
+                CHECK(runtime.failed == (scenario == PROBE_MIXED_FORMATION && i == 1U));
+                continue;
+            }
             CHECK(peer->outbound_verified == (scenario != PROBE_INCOMPLETE_STATUS) && !peer->outbound_closed);
         }
         size = encode_control(bytes, MSCPD_SCS_DISC_RSP, 0U, 0U, local, remote);
@@ -3306,6 +3326,31 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
             (struct mscpd_span){bytes, size}, runtime.now_ms, process_scs_action, peer) == MSCPD_SCS_SESSION_OK);
         CHECK(runtime.failed == (scenario == PROBE_INCOMPLETE_STATUS));
         CHECK(peer->outbound_closed == (scenario != PROBE_INCOMPLETE_STATUS) && !peer->cluster_link.connected);
+    }
+    if (scenario == PROBE_PREPARE) {
+        struct active_peer *peer = runtime.admission_coordinator;
+        struct mscpd_cluster_header unlock = {.facility = 1U, .function = 4U};
+        uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE] = {0};
+        struct mscpd_span input = {bytes, sizeof(bytes)};
+        bytes[12] = 7U;
+        bytes[16] = 0x50U;
+        bytes[17] = 2U;
+        join.phase = MSCPD_JOIN_PREPARED;
+        join.transaction = 7U;
+        CHECK(peer != NULL);
+        if (peer != NULL) {
+            CHECK(!stage_admission_request(peer, input, &unlock));
+            runtime.proposal_seen = true;
+            CHECK(!stage_admission_request(&runtime.peers[0], input, &unlock));
+            ++bytes[12];
+            CHECK(!stage_admission_request(peer, input, &unlock));
+            --bytes[12];
+            bytes[16] = 0x60U;
+            CHECK(!stage_admission_request(peer, input, &unlock));
+            bytes[16] = 0x50U;
+            CHECK(stage_admission_request(peer, input, &unlock) && runtime.admission_released);
+            CHECK(!stage_admission_request(peer, input, &unlock));
+        }
     }
     captured_count = 0U;
     mscpd_mscp_target_destroy(runtime.mscp);
@@ -3371,6 +3416,8 @@ int main(void)
     test_cluster_connect(PROBE_ACCEPT);
     test_cluster_connect(PROBE_RECEIVE_STATUS);
     test_cluster_connect(PROBE_INCOMPLETE_STATUS);
+    test_cluster_connect(PROBE_PREPARE);
+    test_cluster_connect(PROBE_MIXED_FORMATION);
     test_dynamic_peer_discovery();
     test_tmscp_only_accepts_scs_sequence();
     test_shared_transfer_capacity();
