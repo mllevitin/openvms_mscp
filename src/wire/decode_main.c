@@ -2,7 +2,7 @@
  * Created by mlevitin & Codex.
  */
 
-#include "mscpd/wire/dlm.h"
+#include "mscpd/wire/cluster.h"
 #include "mscpd/wire/mscp.h"
 #include "mscpd/wire/nisca.h"
 #include "mscpd/wire/scs.h"
@@ -219,6 +219,17 @@ static int print_frame(struct mscpd_span bytes)
                 }
                 (void)printf(" dst_proc=");
                 print_fixed_text(connect.destination_process, sizeof(connect.destination_process));
+                if (memcmp(connect.destination_process, "VMS$VAXcluster  ", 16U) == 0
+                    && memcmp(connect.source_process, "VMS$VAXcluster  ", 16U) == 0) {
+                    struct mscpd_cluster_connect c;
+                    struct mscpd_span data = {connect.connection_data, sizeof(connect.connection_data)};
+                    if (mscpd_cluster_decode_connect(data, &c) != MSCPD_WIRE_OK) {
+                        return 2;
+                    }
+                    (void)printf(" cluster_protocol=%u eco=%u kind=%u members=%u votes=%u quorum=%u",
+                        (unsigned int)c.version, (unsigned int)c.eco, (unsigned int)c.kind,
+                        (unsigned int)c.members, (unsigned int)c.votes, (unsigned int)c.quorum);
+                }
             }
             (void)putchar('\n');
             return 0;
@@ -260,6 +271,18 @@ static int print_cluster(struct mscpd_span input)
         " facility=%u function=%u response=%u\n",
         header.sequence, header.acknowledged, header.response_id,
         (unsigned int)header.facility, (unsigned int)header.function, header.response ? 1U : 0U);
+    if (header.facility == 1U && header.function == 9U && !header.response) {
+        struct mscpd_cluster_join join;
+        status = mscpd_cluster_decode_join(input, &join);
+        if (status != MSCPD_WIRE_OK) {
+            (void)fprintf(stderr, "JOIN: %s\n", mscpd_wire_status_name(status));
+            return 2;
+        }
+        (void)printf("JOIN transaction=%" PRIu32 " generation=%" PRIu32
+            " membership_sequence=%" PRIu32 " quorum=%u expected_votes=%u\n",
+            join.transaction, join.generation, join.membership_sequence,
+            (unsigned int)join.quorum, (unsigned int)join.expected_votes);
+    }
     if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && !header.response
         && header.function == MSCPD_DLM_NEW_LOCK) {
         struct mscpd_dlm_new_lock lock;

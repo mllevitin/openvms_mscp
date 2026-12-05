@@ -81,6 +81,7 @@ mscpd_set_sanitizers(mscpd_config)
 
 add_library(mscpd_wire STATIC
   src/wire/base.c
+  src/wire/cluster.c
   src/wire/dlm.c
   src/wire/mscp.c
   src/wire/nisca.c
@@ -244,6 +245,12 @@ install(FILES README.md LICENSE NOTICE docs/ARCHITECTURE.md docs/CONFIGURATION.m
   DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
 if(BUILD_TESTING)
+  add_executable(mscpd-cluster-wire-tests tests/unit/test_cluster_wire.c)
+  target_link_libraries(mscpd-cluster-wire-tests PRIVATE mscpd_wire)
+  mscpd_set_warnings(mscpd-cluster-wire-tests)
+  mscpd_set_sanitizers(mscpd-cluster-wire-tests)
+  add_test(NAME cluster-wire COMMAND mscpd-cluster-wire-tests)
+
   add_executable(mscpd-dlm-resource-tests tests/unit/test_dlm_resource.c)
   target_link_libraries(mscpd-dlm-resource-tests PRIVATE mscpd_dlm)
   mscpd_set_warnings(mscpd-dlm-resource-tests)
