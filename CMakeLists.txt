@@ -198,6 +198,7 @@ set_property(SOURCE src/net/active_main.c tests/integration/test_active_multipee
 
 add_executable(mscpd-nisca-active src/net/active_main.c)
 target_link_libraries(mscpd-nisca-active PRIVATE
+  mscpd_cluster
   mscpd_config
   mscpd_nisca
   mscpd_scs
@@ -216,7 +217,7 @@ mscpd_set_sanitizers(mscpd-nisca-active)
 
 if(MSCPD_BUILD_LAB_RUNTIME)
   add_executable(mscpd-nisca-active-lab src/net/active_main.c tests/lab/packet_fault.c tests/lab/storage_fault.c tests/lab/receive_fault.c)
-  target_link_libraries(mscpd-nisca-active-lab PRIVATE mscpd_config mscpd_nisca mscpd_scs mscpd_dup
+  target_link_libraries(mscpd-nisca-active-lab PRIVATE mscpd_cluster mscpd_config mscpd_nisca mscpd_scs mscpd_dup
     mscpd_net mscpd_wire mscpd_mscp mscpd_tmscp mscpd_transfer mscpd_daemon mscpd_storage mscpd_tape Threads::Threads)
   target_link_options(mscpd-nisca-active-lab PRIVATE
     "-Wl,--wrap=mscpd_packet_send"
@@ -467,7 +468,7 @@ if(BUILD_TESTING)
     tests/integration/test_active_multipeer.c
   )
   target_link_libraries(mscpd-active-multipeer-tests PRIVATE
-    mscpd_config mscpd_nisca mscpd_scs mscpd_dup mscpd_net mscpd_wire mscpd_mscp
+    mscpd_cluster mscpd_config mscpd_nisca mscpd_scs mscpd_dup mscpd_net mscpd_wire mscpd_mscp
     mscpd_tmscp mscpd_transfer mscpd_daemon mscpd_storage mscpd_tape Threads::Threads)
   target_link_options(mscpd-active-multipeer-tests PRIVATE
     "-Wl,--wrap=mscpd_packet_send"

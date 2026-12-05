@@ -3,6 +3,7 @@
  */
 
 #include "mscpd/net/packet.h"
+#include "mscpd/cluster/initial.h"
 #include "mscpd/config/yaml.h"
 #include "mscpd/daemon/storage_worker.h"
 #include "mscpd/daemon/tape_worker.h"
@@ -108,6 +109,7 @@ struct active_options {
     bool scs_probe;
     const char *lookup_process;
     bool unix_node;
+    bool cluster_connect;
     char unix_release[4];
     bool tmscp_probe;
     bool tmscp_enabled;
@@ -235,9 +237,10 @@ struct active_peer {
     uint64_t sent_tr;
     uint64_t application_packets_ignored;
     uint32_t vc_generation;
-    struct mscpd_scs_handle lookup_connection;
-    bool lookup_replied;
-    bool lookup_closed;
+    struct mscpd_cluster_initial cluster_link;
+    struct mscpd_scs_handle outbound_connection;
+    bool outbound_verified;
+    bool outbound_closed;
     uint64_t scs_directory_connections;
     uint64_t scs_disk_connections;
     uint64_t scs_tape_connections;
@@ -840,7 +843,7 @@ static void usage(const char *program)
         "[--remote2-mac MAC --remote2-system ID --remote2-scs-system ID]) "
         "--node-name NAME --cluster-password-file /ABS/PATH "
         "(--duration-ms N | --run-forever) "
-        "[--scs-probe | --tmscp-probe | --lookup-process NAME | "
+        "[--scs-probe | --tmscp-probe | --lookup-process NAME | --cluster-connect | "
         "--mscp-read-only (--read-only-image /ABS/PATH | "
         "(--read-only-unit N:/ABS/PATH | "
         "--read-only-block-unit N:/ABS/DEVICE | "
@@ -1297,13 +1300,19 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
             }
             result->scs_probe = true;
             result->lookup_process = name;
+        } else if (strcmp(argv[index], "--cluster-connect") == 0) {
+            if (result->scs_probe) {
+                return false;
+            }
+            result->cluster_connect = true;
+            result->scs_probe = true;
         } else if (strcmp(argv[index], "--scs-probe") == 0) {
-            if (result->lookup_process != NULL) {
+            if (result->lookup_process != NULL || result->cluster_connect) {
                 return false;
             }
             result->scs_probe = true;
         } else if (strcmp(argv[index], "--tmscp-probe") == 0) {
-            if (result->lookup_process != NULL) {
+            if (result->lookup_process != NULL || result->cluster_connect) {
                 return false;
             }
             result->scs_probe = true;
@@ -1440,7 +1449,9 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
         result->maximum_peers = result->remote_count;
     }
     return profile
-        && (!result->unix_node || (result->lookup_process != NULL && !result->run_forever
+        && (!result->cluster_connect || result->unix_node)
+        && (!result->unix_node || ((result->lookup_process != NULL || result->cluster_connect)
+            && !result->run_forever
             && !result->tmscp_enabled && !result->console_enabled))
         && (discover_peers != remote_mac)
         && (remote2_mac == remote2_system)
@@ -3578,15 +3589,42 @@ static bool ppd_identity_accept(
     return true;
 }
 
-static bool open_remote_directory(struct active_peer *peer)
+static bool opens_remote_service(const struct active_options *options)
 {
+    return options->lookup_process != NULL || options->cluster_connect;
+}
+
+static bool open_remote_service(struct active_peer *peer)
+{
+    const struct active_options *options = &peer->runtime->options;
     struct mscpd_scs_open_request open = { .credit = 3U, .minimum_credit = 1U };
-    memcpy(open.local_process, "SCS$DIR_LOOKUP  ", sizeof(open.local_process));
-    memcpy(open.remote_process, "SCS$DIRECTORY   ", sizeof(open.remote_process));
-    peer->lookup_replied = false;
-    peer->lookup_closed = false;
+    if (options->cluster_connect) {
+        struct mscpd_cluster_initial *link = &peer->cluster_link;
+        *link = (struct mscpd_cluster_initial){
+            .local_max_message = ACTIVE_PPD_MAX_MESSAGE,
+            /* ppd_identity_accept has already checked the peer's advertised size. */
+            .remote_max_message = ACTIVE_PPD_MAX_MESSAGE,
+            .local = {.eco = 1U, .version = 27U, .kind = 1U, .ack_limit = 3U, .cluster_version = 6U},
+            .outbound_pending = true
+        };
+        memcpy(link->local_system, options->local_scs_system_id, sizeof(link->local_system));
+        memcpy(link->remote_system, peer->remote_scs_system_id, sizeof(link->remote_system));
+        open.credit = 10U;
+        open.minimum_credit = 0U;
+        memcpy(open.local_process, "VMS$VAXcluster  ", sizeof(open.local_process));
+        memcpy(open.remote_process, open.local_process, sizeof(open.remote_process));
+        if (mscpd_cluster_encode_connect(&link->local, (struct mscpd_mut_span){open.data, sizeof(open.data)})
+            != MSCPD_WIRE_OK) {
+            return false;
+        }
+    } else {
+        memcpy(open.local_process, "SCS$DIR_LOOKUP  ", sizeof(open.local_process));
+        memcpy(open.remote_process, "SCS$DIRECTORY   ", sizeof(open.remote_process));
+    }
+    peer->outbound_verified = false;
+    peer->outbound_closed = false;
     return mscpd_scs_session_connect(peer->scs, peer->vc_generation, &open,
-        peer->runtime->now_ms, process_scs_action, peer, &peer->lookup_connection)
+        peer->runtime->now_ms, process_scs_action, peer, &peer->outbound_connection)
         == MSCPD_SCS_SESSION_OK;
 }
 
@@ -3612,7 +3650,7 @@ static void update_ppd_open(struct active_peer *active_peer)
                 active_peer->vc_generation, runtime->now_ms)
                 != MSCPD_SCS_SESSION_OK) {
             runtime->failed = true;
-        } else if (runtime->options.lookup_process != NULL && !open_remote_directory(active_peer)) {
+        } else if (opens_remote_service(&runtime->options) && !open_remote_service(active_peer)) {
             runtime->failed = true;
         }
     }
@@ -3959,6 +3997,40 @@ static void process_tmscp_action(
     }
 }
 
+/* Inspect the initial connection data over SCS. The probe never requests
+ * membership. Completion requires the peer's half of a normal disconnect. */
+static bool handle_cluster_connect(struct active_peer *peer, const struct mscpd_scs_action *action)
+{
+    struct mscpd_cluster_connect offer;
+    if (action->handle.slot != peer->outbound_connection.slot
+        || action->handle.generation != peer->outbound_connection.generation) {
+        return false;
+    }
+    switch (action->type) {
+    case MSCPD_SCS_ACTION_CONNECTED:
+        peer->outbound_verified = mscpd_cluster_initial_confirm(&peer->cluster_link, action->bytes, &offer);
+        peer->cluster_link.outbound_pending = false;
+        peer->cluster_link.connected = peer->outbound_verified;
+        if (peer->outbound_verified) {
+            (void)printf("layer=cluster node=%s action=initial_accept version=%u eco=%u members=%u quorum=%u\n",
+                peer->remote_node_name, (unsigned int)offer.version, (unsigned int)offer.eco,
+                (unsigned int)offer.members, (unsigned int)offer.quorum);
+        } else {
+            (void)fprintf(stderr, "layer=cluster node=%s action=incompatible_initial_offer\n",
+                peer->remote_node_name);
+        }
+        return mscpd_scs_session_disconnect(peer->scs, action->handle, 0U, peer->runtime->now_ms,
+            process_scs_action, peer) == MSCPD_SCS_SESSION_OK;
+    case MSCPD_SCS_ACTION_DISCONNECTED:
+        peer->cluster_link.outbound_pending = false;
+        peer->cluster_link.connected = false;
+        peer->outbound_closed = peer->outbound_verified && action->status == MSCPD_SCS_SESSION_OK;
+        return peer->outbound_closed;
+    default:
+        return false;
+    }
+}
+
 /* A directory query uses a separate connection for each peer. The caller
  * waits for both the application reply and the completed SCS disconnect. */
 static bool handle_directory_lookup(struct active_peer *peer, const struct mscpd_scs_action *action)
@@ -3969,8 +4041,8 @@ static bool handle_directory_lookup(struct active_peer *peer, const struct mscpd
     uint8_t bytes[MSCPD_SCS_DIRECTORY_MESSAGE_SIZE];
     const char *name = runtime->options.lookup_process;
 
-    if (action->handle.slot != peer->lookup_connection.slot
-        || action->handle.generation != peer->lookup_connection.generation) {
+    if (action->handle.slot != peer->outbound_connection.slot
+        || action->handle.generation != peer->outbound_connection.generation) {
         return false;
     }
     memset(query.process, ' ', sizeof(query.process));
@@ -3983,7 +4055,7 @@ static bool handle_directory_lookup(struct active_peer *peer, const struct mscpd
                 (struct mscpd_span){bytes, sizeof(bytes)}, runtime->now_ms,
                 process_scs_action, peer) == MSCPD_SCS_SESSION_OK;
     case MSCPD_SCS_ACTION_APPLICATION:
-        if (peer->lookup_replied
+        if (peer->outbound_verified
             || mscpd_scs_directory_decode(action->bytes, &reply, &error) != MSCPD_WIRE_OK
             || memcmp(query.process, reply.process, sizeof(query.process)) != 0
             || (reply.status != MSCPD_SCS_DIRECTORY_PRESENT
@@ -3991,7 +4063,7 @@ static bool handle_directory_lookup(struct active_peer *peer, const struct mscpd
                 && reply.status != MSCPD_SCS_DIRECTORY_NO_SUCH_OBJECT)) {
             return false;
         }
-        peer->lookup_replied = true;
+        peer->outbound_verified = true;
         (void)printf("layer=scs node=%s process=%s present=%u status=%04x\n",
             peer->remote_node_name, name, reply.status == MSCPD_SCS_DIRECTORY_PRESENT ? 1U : 0U,
             (unsigned int)reply.status);
@@ -4000,8 +4072,8 @@ static bool handle_directory_lookup(struct active_peer *peer, const struct mscpd
             && mscpd_scs_session_disconnect(peer->scs, action->handle, 0U,
                 runtime->now_ms, process_scs_action, peer) == MSCPD_SCS_SESSION_OK;
     case MSCPD_SCS_ACTION_DISCONNECTED:
-        peer->lookup_closed = peer->lookup_replied && action->status == MSCPD_SCS_SESSION_OK;
-        return peer->lookup_closed;
+        peer->outbound_closed = peer->outbound_verified && action->status == MSCPD_SCS_SESSION_OK;
+        return peer->outbound_closed;
     default:
         return false;
     }
@@ -4033,6 +4105,10 @@ static void process_scs_action(
 #endif
     if (action->type == MSCPD_SCS_ACTION_SEND) {
         if (!send_scs(active_peer, action->bytes)) {
+            runtime->failed = true;
+        }
+    } else if (runtime->options.cluster_connect && action->service == MSCPD_SCS_SERVICE_OUTBOUND) {
+        if (!handle_cluster_connect(active_peer, action)) {
             runtime->failed = true;
         }
     } else if (runtime->options.lookup_process != NULL && action->service == MSCPD_SCS_SERVICE_OUTBOUND) {
@@ -4678,7 +4754,7 @@ static struct mscpd_scs_session_config active_scs_config(
     struct mscpd_scs_session_config config =
         mscpd_scs_target_ro_config(options->local_scs_system_id);
 
-    if (options->lookup_process != NULL) {
+    if (opens_remote_service(options)) {
         config.allow_outbound = true;
         config.disk_enabled = false;
     }
@@ -5232,8 +5308,8 @@ static bool all_probe_peers_done(const struct active_runtime *runtime)
     size_t index;
 
     for (index = 0U; index < runtime->peer_count; ++index) {
-        bool done = runtime->options.lookup_process != NULL
-            ? runtime->peers[index].lookup_closed : runtime->peers[index].scs_applications != 0U;
+        bool done = opens_remote_service(&runtime->options)
+            ? runtime->peers[index].outbound_closed : runtime->peers[index].scs_applications != 0U;
         if (!done || mscpd_nisca_peer_tx_cached(runtime->peers[index].peer) != 0U) {
             return false;
         }
@@ -5280,8 +5356,8 @@ static bool peer_acceptance_satisfied(
             && active_peer->tmscp_commands != 0U
             && mscpd_nisca_peer_tx_cached(active_peer->peer) == 0U;
     }
-    if (runtime->options.lookup_process != NULL) {
-        return active_peer->lookup_closed && mscpd_nisca_peer_tx_cached(active_peer->peer) == 0U;
+    if (opens_remote_service(&runtime->options)) {
+        return active_peer->outbound_closed && mscpd_nisca_peer_tx_cached(active_peer->peer) == 0U;
     }
     if (runtime->options.scs_probe) {
         return active_peer->ppd_opened

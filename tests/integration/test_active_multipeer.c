@@ -165,7 +165,7 @@ static void open_nisca(struct active_peer *active_peer, uint64_t base)
     CHECK(mscpd_nisca_peer_channel_state(active_peer->peer)
         == MSCPD_NISCA_CHANNEL_OPEN);
     CHECK(active_peer->channel_opened);
-    CHECK(active_peer->mscp_host_attached);
+    CHECK(active_peer->mscp_host_attached == runtime->options.mscp_enabled);
 }
 
 static void acknowledge_transmitted(struct active_peer *active_peer)
@@ -280,8 +280,11 @@ static size_t encode_control(
     struct mscpd_wire_error error;
 
     memset(&control, 0, sizeof(control));
-    control.common.length = type == MSCPD_SCS_ACCP_RSP
-        || type == MSCPD_SCS_DISC_REQ ? 18U : 14U;
+    if (type == MSCPD_SCS_CON_RSP) {
+        control.common.length = 22U;
+    } else {
+        control.common.length = type == MSCPD_SCS_ACCP_RSP || type == MSCPD_SCS_DISC_REQ ? 18U : 14U;
+    }
     control.common.ppd_type = 4U;
     control.common.type = type;
     control.common.destination_connection = destination;
@@ -3188,6 +3191,97 @@ static void test_multiunit_runtime_initialization(void)
     CHECK(unlink(second_path) == 0);
 }
 
+static void test_cluster_connect(void)
+{
+    struct active_runtime runtime;
+    struct active_options options;
+    struct mscpd_scs_session_config config;
+    char *args[] = {
+        "mscpd-nisca-active", "--interface", "eth0", "--group", "42",
+        "--remote-mac", "02:00:00:00:00:02", "--remote-system", "12:00:00:00:00:00",
+        "--remote-scs-system", "22:00:00:00:00:00", "--node-name", "UNIX",
+        "--cluster-password-file", "/example/key", "--duration-ms", "1000",
+        "--active-confirmed", "--node-profile", "unix-x86-64", "--cluster-connect",
+        "--lookup-process", "VMS$VAXcluster"
+    };
+    int count = (int)(sizeof(args) / sizeof(args[0]));
+#if defined(__x86_64__) && (defined(__linux__) || defined(__NetBSD__))
+    CHECK(parse_options(count - 2, args, &options) && options.cluster_connect && options.unix_node);
+#endif
+    CHECK(!parse_options(count, args, &options));
+    args[count - 5] = "--controller-profile";
+    args[count - 4] = "cmdnas-hsc";
+    CHECK(!parse_options(count - 2, args, &options));
+
+    initialise_runtime(&runtime);
+    runtime.options.scs_probe = true;
+    runtime.options.cluster_connect = true;
+    runtime.options.unix_node = true;
+    runtime.options.mscp_enabled = false;
+    config = active_scs_config(&runtime.options);
+    CHECK(config.allow_outbound && !config.disk_enabled);
+    for (size_t i = 0U; i < runtime.peer_count; ++i) {
+        struct active_peer *peer = &runtime.peers[i];
+        struct mscpd_scs_connect request = {0};
+        struct mscpd_scs_message message;
+        struct mscpd_cluster_connect offer = {0};
+        struct mscpd_wire_error error;
+        uint8_t bytes[MSCPD_SCS_CONNECT_SIZE];
+        uint32_t local, remote = (uint32_t)i + 100U;
+        size_t size;
+        bool found = false;
+        mscpd_scs_session_destroy(peer->scs);
+        CHECK(mscpd_scs_session_create(&config, &peer->scs) == MSCPD_SCS_SESSION_OK);
+        captured_count = 0U;
+        open_nisca(peer, 10U);
+        receive_ppd(peer, MSCPD_PPD_START);
+        receive_ppd(peer, MSCPD_PPD_STACK);
+        receive_ppd(peer, MSCPD_PPD_ACK);
+        for (size_t j = 0U; j < captured_count; ++j) {
+            if (decode_captured_scs(j, &message) && message.type == MSCPD_SCS_CON_REQ) {
+                struct mscpd_span wire = {captured[j].bytes + 56U, captured[j].size - 56U};
+                found = mscpd_scs_decode_connect(wire, &request, &error) == MSCPD_WIRE_OK;
+                break;
+            }
+        }
+        CHECK(found);
+        if (!found) {
+            continue;
+        }
+        CHECK(request.common.credit == 10U && request.minimum_credit == 0U);
+        CHECK(memcmp(request.source_process, "VMS$VAXcluster  ", 16U) == 0);
+        CHECK(memcmp(request.destination_process, request.source_process, 16U) == 0);
+        CHECK(mscpd_cluster_decode_connect((struct mscpd_span){request.connection_data, 16U}, &offer)
+            == MSCPD_WIRE_OK);
+        CHECK(offer.kind == 1U && offer.version == 27U && offer.members == 0U && offer.votes == 0U);
+        local = request.common.source_connection;
+        size = encode_control(bytes, MSCPD_SCS_CON_RSP, 0U, MSCPD_SCS_STNORMAL, local, 0U);
+        receive_scs(peer, bytes, size);
+        offer.version = i == 0U ? 27U : 30U;
+        offer.members = 2U;
+        CHECK(mscpd_cluster_encode_connect(&offer, (struct mscpd_mut_span){request.connection_data, 16U})
+            == MSCPD_WIRE_OK);
+        request.common.type = MSCPD_SCS_ACCP_REQ;
+        request.common.source_connection = remote;
+        request.common.destination_connection = local;
+        request.status = 0U;
+        CHECK(mscpd_scs_encode_connect(&request, (struct mscpd_mut_span){bytes, sizeof(bytes)}, &error)
+            == MSCPD_WIRE_OK);
+        receive_scs(peer, bytes, sizeof(bytes));
+        CHECK(peer->outbound_verified && peer->cluster_link.connected && !peer->outbound_closed);
+        size = encode_control(bytes, MSCPD_SCS_DISC_RSP, 0U, 0U, local, remote);
+        receive_scs(peer, bytes, size);
+        CHECK(!peer->outbound_closed);
+        size = encode_control(bytes, MSCPD_SCS_DISC_REQ, 0U, 0U, local, remote);
+        receive_scs(peer, bytes, size);
+        CHECK(peer->outbound_closed && !peer->cluster_link.connected);
+    }
+    captured_count = 0U;
+    mscpd_mscp_target_destroy(runtime.mscp);
+    destroy_transfer_runtime(&runtime);
+    destroy_peer_protocols(&runtime);
+}
+
 static void test_advertised_identity(void)
 {
     struct active_runtime runtime;
@@ -3243,6 +3337,7 @@ int main(void)
     test_runtime_file_preflight();
     test_multiunit_runtime_initialization();
     test_advertised_identity();
+    test_cluster_connect();
     test_dynamic_peer_discovery();
     test_tmscp_only_accepts_scs_sequence();
     test_shared_transfer_capacity();

@@ -153,3 +153,12 @@ hardware byte 4. In PPD START and STACK it publishes the local identifiers
 running kernel release, padded with spaces. All paths to one running process
 advertise the same software incarnation. The directory lookup closes after it
 receives the named process's status.
+
+The same Unix profile supports a direct connection to the Connection Manager.
+Select `--cluster-connect` with an explicit peer and a finite `--duration-ms`.
+The client opens `VMS$VAXcluster`, advertises its initial P27 connection data,
+and validates the peer's reply. Each `initial_accept` line reports the peer's
+protocol version, ECO, current membership count, and quorum. The client closes
+the connection immediately. Success requires a validated reply and completed
+SCS disconnect for every selected peer. Membership and distributed lock
+requests are later protocol operations.
