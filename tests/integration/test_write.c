@@ -169,6 +169,64 @@ static bool take_completion(struct mscpd_storage_worker *worker,
         == MSCPD_STORAGE_WORKER_OK;
 }
 
+static void fetch_write_data(struct mscpd_transfer_engine *engine, struct mscpd_mscp_target *target,
+    const struct mscpd_mscp_action *action, uint32_t response_id, uint64_t *now,
+    const uint8_t *pattern, uint8_t *buffer, bool segment_length)
+{
+    struct mscpd_transfer_buffer_handle buffer_handle;
+    struct mscpd_transfer_handle transfer;
+    struct mscpd_transfer_packet request;
+    struct mscpd_transfer_completion transferred;
+    struct mscpd_scs_block_descriptor descriptor;
+    struct mscpd_mscp_request_info info;
+    struct mscpd_wire_error error;
+    uint8_t packet[1U + MSCPD_SCS_BLOCK_DESCRIPTOR_SIZE + 1426U];
+    uint32_t cursor = 0U;
+
+    CHECK(mscpd_transfer_buffer_register(engine, 17U, buffer, 2048U,
+        MSCPD_TRANSFER_BUFFER_WRITE, &buffer_handle) == MSCPD_TRANSFER_OK);
+    CHECK(mscpd_transfer_start_receive(engine, 17U, UINT32_C(0x11223344),
+        response_id, buffer_handle, 0U, action->remote_buffer_name,
+        action->remote_buffer_offset, action->byte_count, MSCPD_PPC_REQ_DAT0,
+        *now, &transfer, &request) == MSCPD_TRANSFER_OK);
+    CHECK(request.size == 29U && request.bytes[0] == MSCPD_PPC_REQ_DAT0);
+    CHECK(mscpd_scs_decode_block_descriptor(
+        (struct mscpd_span){request.bytes + 1U, request.size - 1U}, &descriptor,
+        &error) == MSCPD_WIRE_OK);
+    CHECK(descriptor.transfer_length == 2048U && descriptor.send_offset == 3U);
+    while (cursor < 2048U) {
+        uint32_t remaining = 2048U - cursor;
+        uint32_t count = remaining > 1426U ? 1426U : remaining;
+        bool final = count == remaining;
+        bool duplicate = false;
+        uint8_t opcode = final ? MSCPD_PPC_RET_DAT_LP : MSCPD_PPC_RET_DAT;
+        struct mscpd_span payload = {packet + 1U, MSCPD_SCS_BLOCK_DESCRIPTOR_SIZE + count};
+
+        descriptor.transfer_length = segment_length ? count : remaining;
+        descriptor.send_offset = 3U + cursor;
+        descriptor.receive_offset = cursor;
+        CHECK(mscpd_scs_encode_block_descriptor(&descriptor,
+            (struct mscpd_mut_span){packet + 1U, sizeof(packet) - 1U}, &error)
+            == MSCPD_WIRE_OK);
+        memcpy(packet + 1U + MSCPD_SCS_BLOCK_DESCRIPTOR_SIZE, pattern + cursor, count);
+        CHECK(mscpd_transfer_receive_segment(engine, 17U, opcode, payload, ++*now,
+            &duplicate, &transferred) == MSCPD_TRANSFER_OK);
+        CHECK(!duplicate);
+        if (!final) {
+            CHECK(mscpd_transfer_receive_segment(engine, 17U, opcode, payload, ++*now,
+                &duplicate, &transferred) == MSCPD_TRANSFER_OK);
+            CHECK(duplicate);
+            CHECK(mscpd_mscp_target_request_info(target, action->request, &info));
+            CHECK(info.state == MSCPD_MSCP_REQUEST_TRANSFER);
+        }
+        cursor += count;
+    }
+    CHECK(transferred.status == MSCPD_TRANSFER_COMPLETE && transferred.transferred == 2048U);
+    CHECK(memcmp(buffer, pattern, 2048U) == 0);
+    CHECK(mscpd_transfer_buffer_unregister(engine, buffer_handle) == MSCPD_TRANSFER_OK);
+    CHECK(mscpd_transfer_active(engine) == 0U);
+}
+
 static void run_write(enum fault fault, uint32_t lbn, bool disconnect, bool segment_length)
 {
     static const struct mscpd_storage_io_ops ops = {
@@ -182,14 +240,8 @@ static void run_write(enum fault fault, uint32_t lbn, bool disconnect, bool segm
     struct mscpd_storage_worker *worker = NULL;
     struct mscpd_mscp_target *target = NULL;
     struct mscpd_transfer_engine *engine = NULL;
-    struct mscpd_transfer_buffer_handle buffer_handle;
-    struct mscpd_transfer_handle transfer;
-    struct mscpd_transfer_packet request;
-    struct mscpd_transfer_completion transferred;
-    struct mscpd_scs_block_descriptor descriptor;
     struct mscpd_mscp_request_handle handle;
     struct mscpd_mscp_host_handle host;
-    struct mscpd_mscp_request_info info;
     struct mscpd_storage_job job;
     struct mscpd_storage_completion completion;
     struct mscpd_storage_result result;
@@ -200,9 +252,7 @@ static void run_write(enum fault fault, uint32_t lbn, bool disconnect, bool segm
     uint8_t buffer_space[2050], pattern_space[2050], verified[2048];
     uint8_t *buffer = buffer_space + 1U;
     uint8_t *pattern = pattern_space + 1U;
-    uint8_t packet[1U + MSCPD_SCS_BLOCK_DESCRIPTOR_SIZE + 1426U];
     uint64_t offset = (uint64_t)lbn * 512U;
-    uint32_t cursor = 0U;
     uint64_t now = 1000U;
     int saved_error = 0;
     char path[] = "/tmp/mscpd-write-integration-XXXXXX";
@@ -238,49 +288,8 @@ static void run_write(enum fault fault, uint32_t lbn, bool disconnect, bool segm
     for (size_t i = 0U; i < 2048U; ++i) {
         pattern[i] = (uint8_t)((i * 37U + 11U + (lbn & 0xffU)) & 0xffU);
     }
-    CHECK(mscpd_transfer_buffer_register(engine, 17U, buffer, 2048U,
-        MSCPD_TRANSFER_BUFFER_WRITE, &buffer_handle) == MSCPD_TRANSFER_OK);
-    CHECK(mscpd_transfer_start_receive(engine, 17U, UINT32_C(0x11223344),
-        UINT32_C(0x90abcdef), buffer_handle, 0U, log.action.remote_buffer_name,
-        log.action.remote_buffer_offset, log.action.byte_count, MSCPD_PPC_REQ_DAT0,
-        now, &transfer, &request) == MSCPD_TRANSFER_OK);
-    CHECK(request.size == 29U && request.bytes[0] == MSCPD_PPC_REQ_DAT0);
-    CHECK(mscpd_scs_decode_block_descriptor(
-        (struct mscpd_span){request.bytes + 1U, request.size - 1U}, &descriptor,
-        &error) == MSCPD_WIRE_OK);
-    CHECK(descriptor.transfer_length == 2048U && descriptor.send_offset == 3U);
-    while (cursor < 2048U) {
-        uint32_t remaining = 2048U - cursor;
-        uint32_t count = remaining > 1426U ? 1426U : remaining;
-        bool final = count == remaining;
-        bool duplicate = false;
-        uint8_t opcode = final ? MSCPD_PPC_RET_DAT_LP : MSCPD_PPC_RET_DAT;
-        struct mscpd_span payload = {packet + 1U, MSCPD_SCS_BLOCK_DESCRIPTOR_SIZE + count};
-
-        descriptor.transfer_length = segment_length ? count : remaining;
-        descriptor.send_offset = 3U + cursor;
-        descriptor.receive_offset = cursor;
-        CHECK(mscpd_scs_encode_block_descriptor(&descriptor,
-            (struct mscpd_mut_span){packet + 1U, sizeof(packet) - 1U}, &error)
-            == MSCPD_WIRE_OK);
-        memcpy(packet + 1U + MSCPD_SCS_BLOCK_DESCRIPTOR_SIZE, pattern + cursor, count);
-        CHECK(mscpd_transfer_receive_segment(engine, 17U, opcode, payload, ++now,
-            &duplicate, &transferred) == MSCPD_TRANSFER_OK);
-        CHECK(!duplicate);
-        if (!final) {
-            CHECK(mscpd_transfer_receive_segment(engine, 17U, opcode, payload, ++now,
-                &duplicate, &transferred) == MSCPD_TRANSFER_OK);
-            CHECK(duplicate);
-            CHECK(mscpd_mscp_target_request_info(target, handle, &info));
-            CHECK(info.state == MSCPD_MSCP_REQUEST_TRANSFER);
-        }
-        cursor += count;
-    }
-    CHECK(transferred.status == MSCPD_TRANSFER_COMPLETE && transferred.transferred == 2048U);
-    CHECK(memcmp(buffer, pattern, 2048U) == 0);
+    fetch_write_data(engine, target, &log.action, UINT32_C(0x90abcdef), &now, pattern, buffer, segment_length);
     CHECK(buffer_space[0] == 0x5aU && buffer_space[2049] == 0x5aU);
-    CHECK(mscpd_transfer_buffer_unregister(engine, buffer_handle) == MSCPD_TRANSFER_OK);
-    CHECK(mscpd_transfer_active(engine) == 0U);
     log.count = 0U;
     CHECK(mscpd_mscp_target_transfer_complete(target, handle, true,
         record_action, &log) == MSCPD_MSCP_TARGET_OK);
@@ -293,13 +302,13 @@ static void run_write(enum fault fault, uint32_t lbn, bool disconnect, bool segm
     job.generation.connection = 17U;
     job.generation.request = handle.generation;
     job.storage = storage;
-    CHECK(log.action.verify);
-    job.operation = MSCPD_STORAGE_JOB_WRITE_SYNC_VERIFY;
+    CHECK(!log.action.verify);
+    job.operation = MSCPD_STORAGE_JOB_WRITE_SYNC;
     job.offset = offset;
     job.buffer = buffer;
     job.length = 2048U;
     CHECK(mscpd_storage_worker_submit(worker, &job) == MSCPD_STORAGE_WORKER_OK);
-    if (fault == NO_FAULT) {
+    if (fault == NO_FAULT || fault == VERIFY_EIO) {
         struct timespec deadline;
         int waited = 0;
 
@@ -334,6 +343,23 @@ static void run_write(enum fault fault, uint32_t lbn, bool disconnect, bool segm
     if (disconnect) {
         CHECK(log.count == 0U);
     } else {
+        if (fault == NO_FAULT || fault == VERIFY_EIO) {
+            CHECK(log.count == 1U && log.action.type == MSCPD_MSCP_ACTION_COMPARE_TRANSFER);
+            memset(buffer, 0, 2048U);
+            fetch_write_data(engine, target, &log.action, UINT32_C(0xe0abcdef), &now, pattern, buffer, segment_length);
+            CHECK(buffer_space[0] == 0x5aU && buffer_space[2049] == 0x5aU);
+            log.count = 0U;
+            CHECK(mscpd_mscp_target_transfer_complete(target, handle, true,
+                record_action, &log) == MSCPD_MSCP_TARGET_OK);
+            CHECK(log.count == 1U && log.action.type == MSCPD_MSCP_ACTION_COMPARE_STORAGE);
+            CHECK(log.action.storage_offset == offset && log.action.byte_count == job.length);
+            job.operation = MSCPD_STORAGE_JOB_COMPARE;
+            CHECK(mscpd_storage_worker_submit(worker, &job) == MSCPD_STORAGE_WORKER_OK);
+            CHECK(take_completion(worker, &completion));
+            log.count = 0U;
+            CHECK(mscpd_mscp_target_storage_complete(target, handle, &completion.result,
+                record_action, &log) == MSCPD_MSCP_TARGET_OK);
+        }
         CHECK(log.count == 1U && log.action.type == MSCPD_MSCP_ACTION_SEND_END);
         CHECK(mscpd_mscp_decode((struct mscpd_span){log.action.message,
             log.action.message_size}, &end, &error) == MSCPD_WIRE_OK);
@@ -345,7 +371,7 @@ static void run_write(enum fault fault, uint32_t lbn, bool disconnect, bool segm
         : fault == PARTIAL_ENOSPC ? MSCPD_STORAGE_NO_SPACE
         : fault == SYNC_EIO ? MSCPD_STORAGE_SYNC_FAILED : MSCPD_STORAGE_IO));
     CHECK(completion.result.bytes_transferred == (fault == PARTIAL_ENOSPC ? 257U
-        : fault == WRITE_EIO || fault == WRITE_ZERO ? 0U : 2048U));
+        : fault == WRITE_EIO || fault == WRITE_ZERO || fault == VERIFY_EIO ? 0U : 2048U));
     CHECK(mscpd_mscp_target_outstanding(target) == 0U);
     CHECK(mscpd_storage_worker_stop(worker, &saved_error) == MSCPD_STORAGE_WORKER_OK);
     CHECK(mscpd_storage_worker_destroy(&worker) == MSCPD_STORAGE_WORKER_OK);
@@ -359,7 +385,7 @@ static void run_write(enum fault fault, uint32_t lbn, bool disconnect, bool segm
     result = mscpd_storage_read_exact(storage, offset, verified, sizeof(verified));
     CHECK(result.status == MSCPD_STORAGE_OK && result.bytes_transferred == sizeof(verified));
     for (size_t i = 0U; i < sizeof(verified); ++i) {
-        bool changed = fault == NO_FAULT || fault == SYNC_EIO
+        bool changed = fault == NO_FAULT || fault == SYNC_EIO || fault == VERIFY_EIO
             || (fault == PARTIAL_ENOSPC && i < 257U);
         CHECK(verified[i] == (changed ? pattern[i] : 0U));
     }
@@ -565,6 +591,7 @@ int main(void)
         run_write(PARTIAL_ENOSPC, 10U, false, mode != 0U);
         run_write(WRITE_ZERO, 10U, false, mode != 0U);
         run_write(SYNC_EIO, 10U, false, mode != 0U);
+        run_write(VERIFY_EIO, 10U, false, mode != 0U);
     }
     test_verify_errors();
     test_erase_pipeline();
