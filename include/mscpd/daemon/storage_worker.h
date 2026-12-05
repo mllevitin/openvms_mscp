@@ -10,14 +10,16 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define MSCPD_STORAGE_WORKER_MAX_JOBS 8U
+#define MSCPD_STORAGE_WRITE_GROUP_MAX 16U
+#define MSCPD_STORAGE_WORKER_MAX_JOBS (2U * MSCPD_STORAGE_WRITE_GROUP_MAX)
 
 enum mscpd_storage_operation {
     MSCPD_STORAGE_JOB_READ = 0,
     MSCPD_STORAGE_JOB_WRITE,
     MSCPD_STORAGE_JOB_WRITE_SYNC,
     MSCPD_STORAGE_JOB_SYNC,
-    MSCPD_STORAGE_JOB_WRITE_SYNC_VERIFY
+    MSCPD_STORAGE_JOB_WRITE_SYNC_VERIFY,
+    MSCPD_STORAGE_JOB_COMPARE
 };
 
 struct mscpd_storage_generation {
@@ -73,6 +75,12 @@ int mscpd_storage_worker_notification_fd(const struct mscpd_storage_worker *work
 enum mscpd_storage_worker_status mscpd_storage_worker_submit(
     struct mscpd_storage_worker *worker,
     const struct mscpd_storage_job *job
+);
+/* Enqueue the entire group or none. A group shares one synchronization. */
+enum mscpd_storage_worker_status mscpd_storage_worker_submit_writes(
+    struct mscpd_storage_worker *worker,
+    const struct mscpd_storage_job *jobs,
+    size_t count
 );
 enum mscpd_storage_worker_status mscpd_storage_worker_cancel_queued(
     struct mscpd_storage_worker *worker,

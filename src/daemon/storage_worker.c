@@ -10,12 +10,18 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+struct queued_job {
+    struct mscpd_storage_job job;
+    uint64_t group;
+};
+
 struct mscpd_storage_worker {
     pthread_t thread;
     pthread_mutex_t mutex;
     pthread_cond_t condition;
     struct mscpd_storage *storage;
-    struct mscpd_storage_job work[MSCPD_STORAGE_WORKER_MAX_JOBS];
+    uint64_t next_group;
+    struct queued_job work[MSCPD_STORAGE_WORKER_MAX_JOBS];
     struct mscpd_storage_completion completions[MSCPD_STORAGE_WORKER_MAX_JOBS];
     size_t work_head;
     size_t work_count;
@@ -38,6 +44,7 @@ static bool operation_valid(enum mscpd_storage_operation operation)
         || operation == MSCPD_STORAGE_JOB_WRITE
         || operation == MSCPD_STORAGE_JOB_WRITE_SYNC
         || operation == MSCPD_STORAGE_JOB_WRITE_SYNC_VERIFY
+        || operation == MSCPD_STORAGE_JOB_COMPARE
         || operation == MSCPD_STORAGE_JOB_SYNC;
 }
 
@@ -109,11 +116,13 @@ static void push_completion_locked(
 
     worker->completions[tail] = *completion;
     ++worker->completion_count;
+    /* Publish the readiness byte before a consumer can take this completion. */
+    notify_reactor(worker);
 }
 
-static struct mscpd_storage_job pop_work_locked(struct mscpd_storage_worker *worker)
+static struct queued_job pop_work_locked(struct mscpd_storage_worker *worker)
 {
-    struct mscpd_storage_job job = worker->work[worker->work_head];
+    struct queued_job job = worker->work[worker->work_head];
 
     worker->work_head = (worker->work_head + 1U) % worker->capacity;
     --worker->work_count;
@@ -131,6 +140,8 @@ static struct mscpd_storage_result process_job(const struct mscpd_storage_job *j
         return mscpd_storage_write_sync(job->storage, job->offset, job->buffer, job->length);
     case MSCPD_STORAGE_JOB_WRITE_SYNC_VERIFY:
         return mscpd_storage_write_sync_verify(job->storage, job->offset, job->buffer, job->length);
+    case MSCPD_STORAGE_JOB_COMPARE:
+        return mscpd_storage_compare(job->storage, job->offset, job->buffer, job->length);
     case MSCPD_STORAGE_JOB_SYNC:
         return mscpd_storage_sync(job->storage);
     default:
@@ -148,14 +159,13 @@ static struct mscpd_storage_result process_job(const struct mscpd_storage_job *j
 static void cancel_remaining_locked(struct mscpd_storage_worker *worker)
 {
     while (worker->work_count != 0U) {
-        const struct mscpd_storage_job job = pop_work_locked(worker);
+        const struct mscpd_storage_job job = pop_work_locked(worker).job;
         const struct mscpd_storage_completion completion = {
             job,
             {MSCPD_STORAGE_CANCELLED, 0U, 0}
         };
 
         push_completion_locked(worker, &completion);
-        notify_reactor(worker);
     }
 }
 
@@ -164,8 +174,8 @@ static void *worker_main(void *argument)
     struct mscpd_storage_worker *worker = argument;
 
     for (;;) {
-        struct mscpd_storage_job job;
-        struct mscpd_storage_completion completion;
+        struct mscpd_storage_completion batch[MSCPD_STORAGE_WRITE_GROUP_MAX];
+        size_t count = 1U;
 
         (void)pthread_mutex_lock(&worker->mutex);
         while (worker->work_count == 0U && !worker->stopping) {
@@ -177,18 +187,46 @@ static void *worker_main(void *argument)
             (void)pthread_mutex_unlock(&worker->mutex);
             return NULL;
         }
-        job = pop_work_locked(worker);
+        struct queued_job first = pop_work_locked(worker);
+        batch[0].job = first.job;
+        while (worker->work_count != 0U && count < MSCPD_STORAGE_WRITE_GROUP_MAX
+            && worker->work[worker->work_head].group == first.group) {
+            batch[count++].job = pop_work_locked(worker).job;
+        }
         worker->running = true;
         (void)pthread_mutex_unlock(&worker->mutex);
 
-        completion.job = job;
-        completion.result = process_job(&job);
+        if (count == 1U) {
+            batch[0].result = process_job(&batch[0].job);
+        } else {
+            struct mscpd_storage_result result = {MSCPD_STORAGE_OK, 0U, 0};
+            for (size_t i = 0U; i < count; ++i) {
+                const struct mscpd_storage_job *job = &batch[i].job;
+                result = mscpd_storage_write_exact(job->storage, job->offset,
+                    job->buffer, job->length);
+                if (result.status == MSCPD_STORAGE_OK && result.bytes_transferred != job->length) {
+                    result = (struct mscpd_storage_result){MSCPD_STORAGE_IO, 0U, EIO};
+                }
+                if (result.status != MSCPD_STORAGE_OK) {
+                    break;
+                }
+            }
+            if (result.status == MSCPD_STORAGE_OK) {
+                result = mscpd_storage_sync(worker->storage);
+            }
+            for (size_t i = 0U; i < count; ++i) {
+                batch[i].result = result;
+                batch[i].result.bytes_transferred = result.status == MSCPD_STORAGE_OK
+                    ? batch[i].job.length : 0U;
+            }
+        }
 
         (void)pthread_mutex_lock(&worker->mutex);
         worker->running = false;
-        push_completion_locked(worker, &completion);
+        for (size_t i = 0U; i < count; ++i) {
+            push_completion_locked(worker, &batch[i]);
+        }
         (void)pthread_mutex_unlock(&worker->mutex);
-        notify_reactor(worker);
     }
 }
 
@@ -281,35 +319,65 @@ int mscpd_storage_worker_notification_fd(const struct mscpd_storage_worker *work
     return worker == NULL ? -1 : worker->notification_pipe[0];
 }
 
-enum mscpd_storage_worker_status mscpd_storage_worker_submit(
+static enum mscpd_storage_worker_status submit_jobs(
     struct mscpd_storage_worker *worker,
-    const struct mscpd_storage_job *job
+    const struct mscpd_storage_job *jobs,
+    size_t count
 )
 {
-    size_t tail;
-
-    if (worker == NULL || !job_valid(job) || job->storage != worker->storage) {
+    if (worker == NULL || jobs == NULL || count == 0U
+        || count > MSCPD_STORAGE_WRITE_GROUP_MAX) {
         return MSCPD_STORAGE_WORKER_INVALID;
+    }
+    for (size_t i = 0U; i < count; ++i) {
+        if (!job_valid(&jobs[i]) || jobs[i].storage != worker->storage
+            || (count > 1U && jobs[i].operation != MSCPD_STORAGE_JOB_WRITE_SYNC)) {
+            return MSCPD_STORAGE_WORKER_INVALID;
+        }
     }
     (void)pthread_mutex_lock(&worker->mutex);
     if (!worker->accepting) {
         (void)pthread_mutex_unlock(&worker->mutex);
         return MSCPD_STORAGE_WORKER_STOPPED;
     }
-    if (worker->outstanding >= worker->capacity) {
+    if (count > worker->capacity - worker->outstanding) {
         (void)pthread_mutex_unlock(&worker->mutex);
         return MSCPD_STORAGE_WORKER_FULL;
     }
-    tail = (worker->work_head + worker->work_count) % worker->capacity;
-    worker->work[tail] = *job;
-    ++worker->work_count;
-    ++worker->outstanding;
+    ++worker->next_group;
+    for (size_t i = 0U; i < count; ++i) {
+        size_t tail = (worker->work_head + worker->work_count) % worker->capacity;
+        worker->work[tail].job = jobs[i];
+        worker->work[tail].group = worker->next_group;
+        ++worker->work_count;
+    }
+    worker->outstanding += count;
     if (worker->work_count > worker->queue_high_water) {
         worker->queue_high_water = worker->work_count;
     }
     (void)pthread_cond_signal(&worker->condition);
     (void)pthread_mutex_unlock(&worker->mutex);
     return MSCPD_STORAGE_WORKER_OK;
+}
+
+enum mscpd_storage_worker_status mscpd_storage_worker_submit(
+    struct mscpd_storage_worker *worker,
+    const struct mscpd_storage_job *job
+)
+{
+    return submit_jobs(worker, job, 1U);
+}
+
+enum mscpd_storage_worker_status mscpd_storage_worker_submit_writes(
+    struct mscpd_storage_worker *worker,
+    const struct mscpd_storage_job *jobs,
+    size_t count
+)
+{
+    if (count < 2U) {
+        return MSCPD_STORAGE_WORKER_INVALID;
+    }
+    return submit_jobs(worker, jobs, count);
 }
 
 enum mscpd_storage_worker_status mscpd_storage_worker_cancel_queued(
@@ -326,7 +394,7 @@ enum mscpd_storage_worker_status mscpd_storage_worker_cancel_queued(
     (void)pthread_mutex_lock(&worker->mutex);
     for (index = 0U; index < worker->work_count; ++index) {
         size_t position = (worker->work_head + index) % worker->capacity;
-        struct mscpd_storage_job job = worker->work[position];
+        struct mscpd_storage_job job = worker->work[position].job;
 
         if (job.local_id == local_id
             && mscpd_storage_generation_equal(&job.generation, generation)) {
@@ -346,7 +414,6 @@ enum mscpd_storage_worker_status mscpd_storage_worker_cancel_queued(
             completion.result.saved_errno = 0;
             push_completion_locked(worker, &completion);
             (void)pthread_mutex_unlock(&worker->mutex);
-            notify_reactor(worker);
             return MSCPD_STORAGE_WORKER_OK;
         }
     }
@@ -374,8 +441,8 @@ enum mscpd_storage_worker_status mscpd_storage_worker_take_completion(
     worker->completion_head = (worker->completion_head + 1U) % worker->capacity;
     --worker->completion_count;
     --worker->outstanding;
-    (void)pthread_mutex_unlock(&worker->mutex);
     consume_notification(worker);
+    (void)pthread_mutex_unlock(&worker->mutex);
     return MSCPD_STORAGE_WORKER_OK;
 }
 

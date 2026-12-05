@@ -70,6 +70,10 @@ done
 
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/wire/tmscp.c src/tape/backend.c src/tmscp/target.c tests/protocol/test_tmscp_target.c -o "$build_dir/mscpd-tmscp-target-tests"
 
+"$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/dup/console.c tests/unit/test_dup_console.c -o "$build_dir/mscpd-dup-console-tests"
+
+"$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/dup/console.c src/dup/server.c tests/protocol/test_dup_server.c -o "$build_dir/mscpd-dup-server-tests"
+
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/storage/backend.c src/storage/block_backend.c src/storage/file_backend.c src/storage/optical_backend.c src/storage/range.c tests/storage/test_block_device_live.c -o "$build_dir/mscpd-block-device-live-test"
 
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/storage/backend.c src/storage/block_backend.c src/storage/file_backend.c src/storage/optical_backend.c src/storage/range.c tests/storage/test_optical_device_live.c -o "$build_dir/mscpd-optical-device-live-test"
@@ -93,10 +97,10 @@ done
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/wire/nisca.c src/net/packet.c src/net/passive_main.c -o "$build_dir/mscpd-nisca-passive"
 
 # shellcheck disable=SC2086
-"$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude $yaml_flags -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror -pthread src/config/yaml.c src/wire/base.c src/wire/mscp.c src/wire/nisca.c src/wire/scs.c src/wire/tmscp.c src/net/packet.c src/nisca/authorization.c src/nisca/transport.c src/scs/directory.c src/scs/session.c src/transfer/engine.c src/storage/range.c src/storage/backend.c src/storage/block_backend.c src/storage/file_backend.c src/storage/optical_backend.c src/tape/backend.c src/daemon/storage_worker.c src/daemon/tape_worker.c src/daemon/shutdown.c src/mscp/target.c src/mscp/unit_access.c src/tmscp/target.c src/net/active_main.c "$yaml_library" -o "$build_dir/mscpd-nisca-active"
+"$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude $yaml_flags -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror -pthread src/config/yaml.c src/wire/base.c src/wire/mscp.c src/wire/nisca.c src/wire/scs.c src/wire/tmscp.c src/net/packet.c src/nisca/authorization.c src/nisca/transport.c src/scs/directory.c src/scs/session.c src/transfer/engine.c src/storage/range.c src/storage/backend.c src/storage/block_backend.c src/storage/file_backend.c src/storage/optical_backend.c src/tape/backend.c src/daemon/storage_worker.c src/daemon/tape_worker.c src/daemon/shutdown.c src/mscp/target.c src/mscp/unit_access.c src/tmscp/target.c src/dup/console.c src/dup/server.c src/net/active_main.c "$yaml_library" -o "$build_dir/mscpd-nisca-active"
 
 # shellcheck disable=SC2086
-"$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude $yaml_flags -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror -pthread src/config/yaml.c src/wire/base.c src/wire/mscp.c src/wire/nisca.c src/wire/scs.c src/wire/tmscp.c src/net/packet.c src/nisca/authorization.c src/nisca/transport.c src/scs/directory.c src/scs/session.c src/transfer/engine.c src/storage/range.c src/storage/backend.c src/storage/block_backend.c src/storage/file_backend.c src/storage/optical_backend.c src/tape/backend.c src/daemon/storage_worker.c src/daemon/tape_worker.c src/daemon/shutdown.c src/mscp/target.c src/mscp/unit_access.c src/tmscp/target.c tests/integration/test_active_multipeer.c "$yaml_library" -Wl,--wrap=mscpd_packet_send -Wl,--wrap=mscpd_packet_allow_remote -Wl,--wrap=mscpd_packet_rebind_remote -o "$build_dir/mscpd-active-multipeer-tests"
+"$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude $yaml_flags -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror -pthread src/config/yaml.c src/wire/base.c src/wire/mscp.c src/wire/nisca.c src/wire/scs.c src/wire/tmscp.c src/net/packet.c src/nisca/authorization.c src/nisca/transport.c src/scs/directory.c src/scs/session.c src/transfer/engine.c src/storage/range.c src/storage/backend.c src/storage/block_backend.c src/storage/file_backend.c src/storage/optical_backend.c src/tape/backend.c src/daemon/storage_worker.c src/daemon/tape_worker.c src/daemon/shutdown.c src/mscp/target.c src/mscp/unit_access.c src/tmscp/target.c src/dup/console.c src/dup/server.c tests/integration/test_active_multipeer.c "$yaml_library" -Wl,--wrap=mscpd_packet_send -Wl,--wrap=mscpd_packet_allow_remote -Wl,--wrap=mscpd_packet_rebind_remote -o "$build_dir/mscpd-active-multipeer-tests"
 
 if [ "${MSCPD_BUILD_ONLY:-0}" != 1 ]; then
     run_test "$build_dir/mscpd-yaml-config-tests"
@@ -108,6 +112,8 @@ if [ "${MSCPD_BUILD_ONLY:-0}" != 1 ]; then
     run_test "$build_dir/mscpd-optical-storage-tests"
     run_test "$build_dir/mscpd-tape-backend-tests"
     run_test "$build_dir/mscpd-tmscp-target-tests"
+    run_test "$build_dir/mscpd-dup-console-tests"
+    run_test "$build_dir/mscpd-dup-server-tests"
     run_test "$build_dir/mscpd-nisca-tests"
     run_test "$build_dir/mscpd-authorization-tests"
     run_test "$build_dir/mscpd-scs-transfer-tests"

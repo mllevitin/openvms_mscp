@@ -95,10 +95,10 @@ static bool range_valid(uint32_t offset, uint32_t length, uint32_t capacity)
 struct mscpd_transfer_config mscpd_transfer_target_ro_config(void)
 {
     const struct mscpd_transfer_config config = {
-        MSCPD_TRANSFER_BUFFER_HARD_MAX,
-        MSCPD_TRANSFER_HARD_MAX,
+        MSCPD_TRANSFER_SINGLE_SERVICE_SLOTS,
+        MSCPD_TRANSFER_SINGLE_SERVICE_SLOTS,
         MSCPD_TRANSFER_BYTES_HARD_MAX,
-        MSCPD_TRANSFER_TOTAL_BYTES_HARD_MAX,
+        MSCPD_TRANSFER_SINGLE_SERVICE_SLOTS * MSCPD_TRANSFER_BYTES_HARD_MAX,
         MSCPD_TRANSFER_SEGMENT_HARD_MAX,
         MSCPD_TRANSFER_PACKET_HARD_MAX,
         MSCPD_TRANSFER_WATCHDOG_MS,
@@ -400,7 +400,7 @@ enum mscpd_transfer_status mscpd_transfer_start_send_with_message(
     struct mscpd_wire_error error;
 
     if (engine == NULL || result == NULL || local_connection == 0U
-        || remote_name == 0U || final_message.data == NULL
+        || remote_name == 0U || (final_message.data == NULL && final_message.size != 0U)
         || !advance_time(engine, now_ms)) {
         return MSCPD_TRANSFER_INVALID;
     }
@@ -412,11 +412,11 @@ enum mscpd_transfer_status mscpd_transfer_start_send_with_message(
         source_offset, remote_offset, length)) {
         return MSCPD_TRANSFER_RANGE;
     }
-    if (final_message.size > MSCPD_TRANSFER_MESSAGE_HARD_MAX
+    if (final_message.size != 0U && (final_message.size > MSCPD_TRANSFER_MESSAGE_HARD_MAX
         || final_message.size > engine->config.maximum_segment_bytes
         || mscpd_scs_decode_message(final_message, &message, &error) != MSCPD_WIRE_OK
         || message.wire_size != final_message.size
-        || message.type != MSCPD_SCS_APPL_MSG) {
+        || message.type != MSCPD_SCS_APPL_MSG)) {
         return MSCPD_TRANSFER_INVALID;
     }
     transfer = allocate_transfer(engine, result);
@@ -436,7 +436,9 @@ enum mscpd_transfer_status mscpd_transfer_start_send_with_message(
     transfer->length = length;
     transfer->deadline_ms = deadline_after(now_ms, engine->config.timeout_ms);
     transfer->final_message_size = (uint16_t)final_message.size;
-    memcpy(transfer->final_message, final_message.data, final_message.size);
+    if (final_message.size != 0U) {
+        memcpy(transfer->final_message, final_message.data, final_message.size);
+    }
     ++buffer->references;
     return MSCPD_TRANSFER_OK;
 }
@@ -501,8 +503,13 @@ enum mscpd_transfer_status mscpd_transfer_prepare_send(
     result->final = remaining <= engine->config.maximum_segment_bytes
         && transfer->final_message_size
             <= engine->config.maximum_segment_bytes - remaining;
-    result->bytes[0] = result->final
-        ? MSCPD_PPC_SNT_DATWM_LP : MSCPD_PPC_SNT_DATWM;
+    /* Without a final message the data goes as plain SNT_DAT packets. */
+    if (transfer->final_message_size == 0U) {
+        result->bytes[0] = result->final ? MSCPD_PPC_SNT_DAT_LP : MSCPD_PPC_SNT_DAT;
+    } else {
+        result->bytes[0] = result->final
+            ? MSCPD_PPC_SNT_DATWM_LP : MSCPD_PPC_SNT_DATWM;
+    }
     descriptor_offset = 1U;
     if (result->final) {
         memcpy(result->bytes + 1U, transfer->final_message,

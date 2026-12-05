@@ -4,6 +4,7 @@
 
 #include "mscpd/mscp/target.h"
 
+#include "mscpd/mscp/limits.h"
 #include "mscpd/wire/mscp.h"
 
 #include <stdlib.h>
@@ -32,6 +33,7 @@
 #define MSCP_ST_AVLBL UINT16_C(4)
 #define MSCP_ST_WRTPR UINT16_C(6)
 #define MSCP_ST_COMP UINT16_C(7)
+#define MSCP_ST_HSTBF UINT16_C(9)
 #define MSCP_ST_DRIVE UINT16_C(11)
 
 #define MSCP_MD_NXUNT UINT16_C(0x0001)
@@ -62,18 +64,49 @@ struct request {
     uint32_t remote_buffer_name;
     uint32_t remote_connection;
     uint32_t progress;
+    bool detached;
     bool abort_requested;
     bool end_committed;
     uint32_t abort_command_reference;
+    /* After a compare READ is delivered or a compare WRITE is durable,
+     * fetch the host buffer and compare it with a fresh read of the unit. */
+    enum { COMPARE_NONE = 0, COMPARE_FETCH, COMPARE_CHECK } compare_phase;
+    bool compare_retried;
+    bool own_error_log;
+    uint16_t last_log_sequence;
 };
 
 struct host_state {
+    size_t queued;
     uint32_t generation;
+    uint16_t log_flags;
     bool configured;
     bool terminating;
 };
 
+struct write_range {
+    uint64_t offset;
+    uint32_t bytes;
+};
+
+struct pending_command {
+    struct write_range write;
+    struct target_unit *unit;
+    struct pending_command *previous;
+    struct pending_command *next;
+    struct mscpd_mscp_host_handle host;
+    uint32_t reference;
+    uint8_t opcode;
+    size_t size;
+    uint8_t bytes[MSCPD_MSCP_TARGET_MESSAGE_MAX];
+};
+
 struct target_unit {
+    struct pending_command *first;
+    struct pending_command *last;
+    size_t running;
+    size_t write_count;
+    struct request *writes[MSCPD_MSCP_TARGET_MAX_COMMANDS];
     struct mscpd_mscp_unit_config config;
     struct mscpd_mscp_unit_access *access;
     bool faulted;
@@ -82,17 +115,14 @@ struct target_unit {
 struct mscpd_mscp_target {
     struct mscpd_mscp_target_config config;
     struct target_unit units[MSCPD_MSCP_TARGET_MAX_UNITS];
+    size_t next_unit;
+    uint16_t next_log_sequence;
     bool dispatching;
     size_t outstanding;
     size_t queued;
-    struct {
-        struct mscpd_mscp_host_handle host;
-        uint16_t unit;
-        size_t size;
-        uint8_t bytes[MSCPD_MSCP_TARGET_MESSAGE_MAX];
-    } queue[MSCPD_MSCP_TARGET_MAX_COMMANDS];
     struct host_state hosts[MSCPD_MSCP_ACCESS_MAX_HOSTS];
     struct request requests[MSCPD_MSCP_TARGET_MAX_COMMANDS];
+    struct pending_command pending[];
 };
 
 static uint64_t identifier_from_system(
@@ -124,6 +154,7 @@ struct mscpd_mscp_target_config mscpd_mscp_target_config_init(
     memset(&config, 0, sizeof(config));
     config.maximum_commands = MSCPD_MSCP_TARGET_MAX_COMMANDS;
     config.maximum_hosts = 1U;
+    config.credits_per_host = MSCPD_MSCP_CREDITS_DEFAULT;
     config.allocation_class = allocation_class;
     config.controller_timeout = 20U;
     config.controller_identifier = identifier_from_system(system_id, 4U, 1U);
@@ -205,6 +236,9 @@ bool mscpd_mscp_target_config_valid(const struct mscpd_mscp_target_config *confi
 
     if (config == NULL || config->maximum_commands == 0U
         || config->maximum_commands > MSCPD_MSCP_TARGET_MAX_COMMANDS
+        || (config->credits_per_host != 0U
+            && config->credits_per_host < MSCPD_MSCP_CREDITS_MIN)
+        || config->credits_per_host > MSCPD_MSCP_CREDITS_MAX
         || config->maximum_hosts == 0U
         || config->maximum_hosts > MSCPD_MSCP_ACCESS_MAX_HOSTS
         || config->allocation_class == 0U || config->unit_count == 0U
@@ -235,16 +269,24 @@ enum mscpd_mscp_target_status mscpd_mscp_target_create(
 )
 {
     struct mscpd_mscp_target *target;
+    uint16_t credits;
+    size_t waiting_slots;
 
     if (result == NULL || !mscpd_mscp_target_config_valid(config)) {
         return MSCPD_MSCP_TARGET_INVALID;
     }
     *result = NULL;
-    target = calloc(1U, sizeof(*target));
+    /* At most one disk connection per host. Each queued message holds its
+     * incoming SCS credit until a reply is prepared or sent. */
+    credits = config->credits_per_host != 0U
+        ? config->credits_per_host : MSCPD_MSCP_CREDITS_DEFAULT;
+    waiting_slots = (size_t)config->maximum_hosts * credits;
+    target = calloc(1U, sizeof(*target) + waiting_slots * sizeof(target->pending[0]));
     if (target == NULL) {
         return MSCPD_MSCP_TARGET_CAPACITY;
     }
     target->config = *config;
+    target->config.credits_per_host = credits;
     for (size_t index = 0U; index < config->unit_count; ++index) {
         target->units[index].config = config->units[index];
         if (mscpd_mscp_unit_access_create(config->maximum_hosts,
@@ -424,16 +466,144 @@ static struct target_unit *find_next_unit(
     return NULL;
 }
 
-static bool target_has_writable_units(const struct mscpd_mscp_target *target)
+static bool transfer_descriptor_valid(const struct mscpd_mscp_transfer *transfer)
 {
-    size_t index;
+    return transfer->byte_count <= MSCPD_STORAGE_MAX_TRANSFER
+        && transfer->buffer_name != 0U && transfer->remote_connection != 0U
+        && transfer->buffer_offset <= UINT32_MAX - transfer->byte_count;
+}
 
-    for (index = 0U; index < target->config.unit_count; ++index) {
-        if (target->units[index].config.writable) {
-            return true;
+/* Callers handle a successful zero-length command before consulting its LBN. */
+static bool transfer_fits_unit(const struct mscpd_mscp_transfer *transfer, uint32_t maximum_lbn)
+{
+    return transfer->logical_block <= maximum_lbn
+        && (transfer->byte_count - 1U) / MSCPD_STORAGE_BLOCK_SIZE <= maximum_lbn - transfer->logical_block;
+}
+
+static struct write_range plain_write_range(const struct mscpd_mscp_message *command,
+    const struct target_unit *unit)
+{
+    struct write_range range = {0};
+    if (command->header.opcode == MSCP_OP_WRITE && command->header.modifier_status == 0U
+        && command->transfer.byte_count != 0U && transfer_descriptor_valid(&command->transfer)
+        && transfer_fits_unit(&command->transfer, unit->config.maximum_lbn)) {
+        range.offset = (uint64_t)command->transfer.logical_block * MSCPD_STORAGE_BLOCK_SIZE;
+        range.bytes = command->transfer.byte_count;
+    }
+    return range;
+}
+
+static bool can_dispatch(
+    const struct mscpd_mscp_target *target,
+    const struct target_unit *unit,
+    uint8_t opcode,
+    struct write_range write,
+    struct mscpd_mscp_host_handle host
+)
+{
+    if (target->outstanding >= target->config.maximum_commands) {
+        return false;
+    }
+    if (unit->running == 0U || (!unit->config.writable && opcode == MSCP_OP_READ)) {
+        return true;
+    }
+    if (write.bytes == 0U || unit->write_count != unit->running || unit->faulted
+        || !mscpd_mscp_unit_access_host_online(unit->access, host)) {
+        return false;
+    }
+    for (size_t i = 0U; i < unit->write_count; ++i) {
+        const struct request *earlier = unit->writes[i];
+        uint64_t offset = (uint64_t)earlier->logical_block * MSCPD_STORAGE_BLOCK_SIZE;
+        if (write.offset < offset + earlier->byte_count && offset < write.offset + write.bytes) {
+            return false;
         }
     }
-    return false;
+    return true;
+}
+
+/* Each connection owns a slice of the descriptor pool. Each disk owns the
+ * FIFO linking its waiting commands across all connections. */
+static struct pending_command *host_commands(
+    struct mscpd_mscp_target *target,
+    struct mscpd_mscp_host_handle host
+)
+{
+    return &target->pending[(size_t)host.slot * target->config.credits_per_host];
+}
+
+static struct pending_command *find_pending(
+    struct mscpd_mscp_target *target,
+    struct mscpd_mscp_host_handle host,
+    uint32_t reference
+)
+{
+    if (target->hosts[host.slot].queued != 0U) {
+        struct pending_command *entries = host_commands(target, host);
+        for (size_t i = 0U; i < target->config.credits_per_host; ++i) {
+            if (entries[i].unit != NULL && entries[i].reference == reference) {
+                return &entries[i];
+            }
+        }
+    }
+    return NULL;
+}
+
+static enum mscpd_mscp_target_status enqueue_command(
+    struct mscpd_mscp_target *target,
+    struct target_unit *unit,
+    struct mscpd_mscp_host_handle host,
+    const struct mscpd_mscp_message *command,
+    struct mscpd_span raw
+)
+{
+    struct pending_command *entries = host_commands(target, host);
+
+    if (raw.size > sizeof(entries[0].bytes)) {
+        return MSCPD_MSCP_TARGET_CAPACITY;
+    }
+    for (size_t i = 0U; i < target->config.credits_per_host; ++i) {
+        struct pending_command *entry = &entries[i];
+
+        if (entry->unit != NULL) {
+            continue;
+        }
+        entry->unit = unit;
+        entry->host = host;
+        entry->reference = command->header.command_reference;
+        entry->opcode = command->header.opcode;
+        entry->write = plain_write_range(command, unit);
+        entry->size = raw.size;
+        memcpy(entry->bytes, raw.data, raw.size);
+        entry->next = NULL;
+        entry->previous = unit->last;
+        if (unit->last != NULL) {
+            unit->last->next = entry;
+        } else {
+            unit->first = entry;
+        }
+        unit->last = entry;
+        ++target->hosts[host.slot].queued;
+        ++target->queued;
+        return MSCPD_MSCP_TARGET_OK;
+    }
+    return MSCPD_MSCP_TARGET_CAPACITY;
+}
+
+static void remove_pending(struct mscpd_mscp_target *target, struct pending_command *entry)
+{
+    if (entry->previous != NULL) {
+        entry->previous->next = entry->next;
+    } else {
+        entry->unit->first = entry->next;
+    }
+    if (entry->next != NULL) {
+        entry->next->previous = entry->previous;
+    } else {
+        entry->unit->last = entry->previous;
+    }
+    --target->hosts[entry->host.slot].queued;
+    --target->queued;
+    entry->unit = NULL;
 }
 
 static bool put_header(
@@ -586,6 +756,7 @@ static struct request *request_from_handle(
 
 static struct request *allocate_request(
     struct mscpd_mscp_target *target,
+    struct target_unit *unit,
     struct mscpd_mscp_host_handle host,
     struct mscpd_mscp_request_handle *handle
 )
@@ -608,6 +779,8 @@ static struct request *allocate_request(
             request->used = true;
             request->generation = generation;
             request->host = host;
+            request->unit = target_unit(unit);
+            ++unit->running;
             handle->slot = (uint32_t)index;
             handle->generation = generation;
             ++target->outstanding;
@@ -625,6 +798,16 @@ static void release_request(struct mscpd_mscp_target *target, struct request *re
     if (request->generation == 0U) {
         ++request->generation;
     }
+    struct target_unit *unit = find_unit(target, request->unit);
+    for (size_t i = 0U; i < unit->write_count; ++i) {
+        if (unit->writes[i] == request) {
+            --unit->write_count;
+            memmove(&unit->writes[i], &unit->writes[i + 1U],
+                (unit->write_count - i) * sizeof(unit->writes[0]));
+            break;
+        }
+    }
+    --unit->running;
     --target->outstanding;
 }
 
@@ -665,33 +848,7 @@ static bool host_has_work(
             return true;
         }
     }
-    for (index = 0U; index < target->queued; ++index) {
-        if (host_equal(target->queue[index].host, host)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static bool unit_has_work(
-    const struct mscpd_mscp_target *target,
-    uint16_t unit
-)
-{
-    size_t index;
-
-    for (index = 0U; index < target->config.maximum_commands; ++index) {
-        if (target->requests[index].used
-            && target->requests[index].unit == unit) {
-            return true;
-        }
-    }
-    for (index = 0U; index < target->queued; ++index) {
-        if (target->queue[index].unit == unit) {
-            return true;
-        }
-    }
-    return false;
+    return target->hosts[host.slot].queued != 0U;
 }
 
 static void clear_unit_online(
@@ -770,19 +927,19 @@ enum mscpd_mscp_target_status mscpd_mscp_target_host_detach(
                 action(context, &emitted);
             }
             request = request_from_handle(target, handle);
-            if (request != NULL) {
+            if (request != NULL && request->state == MSCPD_MSCP_REQUEST_STORAGE
+                && request->opcode == MSCP_OP_WRITE && action != NULL) {
+                /* Keep the disk fenced until a submitted write actually finishes. */
+                request->detached = true;
+            } else if (request != NULL) {
                 release_request(target, request);
             }
         }
     }
-    index = 0U;
-    while (index < target->queued) {
-        if (host_equal(target->queue[index].host, host)) {
-            --target->queued;
-            memmove(&target->queue[index], &target->queue[index + 1U],
-                (target->queued - index) * sizeof(target->queue[0]));
-        } else {
-            ++index;
+    struct pending_command *entries = host_commands(target, host);
+    for (index = 0U; index < target->config.credits_per_host; ++index) {
+        if (entries[index].unit != NULL) {
+            remove_pending(target, &entries[index]);
         }
     }
     for (index = 0U; index < target->config.unit_count; ++index) {
@@ -797,7 +954,7 @@ enum mscpd_mscp_target_status mscpd_mscp_target_host_detach(
 
 static bool modifier_supported(uint8_t opcode, uint16_t modifier)
 {
-    if ((opcode == MSCP_OP_WRITE || opcode == MSCP_OP_ERASE)
+    if ((opcode == MSCP_OP_READ || opcode == MSCP_OP_WRITE || opcode == MSCP_OP_ERASE)
         && (modifier & (uint16_t)~(MSCP_MD_COMP | MSCP_MD_CLSEX)) == 0U) {
         return true;
     }
@@ -851,6 +1008,18 @@ static uint16_t unit_status(
             ? MSCP_ST_SUCC : MSCP_ST_AVLBL;
 }
 
+/* The END refers to the last log generated for the issuing class driver. */
+static void emit_request_end(const struct request *request, struct mscpd_mscp_action *end,
+    mscpd_mscp_action_fn action, void *context)
+{
+    if (request->own_error_log) {
+        end->message[9] |= MSCPD_MSCP_EF_ERLOG;
+        (void)mscpd_wire_write_le16((struct mscpd_mut_span){end->message, end->message_size},
+            6U, request->last_log_sequence);
+    }
+    emit(MSCPD_MSCP_ACTION_SEND_END, end, action, context);
+}
+
 static void finish_abort(
     struct mscpd_mscp_target *target,
     struct request *request,
@@ -867,7 +1036,7 @@ static void finish_abort(
     basic_end(&emitted, request->command_reference, request->unit,
         request->opcode, MSCP_ST_ABRTD, transfer_end_size(request->opcode));
     emitted.request = handle;
-    emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
+    emit_request_end(request, &emitted, action, context);
     basic_end(&emitted, request->abort_command_reference, request->unit,
         MSCP_OP_ABORT, MSCP_ST_SUCC, 16U);
     emitted.request = handle;
@@ -890,30 +1059,16 @@ static enum mscpd_mscp_target_status handle_abort(
     uint32_t target_reference = 0U;
 
     (void)mscpd_wire_read_le32(raw, 12U, &target_reference);
-    /* A command waiting in the FIFO does not own a buffer or worker yet. */
-    for (size_t index = 0U; index < target->queued; ++index) {
-        struct mscpd_mscp_message pending;
-        struct mscpd_wire_error error;
-
-        if (mscpd_mscp_decode((struct mscpd_span){target->queue[index].bytes,
-                target->queue[index].size}, &pending, &error) != MSCPD_WIRE_OK) {
-            return MSCPD_MSCP_TARGET_PROTOCOL;
-        }
-        if (host_equal(target->queue[index].host, host)
-            && pending.header.command_reference == target_reference
-            && pending.header.unit == command->header.unit) {
-            basic_end(&emitted, target_reference, pending.header.unit,
-                pending.header.opcode, MSCP_ST_ABRTD,
-                end_size(pending.header.opcode));
-            emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
-            memmove(&target->queue[index], &target->queue[index + 1U],
-                (target->queued - index - 1U) * sizeof(target->queue[0]));
-            --target->queued;
-            basic_end(&emitted, command->header.command_reference,
-                command->header.unit, MSCP_OP_ABORT, MSCP_ST_SUCC, 16U);
-            emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
-            return MSCPD_MSCP_TARGET_OK;
-        }
+    struct pending_command *pending = find_pending(target, host, target_reference);
+    if (pending != NULL && target_unit(pending->unit) == command->header.unit) {
+        basic_end(&emitted, target_reference, command->header.unit,
+            pending->opcode, MSCP_ST_ABRTD, end_size(pending->opcode));
+        remove_pending(target, pending);
+        emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
+        basic_end(&emitted, command->header.command_reference,
+            command->header.unit, MSCP_OP_ABORT, MSCP_ST_SUCC, 16U);
+        emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
+        return MSCPD_MSCP_TARGET_OK;
     }
     request = find_command(target, host, command->header.unit,
         target_reference, &handle);
@@ -930,7 +1085,15 @@ static enum mscpd_mscp_target_status handle_abort(
     }
     request->abort_requested = true;
     request->abort_command_reference = command->header.command_reference;
-    if (request->opcode == MSCP_OP_WRITE
+    if (request->state == MSCPD_MSCP_REQUEST_WRITE_READY) {
+        memset(&emitted, 0, sizeof(emitted));
+        emitted.request = handle;
+        emitted.unit = request->unit;
+        emit(MSCPD_MSCP_ACTION_RELEASE_WRITE, &emitted, action, context);
+        finish_abort(target, request, action, context);
+        return MSCPD_MSCP_TARGET_OK;
+    }
+    if (request->opcode == MSCP_OP_WRITE && request->compare_phase != COMPARE_FETCH
         && request->state == MSCPD_MSCP_REQUEST_TRANSFER) {
         /* ABORT_WRITE is checked after REQUEST_DATA. Consume the
          * already requested payload (or watchdog), but do not start pwrite. */
@@ -967,19 +1130,9 @@ static void handle_gtcmd(
     if (request != NULL) {
         progress = request->progress;
     } else {
-        for (size_t index = 0U; index < target->queued; ++index) {
-            uint32_t reference = 0U;
-            uint16_t unit = 0U;
-            struct mscpd_span pending = {target->queue[index].bytes,
-                target->queue[index].size};
-
-            (void)mscpd_wire_read_le32(pending, 0U, &reference);
-            (void)mscpd_wire_read_le16(pending, 4U, &unit);
-            if (host_equal(target->queue[index].host, host)
-                && reference == target_reference && unit == command->header.unit) {
-                progress = UINT32_MAX;
-                break;
-            }
+        struct pending_command *pending = find_pending(target, host, target_reference);
+        if (pending != NULL && target_unit(pending->unit) == command->header.unit) {
+            progress = UINT32_MAX;
         }
     }
     basic_end(&emitted, command->header.command_reference, command->header.unit,
@@ -1036,6 +1189,35 @@ static void erase_chunk(struct request *request,
     emit(MSCPD_MSCP_ACTION_ERASE_STORAGE, &emitted, action, context);
 }
 
+static void emit_data_action(
+    const struct request *request, struct mscpd_mscp_request_handle handle,
+    enum mscpd_mscp_action_type type, mscpd_mscp_action_fn action, void *context
+)
+{
+    struct mscpd_mscp_action emitted = {0};
+
+    emitted.request = handle;
+    emitted.unit = request->unit;
+    emitted.storage_offset = (uint64_t)request->logical_block * MSCPD_STORAGE_BLOCK_SIZE;
+    emitted.byte_count = request->byte_count;
+    emitted.remote_buffer_offset = request->remote_buffer_offset;
+    emitted.remote_buffer_name = request->remote_buffer_name;
+    emitted.remote_connection = request->remote_connection;
+    emitted.verify = request->verify;
+    emit(type, &emitted, action, context);
+}
+
+static void fetch_for_compare(
+    struct request *request, struct mscpd_mscp_request_handle handle,
+    mscpd_mscp_action_fn action, void *context
+)
+{
+    request->state = MSCPD_MSCP_REQUEST_TRANSFER;
+    request->compare_phase = COMPARE_FETCH;
+    --request->progress;
+    emit_data_action(request, handle, MSCPD_MSCP_ACTION_COMPARE_TRANSFER, action, context);
+}
+
 static enum mscpd_mscp_target_status handle_transfer(
     struct mscpd_mscp_target *target,
     struct mscpd_mscp_host_handle host,
@@ -1048,7 +1230,6 @@ static enum mscpd_mscp_target_status handle_transfer(
     struct mscpd_mscp_request_handle handle;
     struct request *request;
     struct target_unit *unit;
-    uint32_t blocks;
     uint8_t opcode = command->header.opcode;
     bool write = opcode == MSCP_OP_WRITE;
     bool erase = opcode == MSCP_OP_ERASE;
@@ -1079,22 +1260,13 @@ static enum mscpd_mscp_target_status handle_transfer(
         emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
         return MSCPD_MSCP_TARGET_OK;
     }
-    if ((!erase && command->transfer.byte_count > MSCPD_STORAGE_MAX_TRANSFER)
-        || (!erase && (command->transfer.buffer_name == 0U
-        || command->transfer.remote_connection == 0U
-        || command->transfer.buffer_offset
-            > UINT32_MAX - command->transfer.byte_count))) {
+    if (!erase && !transfer_descriptor_valid(&command->transfer)) {
         basic_end(&emitted, command->header.command_reference, command->header.unit,
             opcode, (uint16_t)(MSCP_ST_ICMD | UINT16_C(0x0c00)), 36U);
         emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
         return MSCPD_MSCP_TARGET_OK;
     }
-    /* BYTE_CNT is measured in bytes and need not be a multiple of 512.
-     * count>0 was already checked; compute ceil without uint32 overflow. */
-    blocks = (command->transfer.byte_count - 1U) / MSCPD_STORAGE_BLOCK_SIZE + 1U;
-    if (command->transfer.logical_block > unit->config.maximum_lbn
-        || blocks - 1U > unit->config.maximum_lbn
-            - command->transfer.logical_block) {
+    if (!transfer_fits_unit(&command->transfer, unit->config.maximum_lbn)) {
         basic_end(&emitted, command->header.command_reference, command->header.unit,
             opcode, (uint16_t)(MSCP_ST_ICMD
                 | (erase || command->transfer.logical_block <= unit->config.maximum_lbn
@@ -1102,7 +1274,7 @@ static enum mscpd_mscp_target_status handle_transfer(
         emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
         return MSCPD_MSCP_TARGET_OK;
     }
-    request = allocate_request(target, host, &handle);
+    request = allocate_request(target, unit, host, &handle);
     if (request == NULL) {
         emit(MSCPD_MSCP_ACTION_FATAL, NULL, action, context);
         return MSCPD_MSCP_TARGET_CAPACITY;
@@ -1110,7 +1282,6 @@ static enum mscpd_mscp_target_status handle_transfer(
     request->state = write ? MSCPD_MSCP_REQUEST_TRANSFER : MSCPD_MSCP_REQUEST_STORAGE;
     request->opcode = opcode;
     request->command_reference = command->header.command_reference;
-    request->unit = command->header.unit;
     request->byte_count = command->transfer.byte_count;
     request->chunk_bytes = request->byte_count;
     request->verify = (command->header.modifier_status & MSCP_MD_COMP) != 0U;
@@ -1119,21 +1290,15 @@ static enum mscpd_mscp_target_status handle_transfer(
     request->remote_buffer_name = command->transfer.buffer_name;
     request->remote_connection = command->transfer.remote_connection;
     request->progress = UINT32_MAX - 1U;
+    if (write && command->header.modifier_status == 0U) {
+        unit->writes[unit->write_count++] = request;
+    }
     if (erase) {
         erase_chunk(request, handle, action, context);
         return MSCPD_MSCP_TARGET_OK;
     }
-    memset(&emitted, 0, sizeof(emitted));
-    emitted.request = handle;
-    emitted.unit = request->unit;
-    emitted.storage_offset = (uint64_t)request->logical_block
-        * MSCPD_STORAGE_BLOCK_SIZE;
-    emitted.byte_count = request->byte_count;
-    emitted.remote_buffer_offset = request->remote_buffer_offset;
-    emitted.remote_buffer_name = request->remote_buffer_name;
-    emitted.remote_connection = request->remote_connection;
-    emit(write ? MSCPD_MSCP_ACTION_WRITE_TRANSFER : MSCPD_MSCP_ACTION_READ_STORAGE,
-        &emitted, action, context);
+    emit_data_action(request, handle,
+        write ? MSCPD_MSCP_ACTION_WRITE_TRANSFER : MSCPD_MSCP_ACTION_READ_STORAGE, action, context);
     return MSCPD_MSCP_TARGET_OK;
 }
 
@@ -1192,34 +1357,30 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
         return MSCPD_MSCP_TARGET_OK;
     }
     unit = find_unit(target, command.header.unit);
-    if (target_has_writable_units(target) && unit_ordered(opcode)
-        && !target->dispatching) {
+    if (!target->dispatching && unit != NULL && unit_ordered(opcode)) {
         struct mscpd_mscp_request_handle duplicate;
+        size_t awaiting_reply = host_state->queued;
 
         if (find_command(target, host, command.header.unit,
-                command.header.command_reference, &duplicate) != NULL) {
+                command.header.command_reference, &duplicate) != NULL
+            || find_pending(target, host, command.header.command_reference) != NULL) {
             return MSCPD_MSCP_TARGET_PROTOCOL;
         }
-        for (size_t index = 0U; index < target->queued; ++index) {
-            uint32_t reference = 0U;
-            (void)mscpd_wire_read_le32((struct mscpd_span){target->queue[index].bytes,
-                target->queue[index].size}, 0U, &reference);
-            if (host_equal(target->queue[index].host, host)
-                && reference == command.header.command_reference) {
-                return MSCPD_MSCP_TARGET_PROTOCOL;
+        for (size_t index = 0U; index < target->config.maximum_commands; ++index) {
+            const struct request *request = &target->requests[index];
+
+            /* A READ end returns credit before its final transport ACK. */
+            if (request->used && !request->end_committed
+                && host_equal(request->host, host)) {
+                ++awaiting_reply;
             }
         }
-        if (target->outstanding != 0U || target->queued != 0U) {
-            if (target->outstanding + target->queued >= target->config.maximum_commands
-                || raw.size > sizeof(target->queue[0].bytes)) {
-                return MSCPD_MSCP_TARGET_CAPACITY;
-            }
-            target->queue[target->queued].size = raw.size;
-            target->queue[target->queued].host = host;
-            target->queue[target->queued].unit = command.header.unit;
-            memcpy(target->queue[target->queued].bytes, raw.data, raw.size);
-            ++target->queued;
-            return MSCPD_MSCP_TARGET_OK;
+        if (awaiting_reply >= target->config.credits_per_host) {
+            return MSCPD_MSCP_TARGET_CAPACITY;
+        }
+        if (target->queued != 0U
+            || !can_dispatch(target, unit, opcode, plain_write_range(&command, unit), host)) {
+            return enqueue_command(target, unit, host, &command, raw);
         }
     }
     switch (opcode) {
@@ -1235,6 +1396,7 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
             return MSCPD_MSCP_TARGET_OK;
         }
         host_state->configured = true;
+        host_state->log_flags = command.stcon.controller_flags & (MSCPD_MSCP_CF_THIS | MSCPD_MSCP_CF_OTHER);
         clear_host_online(target, host);
         memset(&end, 0, sizeof(end));
         end.header.command_reference = command.header.command_reference;
@@ -1244,8 +1406,10 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
         end.has_stcon = true;
         end.wire_size = 28U;
         end.stcon.version = 0U;
-        end.stcon.controller_flags = target->config.maximum_hosts > 1U
-            ? MSCPD_MSCP_CF_MLTHS : 0U;
+        end.stcon.controller_flags = host_state->log_flags;
+        if (target->config.maximum_hosts > 1U) {
+            end.stcon.controller_flags |= MSCPD_MSCP_CF_MLTHS;
+        }
         end.stcon.timeout = target->config.controller_timeout;
         end.stcon.software_revision = 1U;
         end.stcon.hardware_revision = MSCP_EMULATOR_MIN_HARDWARE_REVISION;
@@ -1323,8 +1487,6 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
         if (unit == NULL) {
             basic_end(&emitted, command.header.command_reference,
                 command.header.unit, opcode, MSCP_ST_OFFLN, 12U);
-        } else if (unit_has_work(target, command.header.unit)) {
-            return MSCPD_MSCP_TARGET_BAD_STATE;
         } else {
             /* MD_SPNDW releases the unit; a file image has no spindle.
              * The file stays open and locked until runtime shutdown. */
@@ -1359,13 +1521,12 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
             emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
             return MSCPD_MSCP_TARGET_OK;
         }
-        request = allocate_request(target, host, &handle);
+        request = allocate_request(target, unit, host, &handle);
         if (request == NULL) {
             return MSCPD_MSCP_TARGET_CAPACITY;
         }
         request->opcode = opcode;
         request->state = MSCPD_MSCP_REQUEST_STORAGE;
-        request->unit = command.header.unit;
         request->command_reference = command.header.command_reference;
         request->progress = UINT32_MAX - 1U;
         memset(&emitted, 0, sizeof(emitted));
@@ -1400,6 +1561,53 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
     }
 }
 
+/* Only a contiguous prefix with complete payloads may reach the backend.
+ * A submitted prefix stays at the head until every completion has arrived. */
+static void submit_ready_writes(
+    struct mscpd_mscp_target *target,
+    struct target_unit *unit,
+    mscpd_mscp_action_fn action,
+    void *context
+)
+{
+    if (unit->write_count == 0U || unit->writes[0]->state != MSCPD_MSCP_REQUEST_WRITE_READY) {
+        return;
+    }
+    struct mscpd_mscp_action emitted = {0};
+    struct request *first = unit->writes[0];
+    emitted.host = first->host;
+    emitted.unit = first->unit;
+    emitted.request.slot = (uint32_t)(first - target->requests);
+    emitted.request.generation = first->generation;
+    if (unit->faulted) {
+        emitted.type = MSCPD_MSCP_ACTION_RELEASE_WRITE;
+        action(context, &emitted);
+        basic_end(&emitted, first->command_reference, first->unit, MSCP_OP_WRITE,
+            MSCP_ST_DRIVE, transfer_end_size(MSCP_OP_WRITE));
+        emitted.host = first->host;
+        emitted.request.slot = (uint32_t)(first - target->requests);
+        emitted.request.generation = first->generation;
+        emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
+        release_request(target, first);
+        return;
+    }
+    emitted.byte_count = first->byte_count;
+    emitted.storage_offset = (uint64_t)first->logical_block * MSCPD_STORAGE_BLOCK_SIZE;
+    while (emitted.group_count < unit->write_count) {
+        struct request *request = unit->writes[emitted.group_count];
+        if (request->state != MSCPD_MSCP_REQUEST_WRITE_READY) {
+            break;
+        }
+        request->state = MSCPD_MSCP_REQUEST_STORAGE;
+        emitted.group[emitted.group_count++] = (struct mscpd_mscp_request_handle){
+            (uint32_t)(request - target->requests), request->generation
+        };
+    }
+    emitted.type = emitted.group_count == 1U ? MSCPD_MSCP_ACTION_WRITE_STORAGE
+        : MSCPD_MSCP_ACTION_WRITE_GROUP;
+    action(context, &emitted);
+}
+
 enum mscpd_mscp_target_status mscpd_mscp_target_pump(
     struct mscpd_mscp_target *target,
     mscpd_mscp_action_fn action,
@@ -1409,16 +1617,35 @@ enum mscpd_mscp_target_status mscpd_mscp_target_pump(
     if (target == NULL || action == NULL || target->dispatching) {
         return MSCPD_MSCP_TARGET_INVALID;
     }
-    while (target->outstanding == 0U && target->queued != 0U) {
+    for (size_t i = 0U; i < target->config.unit_count; ++i) {
+        struct target_unit *unit = &target->units[i];
+        do {
+            submit_ready_writes(target, unit, action, context);
+        } while (unit->faulted && unit->write_count != 0U
+            && unit->writes[0]->state == MSCPD_MSCP_REQUEST_WRITE_READY);
+    }
+    size_t skipped = 0U;
+    while (target->queued != 0U && target->outstanding < target->config.maximum_commands
+        && skipped < target->config.unit_count) {
+        struct target_unit *unit = &target->units[target->next_unit];
+        struct pending_command *entry = unit->first;
+        struct mscpd_mscp_host_handle host;
         uint8_t bytes[MSCPD_MSCP_TARGET_MESSAGE_MAX];
-        struct mscpd_mscp_host_handle host = target->queue[0].host;
-        size_t size = target->queue[0].size;
+        size_t size;
         enum mscpd_mscp_target_status status;
 
-        memcpy(bytes, target->queue[0].bytes, size);
-        --target->queued;
-        memmove(&target->queue[0], &target->queue[1],
-            target->queued * sizeof(target->queue[0]));
+        if (++target->next_unit == target->config.unit_count) {
+            target->next_unit = 0U;
+        }
+        if (entry == NULL || !can_dispatch(target, unit, entry->opcode, entry->write, entry->host)) {
+            ++skipped;
+            continue;
+        }
+        skipped = 0U;
+        host = entry->host;
+        size = entry->size;
+        memcpy(bytes, entry->bytes, size);
+        remove_pending(target, entry);
         target->dispatching = true;
         status = mscpd_mscp_target_receive_host(target, host,
             (struct mscpd_span){bytes, size}, action, context);
@@ -1428,6 +1655,50 @@ enum mscpd_mscp_target_status mscpd_mscp_target_pump(
         }
     }
     return MSCPD_MSCP_TARGET_OK;
+}
+
+/* MSCP 5.9 permits one log per failed attempt for a short retry sequence. */
+static void log_compare_error(struct mscpd_mscp_target *target, struct request *request,
+    const struct target_unit *unit, uint32_t mismatch_offset, const struct routed_action *route)
+{
+    struct mscpd_mscp_action log = {0};
+    bool generated = false;
+
+    log.type = MSCPD_MSCP_ACTION_SEND_ERROR_LOG;
+    log.compare_log = (struct mscpd_mscp_compare_log){
+        .unit = request->unit,
+        .sequence = target->next_log_sequence,
+        .controller_id = target->config.controller_identifier,
+        .unit_id = unit->config.unit_identifier,
+        .volume_serial = unit->config.volume_serial,
+        .lbn = request->logical_block + mismatch_offset / MSCPD_STORAGE_BLOCK_SIZE,
+        .multiunit = (uint16_t)(unit->config.unit_number << 8U),
+        .controller_software = 1U,
+        .controller_hardware = MSCP_EMULATOR_MIN_HARDWARE_REVISION,
+        .unit_software = 1U,
+        .attempt = request->compare_retried ? 2U : 1U,
+        .continuing = !request->compare_retried && !request->abort_requested && !request->detached
+    };
+    for (uint32_t i = 0U; i < target->config.maximum_hosts; ++i) {
+        const struct host_state *host = &target->hosts[i];
+        log.host = (struct mscpd_mscp_host_handle){i, host->generation};
+        bool owner = host_equal(log.host, request->host);
+        if (!host->configured || host->terminating
+            || !(host->log_flags & (owner ? MSCPD_MSCP_CF_THIS : MSCPD_MSCP_CF_OTHER))) {
+            continue;
+        }
+        /* A foreign command reference cannot identify a request on this connection. */
+        log.compare_log.command_reference = owner ? request->command_reference : 0U;
+        if (owner) {
+            request->own_error_log = true;
+            request->last_log_sequence = log.compare_log.sequence;
+        }
+        if (!generated) {
+            ++target->next_log_sequence;
+            generated = true;
+        }
+        route->action(route->context, &log);
+    }
 }
 
 enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
@@ -1459,6 +1730,36 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
     route.context = context;
     action = emit_routed_action;
     context = &route;
+    if (request->compare_phase == COMPARE_CHECK
+        && (result->status == MSCPD_STORAGE_COMPARE_FAILED
+            || (result->status == MSCPD_STORAGE_OK && result->bytes_transferred != request->chunk_bytes))) {
+        if (result->status == MSCPD_STORAGE_COMPARE_FAILED) {
+            if (result->bytes_transferred >= request->chunk_bytes) {
+                return MSCPD_MSCP_TARGET_INVALID;
+            }
+            log_compare_error(target, request, unit, (uint32_t)result->bytes_transferred, &route);
+        }
+        if (request->detached) {
+            release_request(target, request);
+        } else if (request->abort_requested) {
+            finish_abort(target, request, action, context);
+        } else if (!request->compare_retried) {
+            bool write = request->opcode == MSCP_OP_WRITE;
+            request->compare_retried = true;
+            request->compare_phase = COMPARE_NONE;
+            request->state = write ? MSCPD_MSCP_REQUEST_TRANSFER : MSCPD_MSCP_REQUEST_STORAGE;
+            --request->progress;
+            emit_data_action(request, handle,
+                write ? MSCPD_MSCP_ACTION_WRITE_TRANSFER : MSCPD_MSCP_ACTION_READ_STORAGE, action, context);
+        } else {
+            basic_end(&emitted, request->command_reference, request->unit,
+                request->opcode, MSCP_ST_COMP, transfer_end_size(request->opcode));
+            emitted.request = handle;
+            emit_request_end(request, &emitted, action, context);
+            release_request(target, request);
+        }
+        return MSCPD_MSCP_TARGET_OK;
+    }
     if (result->status == MSCPD_STORAGE_MEDIA_CHANGED
         || (unit->config.writable && (result->status == MSCPD_STORAGE_IO
             || result->status == MSCPD_STORAGE_NO_SPACE
@@ -1470,6 +1771,10 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
         /* ABORT neither hides a media error nor permits subsequent I/O. */
         unit->faulted = true;
         clear_unit_online(target, unit);
+    }
+    if (request->detached) {
+        release_request(target, request);
+        return MSCPD_MSCP_TARGET_OK;
     }
     if (request->abort_requested) {
         finish_abort(target, request, action, context);
@@ -1494,13 +1799,24 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
             emitted.request = handle;
             unit->faulted = true;
             clear_unit_online(target, unit);
-            emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
+            emit_request_end(request, &emitted, action, context);
             release_request(target, request);
             return MSCPD_MSCP_TARGET_OK;
         }
         release_request(target, request);
         clear_unit_online(target, unit);
         emit(MSCPD_MSCP_ACTION_FATAL, NULL, action, context);
+        return MSCPD_MSCP_TARGET_OK;
+    }
+    if (request->opcode == MSCP_OP_WRITE && request->verify && request->compare_phase == COMPARE_NONE) {
+        fetch_for_compare(request, handle, action, context);
+        return MSCPD_MSCP_TARGET_OK;
+    }
+    if (request->opcode == MSCP_OP_READ && request->compare_phase == COMPARE_CHECK) {
+        read_end(request, &emitted);
+        emitted.request = handle;
+        emit_request_end(request, &emitted, action, context);
+        release_request(target, request);
         return MSCPD_MSCP_TARGET_OK;
     }
     if (request->opcode == MSCP_OP_ERASE) {
@@ -1518,7 +1834,7 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
         emitted.request = handle;
         (void)mscpd_wire_write_le32((struct mscpd_mut_span){emitted.message,
             emitted.message_size}, 12U, request->byte_count);
-        emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
+        emit_request_end(request, &emitted, action, context);
         release_request(target, request);
         return MSCPD_MSCP_TARGET_OK;
     }
@@ -1531,6 +1847,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
     emitted.remote_buffer_offset = request->remote_buffer_offset;
     emitted.remote_buffer_name = request->remote_buffer_name;
     emitted.remote_connection = request->remote_connection;
+    /* A compare READ sends its END only after the compare. */
+    emitted.verify = request->verify;
     emit(MSCPD_MSCP_ACTION_READ_TRANSFER, &emitted, action, context);
     return MSCPD_MSCP_TARGET_OK;
 }
@@ -1580,20 +1898,42 @@ enum mscpd_mscp_target_status mscpd_mscp_target_transfer_complete(
     context = &route;
     if (request->abort_requested) {
         finish_abort(target, request, action, context);
+    } else if (!transferred && (request->compare_phase == COMPARE_FETCH
+            || (request->opcode == MSCP_OP_WRITE && request->compare_retried))) {
+        /* The host buffer could not be read back: fail this command only. */
+        struct mscpd_mscp_action emitted;
+
+        basic_end(&emitted, request->command_reference, request->unit,
+            request->opcode, MSCP_ST_HSTBF, transfer_end_size(request->opcode));
+        emitted.request = handle;
+        emit_request_end(request, &emitted, action, context);
+        release_request(target, request);
     } else if (!transferred) {
         release_request(target, request);
         clear_all_online(target);
         emit(MSCPD_MSCP_ACTION_FATAL, NULL, action, context);
+    } else if (request->compare_phase == COMPARE_FETCH) {
+        request->compare_phase = COMPARE_CHECK;
+        request->state = MSCPD_MSCP_REQUEST_STORAGE;
+        --request->progress;
+        emit_data_action(request, handle, MSCPD_MSCP_ACTION_COMPARE_STORAGE, action, context);
+    } else if (request->opcode == MSCP_OP_READ && request->verify) {
+        fetch_for_compare(request, handle, action, context);
     } else if (request->opcode == MSCP_OP_WRITE) {
         struct mscpd_mscp_action emitted;
 
-        request->state = MSCPD_MSCP_REQUEST_STORAGE;
+        struct target_unit *unit = find_unit(target, request->unit);
         --request->progress;
+        if (unit->write_count != 0U) {
+            request->state = MSCPD_MSCP_REQUEST_WRITE_READY;
+            submit_ready_writes(target, unit, route.action, route.context);
+            return MSCPD_MSCP_TARGET_OK;
+        }
+        request->state = MSCPD_MSCP_REQUEST_STORAGE;
         memset(&emitted, 0, sizeof(emitted));
         emitted.request = handle;
         emitted.unit = request->unit;
         emitted.byte_count = request->byte_count;
-        emitted.verify = request->verify;
         emitted.storage_offset = (uint64_t)request->logical_block
             * MSCPD_STORAGE_BLOCK_SIZE;
         emit(MSCPD_MSCP_ACTION_WRITE_STORAGE, &emitted, action, context);
@@ -1653,6 +1993,25 @@ bool mscpd_mscp_target_host_online(
         }
     }
     return false;
+}
+
+bool mscpd_mscp_target_unit_config(
+    const struct mscpd_mscp_target *target,
+    uint16_t wire_unit,
+    struct mscpd_mscp_unit_config *result
+)
+{
+    const struct target_unit *unit;
+
+    if (target == NULL || result == NULL) {
+        return false;
+    }
+    unit = find_unit_const(target, wire_unit);
+    if (unit == NULL) {
+        return false;
+    }
+    *result = unit->config;
+    return true;
 }
 
 bool mscpd_mscp_target_host_unit_online(

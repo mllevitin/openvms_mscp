@@ -3,6 +3,7 @@
  */
 
 #include "mscpd/scs/session.h"
+#include "mscpd/mscp/limits.h"
 
 #include "mscpd/wire/scs.h"
 
@@ -22,6 +23,10 @@ struct connection {
     uint16_t delivered_unreleased;
     uint16_t credit_confirmation_pending;
     uint64_t deadline_ms;
+    uint8_t local_process[16];
+    uint8_t remote_process[16];
+    /* DISCONNECTED was emitted when the host asked to close. */
+    bool disconnect_emitted;
 };
 
 struct mscpd_scs_session {
@@ -40,6 +45,7 @@ struct mscpd_scs_session {
 static const char directory_process_name[] = "SCS$DIRECTORY   ";
 static const char disk_process_name[] = "MSCP$DISK       ";
 static const char tape_process_name[] = "MSCP$TAPE       ";
+static const char dup_process_name[] = "MSCP$DUP        ";
 static const char disk_connect_data_prefix[] = "V5.0";
 static const char tape_connect_data_prefix[] = "V5.2";
 
@@ -82,7 +88,7 @@ struct mscpd_scs_session_config mscpd_scs_target_ro_config(
 
     memset(&config, 0, sizeof(config));
     config.maximum_connections = MSCPD_SCS_CONNECTION_HARD_MAX;
-    config.maximum_credit = MSCPD_SCS_CREDIT_HARD_MAX;
+    config.maximum_credit = MSCPD_SCS_CREDIT_DEFAULT_MAX;
     config.maximum_message = MSCPD_SCS_MESSAGE_HARD_MAX;
     config.handshake_timeout_ms = MSCPD_SCS_CONTROL_WATCHDOG_MS;
     config.initial_local_connection = UINT32_C(0x00010001);
@@ -95,7 +101,7 @@ struct mscpd_scs_session_config mscpd_scs_target_ro_config(
 
     config.disk.service = MSCPD_SCS_SERVICE_MSCP_DISK;
     memcpy(config.disk.process, disk_process_name, sizeof(config.disk.process));
-    config.disk.initial_credit = 8U;
+    config.disk.initial_credit = MSCPD_MSCP_CREDITS_DEFAULT;
     config.disk.minimum_credit = 1U;
     memcpy(config.disk.required_connection_data, disk_connect_data_prefix,
         sizeof(disk_connect_data_prefix) - 1U);
@@ -130,6 +136,23 @@ bool mscpd_scs_session_config_enable_tape(
      * four-byte ACCEPT connection data at TSRV$W_VERSION. */
     config->tape.response_connection_data[2] = 4U;
     config->tape_enabled = true;
+    return true;
+}
+
+bool mscpd_scs_session_config_enable_dup(
+    struct mscpd_scs_session_config *config
+)
+{
+    if (config == NULL) {
+        return false;
+    }
+    /* VMS SET HOST/HSC offers credit 20, minimum 3, and sixteen spaces of
+     * connection data; DUP runs one command at a time. */
+    config->dup.service = MSCPD_SCS_SERVICE_DUP;
+    memcpy(config->dup.process, dup_process_name, sizeof(config->dup.process));
+    config->dup.initial_credit = 4U;
+    config->dup.minimum_credit = 1U;
+    config->dup_enabled = true;
     return true;
 }
 
@@ -180,6 +203,9 @@ bool mscpd_scs_session_config_valid(const struct mscpd_scs_session_config *confi
         && (!config->tape_enabled
             || listener_valid(&config->tape,
                 MSCPD_SCS_SERVICE_TMSCP_TAPE, config->maximum_credit))
+        && (!config->dup_enabled
+            || listener_valid(&config->dup, MSCPD_SCS_SERVICE_DUP,
+                config->maximum_credit))
         && (!config->disk_enabled
             || memcmp(config->directory.process, config->disk.process,
                 MSCPD_SCS_PROCESS_NAME_SIZE) != 0)
@@ -294,8 +320,10 @@ static void invalidate_connection(
     if (!connection->used) {
         return;
     }
-    emit(connection, slot, MSCPD_SCS_ACTION_DISCONNECTED, status,
-        (struct mscpd_span){NULL, 0U}, action, context);
+    if (!connection->disconnect_emitted) {
+        emit(connection, slot, MSCPD_SCS_ACTION_DISCONNECTED, status,
+            (struct mscpd_span){NULL, 0U}, action, context);
+    }
     connection->used = false;
     connection->state = MSCPD_SCS_CONNECTION_FREE;
     ++connection->generation;
@@ -378,6 +406,10 @@ static const struct mscpd_scs_listener_config *find_listener(
     if (session->config.tape_enabled
         && memcmp(process, session->config.tape.process, 16U) == 0) {
         return &session->config.tape;
+    }
+    if (session->config.dup_enabled
+        && memcmp(process, session->config.dup.process, 16U) == 0) {
+        return &session->config.dup;
     }
     return NULL;
 }
@@ -603,6 +635,8 @@ static enum mscpd_scs_session_status receive_connect(
     connection->send_credit = request.common.credit;
     connection->peer_credit_available = listener->initial_credit;
     connection->minimum_credit = listener->minimum_credit;
+    memcpy(connection->local_process, listener->process, 16U);
+    memcpy(connection->remote_process, request.source_process, 16U);
     connection->deadline_ms = deadline_after(now_ms,
         session->config.handshake_timeout_ms);
     send_connect_response(&request, MSCPD_SCS_STNORMAL, action, context);
@@ -616,8 +650,13 @@ static bool credit_add_valid(
     uint16_t credit
 )
 {
-    return credit <= session->config.maximum_credit
-        && connection->send_credit <= session->config.maximum_credit - credit;
+    /* A disk client can grant reply credits in every command of a burst.
+     * Those credits belong to the client and consume no local request slots. */
+    uint32_t total = (uint32_t)connection->send_credit + credit;
+    uint32_t limit = connection->service == MSCPD_SCS_SERVICE_MSCP_DISK
+        ? UINT16_MAX : session->config.maximum_credit;
+
+    return credit <= session->config.maximum_credit && total <= limit;
 }
 
 static enum mscpd_scs_session_status send_application_internal(
@@ -757,6 +796,12 @@ static enum mscpd_scs_session_status receive_application(
     void *context
 )
 {
+    if (connection->state == MSCPD_SCS_CONNECTION_DISCONNECT_SENT
+        || connection->state == MSCPD_SCS_CONNECTION_DISCONNECT_ACK) {
+        /* SCA 9.7.2: messages already in transit when this side asked to
+         * disconnect still arrive. The connection is closing; drop them. */
+        return MSCPD_SCS_SESSION_OK;
+    }
     if (connection->state != MSCPD_SCS_CONNECTION_OPEN
         || connection->peer_credit_available == 0U
         || !credit_add_valid(session, connection, message->credit)
@@ -834,14 +879,37 @@ static enum mscpd_scs_session_status receive_control(
             action, context);
         return MSCPD_SCS_SESSION_OK;
     case MSCPD_SCS_DISC_REQ:
+        /* SCA 6.3: a connection closes only after both sides have sent
+         * DISCONNECT_REQ. This side always agrees at once. */
         send_control(connection, slot, MSCPD_SCS_DISC_RSP, 0U, 0U, 0U,
             connection->remote_connection, connection->local_connection,
             action, context);
-        invalidate_connection(connection, slot, MSCPD_SCS_SESSION_OK,
-            action, context);
+        if (connection->state == MSCPD_SCS_CONNECTION_OPEN) {
+            send_control(connection, slot, MSCPD_SCS_DISC_REQ, 0U, 0U, 0U,
+                connection->remote_connection, connection->local_connection,
+                action, context);
+            connection->state = MSCPD_SCS_CONNECTION_DISCONNECT_MATCH;
+            connection->deadline_ms = deadline_after(session->last_now_ms,
+                session->config.handshake_timeout_ms);
+            /* The service stops using the connection now, so replies still
+             * owed are retired; SCS finishes the handshake on its own. */
+            connection->disconnect_emitted = true;
+            emit(connection, slot, MSCPD_SCS_ACTION_DISCONNECTED,
+                MSCPD_SCS_SESSION_OK, (struct mscpd_span){NULL, 0U},
+                action, context);
+        } else if (connection->state == MSCPD_SCS_CONNECTION_DISCONNECT_SENT) {
+            connection->state = MSCPD_SCS_CONNECTION_DISCONNECT_MATCH;
+        } else {
+            invalidate_connection(connection, slot, MSCPD_SCS_SESSION_OK,
+                action, context);
+        }
         return MSCPD_SCS_SESSION_OK;
     case MSCPD_SCS_DISC_RSP:
-        if (connection->state != MSCPD_SCS_CONNECTION_DISCONNECT_SENT) {
+        if (connection->state == MSCPD_SCS_CONNECTION_DISCONNECT_SENT) {
+            connection->state = MSCPD_SCS_CONNECTION_DISCONNECT_ACK;
+            return MSCPD_SCS_SESSION_OK;
+        }
+        if (connection->state != MSCPD_SCS_CONNECTION_DISCONNECT_MATCH) {
             return protocol_failure(session, action, context);
         }
         invalidate_connection(connection, slot, MSCPD_SCS_SESSION_OK,
@@ -1100,6 +1168,8 @@ bool mscpd_scs_session_connection_info(
     result->peer_credit_available = connection->peer_credit_available;
     result->delivered_unreleased = connection->delivered_unreleased;
     result->credit_confirmation_pending = connection->credit_confirmation_pending;
+    memcpy(result->local_process, connection->local_process, 16U);
+    memcpy(result->remote_process, connection->remote_process, 16U);
     return true;
 }
 

@@ -70,6 +70,9 @@ enum mscpd_packet_status mscpd_packet_open(
 );
 void mscpd_packet_close(struct mscpd_packet *packet);
 int mscpd_packet_fd(const struct mscpd_packet *packet);
+/* True when frames already read from the kernel are waiting. BPF returns
+ * several frames per read(), so poll() alone does not show them. */
+bool mscpd_packet_pending(const struct mscpd_packet *packet);
 bool mscpd_packet_local_address(
     const struct mscpd_packet *packet,
     uint8_t result[MSCPD_PACKET_ADDRESS_SIZE]

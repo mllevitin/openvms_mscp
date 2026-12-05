@@ -13,7 +13,8 @@
 #include <stdint.h>
 
 #define MSCPD_SCS_CONNECTION_HARD_MAX 4U
-#define MSCPD_SCS_CREDIT_HARD_MAX 64U
+#define MSCPD_SCS_CREDIT_DEFAULT_MAX 64U
+#define MSCPD_SCS_CREDIT_HARD_MAX 128U
 #define MSCPD_SCS_MESSAGE_HARD_MAX 216U
 #define MSCPD_SCS_WIRE_HARD_MAX 218U
 #define MSCPD_SCS_CONTROL_WATCHDOG_MS UINT32_C(90000)
@@ -31,14 +32,19 @@ enum mscpd_scs_service {
     MSCPD_SCS_SERVICE_NONE = 0,
     MSCPD_SCS_SERVICE_DIRECTORY,
     MSCPD_SCS_SERVICE_MSCP_DISK,
-    MSCPD_SCS_SERVICE_TMSCP_TAPE
+    MSCPD_SCS_SERVICE_TMSCP_TAPE,
+    MSCPD_SCS_SERVICE_DUP
 };
 
 enum mscpd_scs_connection_state {
     MSCPD_SCS_CONNECTION_FREE = 0,
     MSCPD_SCS_CONNECTION_ACCEPT_SENT,
     MSCPD_SCS_CONNECTION_OPEN,
-    MSCPD_SCS_CONNECTION_DISCONNECT_SENT
+    MSCPD_SCS_CONNECTION_DISCONNECT_SENT,
+    /* SCA 6.3: our DISCONNECT_REQ was acknowledged; waiting for the peer's. */
+    MSCPD_SCS_CONNECTION_DISCONNECT_ACK,
+    /* Both sides have sent DISCONNECT_REQ; waiting for the last response. */
+    MSCPD_SCS_CONNECTION_DISCONNECT_MATCH
 };
 
 struct mscpd_scs_handle {
@@ -65,14 +71,19 @@ struct mscpd_scs_session_config {
     struct mscpd_scs_listener_config directory;
     struct mscpd_scs_listener_config disk;
     struct mscpd_scs_listener_config tape;
+    struct mscpd_scs_listener_config dup;
     bool disk_enabled;
     bool tape_enabled;
+    bool dup_enabled;
 };
 
 enum mscpd_scs_action_type {
     MSCPD_SCS_ACTION_SEND = 0,
     MSCPD_SCS_ACTION_APPLICATION,
     MSCPD_SCS_ACTION_CONNECTED,
+    /* Once per connection: it carries no more application messages. When
+     * the host asks to close, this comes with its DISCONNECT_REQ, and the
+     * session finishes the handshake and frees the slot later by itself. */
     MSCPD_SCS_ACTION_DISCONNECTED,
     MSCPD_SCS_ACTION_DIRECTORY_PRESENT,
     MSCPD_SCS_ACTION_CLOSE_CHANNEL
@@ -102,6 +113,9 @@ struct mscpd_scs_connection_info {
     uint16_t peer_credit_available;
     uint16_t delivered_unreleased;
     uint16_t credit_confirmation_pending;
+    /* SCS process names, space padded: ours and the requesting SYSAP's. */
+    uint8_t local_process[16];
+    uint8_t remote_process[16];
 };
 
 struct mscpd_scs_session;
@@ -110,6 +124,10 @@ struct mscpd_scs_session_config mscpd_scs_target_ro_config(
     const uint8_t local_system_id[6]
 );
 bool mscpd_scs_session_config_enable_tape(
+    struct mscpd_scs_session_config *config
+);
+/* Listen on MSCP$DUP, the Diagnostic and Utility Protocol server. */
+bool mscpd_scs_session_config_enable_dup(
     struct mscpd_scs_session_config *config
 );
 bool mscpd_scs_session_config_disable_disk(

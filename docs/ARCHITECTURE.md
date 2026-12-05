@@ -4,7 +4,7 @@
 # Architecture
 
 `mscpd` presents OpenVMS clients with an HSC-compatible storage controller
-over Ethernet. Linux owns the backing devices. OpenVMS owns Files-11
+over Ethernet. The server host owns the backing storage. OpenVMS owns Files-11
 metadata, mounts, and cluster-wide filesystem coordination. The daemon
 participates as a storage endpoint and runs outside cluster membership.
 
@@ -12,15 +12,16 @@ participates as a storage endpoint and runs outside cluster membership.
 
 | Layer | Implementation | Responsibility |
 | --- | --- | --- |
-| Ethernet | [`src/net/`](../src/net/) | Bind Linux AF_PACKET to the configured interface, receive and send raw frames, and route traffic to transport peers. |
+| Ethernet | [`src/net/`](../src/net/) | Send and receive frames on the configured interface through Linux AF_PACKET or NetBSD BPF, then route them to transport peers. |
 | NISCA | [`src/nisca/`](../src/nisca/) | Group discovery, channel establishment, acknowledgement, sequencing, retransmission, and timers. |
 | PPD | [`src/net/active_main.c`](../src/net/active_main.c) and [`src/wire/scs.c`](../src/wire/scs.c) | Establish a path, exchange node identities and limits, and track the remote software incarnation. |
 | SCS | [`src/scs/`](../src/scs/) and [`src/transfer/`](../src/transfer/) | Directory registration and queries, service connections, credits, and segmented block transfer. |
 | MSCP and TMSCP | [`src/mscp/`](../src/mscp/) and [`src/tmscp/`](../src/tmscp/) | Track unit state and access, validate requests, dispatch I/O, and translate completion into protocol status. |
+| DUP | [`src/dup/`](../src/dup/) | The optional `MSCP$DUP` server and the HSC console program it runs. |
 | Local storage | [`src/storage/`](../src/storage/), [`src/tape/`](../src/tape/), and [`src/daemon/`](../src/daemon/) | Open and claim backends, check identity and capacity, perform I/O, and notify the event loop of completions. |
 
 The [wire codecs](../src/wire/) use explicit byte-order helpers, fixed-width
-integers, and checked bounds. Linux and OpenVMS may have different CPU byte
+integers, and checked bounds. The server and OpenVMS clients may have different CPU byte
 orders and ABIs. Frame parsing and serialization are independent of host
 structure layout, pointer size, and alignment.
 
@@ -33,11 +34,59 @@ the controller online. Both run under the same service account.
 
 The active daemon runs one event loop and one worker thread per configured
 backend. The event loop owns transport channels, SCS connections, credits,
-command slots, and timers. It polls the Ethernet socket and worker notification
+command slots, and timers. It polls the Ethernet descriptor and worker notification
 descriptors. Workers perform blocking file, block, optical, or tape I/O. Each
 worker returns a typed completion through its queue and signals the event
 loop through a pipe. The event loop alone sends protocol replies. A slow
 backend can hold up its own queue while other backend workers continue.
+
+Each disk has its own FIFO for ordered MSCP commands from all clients.
+A writable disk can fetch the payloads of successive ordinary WRITE commands
+for disjoint byte ranges concurrently. It submits ready writes in arrival
+order across all clients. Overlapping ranges, comparison writes, READ, FLUSH,
+ERASE and unit-state changes wait for earlier writes. A read-only disk can
+overlap reads.
+A queued unit-state change waits for earlier reads to finish, and later
+reads wait behind that change. When an execution slot becomes available,
+the event loop visits ready disks in round-robin order. A disk waiting for
+write data, durable storage completion, or a final ACK can be skipped.
+GTCMD can report the status of a waiting command. ABORT can remove it
+from the disk queue. Both look up the command in its client connection.
+
+For `WRITE` with `MD_COMP`, the controller fetches the client buffer, writes
+the data and waits for durable completion. It then requests the same client
+range again and compares those bytes with a fresh read of the disk. The
+request keeps its place in the disk queue through verification. A mismatch
+retries the entire write once, including both host transfers. A second
+mismatch returns Compare Error for that command. An ordinary write completes
+after durable storage, with a single host transfer.
+
+For each failed verification attempt on a compare READ or WRITE, a client can
+receive an MSCP Compare Error event as an SCS application datagram. STCON
+flags select events independently on each disk connection. CF.THIS (0x10)
+selects the client's own commands, and CF.OTH (0x20) selects commands from
+other clients. Both are initially clear. Datagrams consume no sequential
+message credits. The first failed attempt sets Operation Continuing while a
+retry is pending. A second mismatch ends the retry sequence.
+
+Each event has one 16-bit sequence number across recipients. The first
+datagram sent to each peer after controller startup carries Sequence Number
+Reset. Reconnecting the disk service preserves the event sequence. The
+issuing client's END carries EF.LOG and the number of its last generated
+datagram when it subscribed. An observer receives a zero command reference.
+
+The Disk Transfer Errors record reports the first differing block. Its
+header code has 28 bits for the LBN. For a larger LBN, mscpd reports its
+verification failure in the Controller Errors format. In that format,
+mscpd puts the unit number at byte 22 and the full LBN at byte 24 of the
+record, both little-endian, in the controller-dependent data.
+
+The client grants SCS credits for traffic in the reply direction. When a
+client runs out of reply credits or the transport transmit cache fills,
+the event loop holds disk output for that connection. A new credit grant
+or transport acknowledgement resumes delivery. This queue grows only while
+output is waiting and is bounded by the credits granted to the connection.
+Disconnecting discards its pending output.
 
 The passive diagnostic executable decodes observed Ethernet frames without
 advertising a controller. The wire decoder works on supplied byte vectors
@@ -83,9 +132,14 @@ worker and transport stages are finished.
 
 **Disk writes.** The target validates write access, requests the data from the
 client, and waits for the receive transfer to finish. Only then does it submit
-the local write. A normal successful write uses exact I/O followed by
-`fdatasync`. When comparison is requested, the backend verifies the written
-bytes. A lost connection or reply can leave the client uncertain whether the
+the local write. When the disk worker is available, the target takes the
+ready prefix of the disk queue, up to sixteen ordinary writes, with no timer
+to collect a larger group. The worker writes each range and synchronizes the
+file or block device once. Each client receives its own successful end only
+after that synchronization. A write or synchronization error fails the group
+with zero confirmed bytes and takes the unit offline. Earlier writes may have
+modified storage. A comparison write runs individually and verifies the data
+after synchronization. A lost connection or reply can leave the client uncertain whether the
 write reached storage. The protocol path does not guarantee exactly-once
 execution or survival through physical power loss.
 
@@ -103,10 +157,18 @@ cluster services.
 
 ## Resource ownership and errors
 
-- YAML permits eight devices total and up to eight peer slots. The MSCP and
-  TMSCP targets each have eight command slots. Per-device queues allow up to
-  eight disk jobs or four tape jobs. A normal data transfer is bounded to
-  1 MiB.
+- YAML permits eight devices total and up to eight peer slots. The controller
+  grants each disk connection `controller.mscp_credits` incoming SCS credits
+  (default 8). It reserves space for that many command headers per configured
+  peer. With the default grant, two clients can have sixteen disk commands
+  awaiting replies. A READ whose end message has been committed can still
+  occupy an execution slot until its final transport ACK. Waiting commands
+  consume no I/O buffers. The disk target has sixteen execution slots, and
+  the tape target has eight. The controller has 32 disk I/O buffer slots,
+  including buffers a worker still owns after disconnect. Each disk worker
+  can track up to 32 jobs through completion; a tape worker can track four. A peer serving both disk and tape has
+  transfer descriptors for both sets of execution slots. Each active transfer
+  can register up to 1 MiB of data.
 - Requests, SCS connections, and transfers carry generation information
   to reject stale completions. An in-flight worker keeps its buffer until
   it returns, even when the remote request has been retired.

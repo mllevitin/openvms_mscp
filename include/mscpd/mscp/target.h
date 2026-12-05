@@ -7,13 +7,14 @@
 
 #include "mscpd/storage/backend.h"
 #include "mscpd/mscp/unit_access.h"
-#include "mscpd/wire/base.h"
+#include "mscpd/wire/mscp.h"
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-#define MSCPD_MSCP_TARGET_MAX_COMMANDS 8U
+/* Execution slots with generation-tagged handles. Waiting commands have no handle. */
+#define MSCPD_MSCP_TARGET_MAX_COMMANDS 16U
 #define MSCPD_MSCP_TARGET_MAX_UNITS 8U
 #define MSCPD_MSCP_TARGET_MAX_UNIT_NUMBER UINT16_C(255)
 #define MSCPD_MSCP_SLUN UINT16_C(0x4000)
@@ -30,7 +31,8 @@ enum mscpd_mscp_target_status {
 enum mscpd_mscp_request_state {
     MSCPD_MSCP_REQUEST_FREE = 0,
     MSCPD_MSCP_REQUEST_STORAGE,
-    MSCPD_MSCP_REQUEST_TRANSFER
+    MSCPD_MSCP_REQUEST_TRANSFER,
+    MSCPD_MSCP_REQUEST_WRITE_READY
 };
 
 enum mscpd_mscp_action_type {
@@ -44,7 +46,14 @@ enum mscpd_mscp_action_type {
     MSCPD_MSCP_ACTION_WRITE_TRANSFER,
     MSCPD_MSCP_ACTION_WRITE_STORAGE,
     MSCPD_MSCP_ACTION_SYNC_STORAGE,
-    MSCPD_MSCP_ACTION_ERASE_STORAGE
+    MSCPD_MSCP_ACTION_ERASE_STORAGE,
+    MSCPD_MSCP_ACTION_WRITE_GROUP,
+    MSCPD_MSCP_ACTION_RELEASE_WRITE,
+    /* Re-fetch host memory after READ delivery or durable WRITE. */
+    MSCPD_MSCP_ACTION_COMPARE_TRANSFER,
+    /* Compare a fresh unit read with the newly received host data. */
+    MSCPD_MSCP_ACTION_COMPARE_STORAGE,
+    MSCPD_MSCP_ACTION_SEND_ERROR_LOG
 };
 
 struct mscpd_mscp_request_handle {
@@ -66,13 +75,14 @@ struct mscpd_mscp_unit_config {
 };
 
 struct mscpd_mscp_target_config {
-    uint8_t maximum_commands;
+    uint8_t maximum_commands; /* Concurrent execution slots. */
     uint8_t maximum_hosts;
     uint8_t allocation_class;
     uint8_t unit_count;
     uint16_t controller_timeout;
     uint64_t controller_identifier;
     struct mscpd_mscp_unit_config units[MSCPD_MSCP_TARGET_MAX_UNITS];
+    uint16_t credits_per_host; /* Zero selects the default disk connection grant. */
 };
 
 struct mscpd_mscp_action {
@@ -86,8 +96,14 @@ struct mscpd_mscp_action {
     uint32_t remote_buffer_offset;
     uint32_t remote_buffer_name;
     uint32_t remote_connection;
+    /* WRITE_GROUP lists the ready requests in disk submission order. */
+    size_t group_count;
     size_t message_size;
-    uint8_t message[MSCPD_MSCP_TARGET_MESSAGE_MAX];
+    union {
+        struct mscpd_mscp_compare_log compare_log;
+        struct mscpd_mscp_request_handle group[MSCPD_MSCP_TARGET_MAX_COMMANDS];
+        uint8_t message[MSCPD_MSCP_TARGET_MESSAGE_MAX];
+    };
 };
 
 typedef void (*mscpd_mscp_action_fn)(
@@ -156,9 +172,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
     mscpd_mscp_action_fn action,
     void *action_context
 );
-/* the reactor starts a storage command only
- * after the previous command releases its resources. The FIFO is currently
- * shared by all configured units. Immediate commands bypass it. */
+/* Dispatch ready units in round-robin order. Commands on a writable
+ * unit execute in arrival order across all attached hosts. */
 enum mscpd_mscp_target_status mscpd_mscp_target_pump(
     struct mscpd_mscp_target *target,
     mscpd_mscp_action_fn action,
@@ -193,6 +208,13 @@ size_t mscpd_mscp_target_outstanding(const struct mscpd_mscp_target *target);
 bool mscpd_mscp_target_host_online(
     const struct mscpd_mscp_target *target,
     struct mscpd_mscp_host_handle host
+);
+/* Copy one unit's configuration, addressed by its wire unit number
+ * (MSCPD_MSCP_SLUN | unit); false if there is no such unit. */
+bool mscpd_mscp_target_unit_config(
+    const struct mscpd_mscp_target *target,
+    uint16_t wire_unit,
+    struct mscpd_mscp_unit_config *result
 );
 bool mscpd_mscp_target_host_unit_online(
     const struct mscpd_mscp_target *target,

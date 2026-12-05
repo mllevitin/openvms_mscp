@@ -124,10 +124,16 @@ struct mscpd_storage_result mscpd_storage_open_config(
     case MSCPD_STORAGE_BACKEND_FILE_IMAGE:
         return mscpd_file_backend_open(
             config, mscpd_storage_posix_io(), NULL, storage);
+#ifdef __linux__
     case MSCPD_STORAGE_BACKEND_BLOCK_DEVICE:
         return mscpd_block_backend_open(config, storage);
     case MSCPD_STORAGE_BACKEND_OPTICAL_DEVICE:
         return mscpd_optical_backend_open(config, storage);
+#else
+    case MSCPD_STORAGE_BACKEND_BLOCK_DEVICE:
+    case MSCPD_STORAGE_BACKEND_OPTICAL_DEVICE:
+        return mscpd_storage_make_result(MSCPD_STORAGE_UNSUPPORTED, 0U, ENOTSUP);
+#endif
     default:
         return mscpd_storage_make_result(MSCPD_STORAGE_INVALID_RANGE, 0U, EINVAL);
     }
@@ -300,6 +306,39 @@ struct mscpd_storage_result mscpd_storage_write_sync_verify(
         }
         if (memcmp(check, buffer + done, count) != 0) {
             return mscpd_storage_make_result(MSCPD_STORAGE_COMPARE_FAILED, done, 0);
+        }
+        done += count;
+    }
+    return mscpd_storage_make_result(MSCPD_STORAGE_OK, length, 0);
+}
+
+struct mscpd_storage_result mscpd_storage_compare(
+    struct mscpd_storage *storage,
+    uint64_t offset,
+    const uint8_t *buffer,
+    uint32_t length
+)
+{
+    uint8_t check[4096];
+    uint32_t done = 0U;
+
+    while (done < length) {
+        uint32_t count = length - done;
+        struct mscpd_storage_result result;
+
+        if (count > sizeof(check)) {
+            count = (uint32_t)sizeof(check);
+        }
+        result = mscpd_storage_read_exact(storage, offset + done, check, count);
+        if (result.status != MSCPD_STORAGE_OK) {
+            return result;
+        }
+        if (memcmp(check, buffer + done, count) != 0) {
+            uint32_t first = 0U;
+            while (check[first] == buffer[done + first]) {
+                ++first;
+            }
+            return mscpd_storage_make_result(MSCPD_STORAGE_COMPARE_FAILED, done + first, 0);
         }
         done += count;
     }

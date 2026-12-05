@@ -5,7 +5,8 @@
 
 ## Build and install
 
-Use a Linux toolchain with C11, POSIX threads, and Linux UAPI headers.
+Use a C11 toolchain and POSIX threads. Linux builds use Linux UAPI headers.
+NetBSD builds use the native BPF and interface headers.
 The build requires 8-bit bytes and 64-bit file offsets. CMake 3.16 or newer
 builds the daemon, the passive diagnostic tool, and the offline wire decoder.
 The source tree includes the YAML parser.
@@ -21,13 +22,86 @@ DESTDIR="$PWD/build/stage" cmake --install build
 Inspect the staging tree before installing its contents on a host. It
 contains the binaries, systemd unit, sysusers and tmpfiles definitions,
 configuration examples, and documentation. Build a binary TGZ with
-`cpack --config build/CPackConfig.cmake -B dist`. On a system without CMake,
+`cpack --config build/CPackConfig.cmake -B dist`. On a Linux system without CMake,
 use `sh tools/test_native_cc.sh build/native-cc`, then
 `sh tools/stage_fallback_install.sh build/native-cc "$PWD/build/stage" /usr`.
 The [README](../README.md#toolchain-requirements) lists all build tools and
 the [Docker build targets](../README.md#docker-build) for native testing
 and PPC32 big-endian package export.
 See [Docker Compose](COMPOSE.md) to export a package or run the x64 service in a container.
+
+## NetBSD file-image disks
+
+On NetBSD/amd64, configure the cluster Ethernet interface by name (for
+example, `wm0`) and each disk with `service: mscp` and `backend.type` set to `file-image`.
+The daemon opens `/dev/bpf` for reading and writing. Its account also needs
+access to the cluster password file and to each image in its configured
+access mode.
+
+BPF puts the selected interface in promiscuous mode while the descriptor
+is open. A kernel filter selects NISCA frames for the interface MAC or the
+configured cluster group. NetBSD releases the descriptor's promiscuous
+mode reference when the process exits, including after an abnormal exit.
+
+Use the CMake binaries directly on NetBSD. With your configured images
+and password file in place, run the preflight and then start the daemon.
+
+```sh
+mscpd-nisca-active --config /etc/mscpd/mscpd.yaml --preflight-config
+mscpd-nisca-active --config /etc/mscpd/mscpd.yaml
+```
+
+Physical block, optical and tape backends and the packaged systemd service
+are Linux features.
+
+## Measure file-image reads and durable writes
+
+Build the developer benchmark in Release mode and pass an existing absolute
+directory on the filesystem you want to measure. It creates a new 32 MiB
+temporary image, fills and synchronizes it, and removes it on normal exit.
+Use a disk-backed filesystem for durability measurements.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target mscpd-profile-file
+build/mscpd-profile-file /tmp > file-io.csv
+build/mscpd-profile-file /tmp --worker > worker-io.csv
+```
+
+Each of three rounds reads cached data and overwrites sequential ranges with
+512-byte, 4 KiB and 64 KiB requests. Group size 1 uses the synchronous path for a
+single WRITE. Sizes 2, 4, 8 and 16 model requests already available
+on one disk. Each command still performs its own write, and the whole group waits
+for one successful `fdatasync`. The program reads back and compares every
+written range outside the timed interval. This experiment exercises the
+file-image backend directly by default. With `--worker`, writes pass through
+the production disk worker, and the measurement includes queue submission,
+wake-up and retrieval of all completion records. Both runs assume that all
+payloads in each measured group are available.
+
+Compute KiB/s as `commands * bytes * 1000000000 / (1024 * elapsed_ns)`.
+The CSV includes measured syscall counts and time for `fstat` and
+`fdatasync`. Timing these calls adds some overhead, especially to cached
+reads. For writes, `group_p95_ns` is the 95th percentile from all requests in
+a group being ready until synchronization completes. It excludes network
+transfer and time spent waiting to collect a group. The read rows set this
+column to zero. Compare the three rounds on the same host and filesystem.
+
+### Mixed reads and writes on one file image
+
+Run `ctest --test-dir build -V -R '^active-multipeer$'` to exercise two
+in-process MSCP clients sharing a disk. Each client issues eight 4 KiB
+commands per burst. The four access patterns include 25%, 50% and 75%
+writes, with two different orderings at 50%. Both clients revisit the
+same disk blocks. The test checks every returned byte, the connection
+and command reference on each completion, restored credits and the final
+image. Reads and writes use the disk worker and a temporary file.
+
+Each `mixed_disk` line reports the command order (`R` or `W`), completed
+read and write counts, elapsed nanoseconds and a group histogram. For
+example, `5:4` means that four synchronizations each covered five writes.
+The time includes the simulated clients, transport processing and file I/O.
+Physical Ethernet and OpenVMS client timing require a separate measurement.
 
 ## First configuration
 
@@ -126,6 +200,45 @@ the volumes again. Copy or back up disk images only after confirming
 the old process has released them. Recover uncertain writes or tape
 position from the OpenVMS client and the media state.
 
+## HSC console
+
+With `controller.console: true`, a VMS node can open the controller's
+console the way it did on an HSC:
+
+```
+$ SET HOST/HSC HSC001
+%HSCPAD-I-LOCPROGEXE, Local program executing - type ^\ to exit, ^Y for prompt
+HSC> SHOW DISKS
+```
+
+VMS needs the console driver loaded once per boot, from `MCR SYSMAN`:
+`IO CONNECT FYA0/NOADAPTER/DRIVER=SYS$FYDRIVER`.
+
+The console accepts `SHOW SYSTEM`, `SHOW DISKS`, `SHOW Dn`,
+`SHOW CONNECTIONS`, `SHOW LINES`, `SHOW MEMORY`, `SHOW POOL`,
+`SHOW REQUESTORS`, `SHOW SERVER CACHE` and `SHOW SERVER DISK`, in the
+layout of the HSC V6.5 software user guide. An abbreviation must fit only
+one SHOW command in the guide. `SHOW LINES` lists one pseudo-terminal per
+open console session.
+Ctrl/Y gives a new prompt and Ctrl/\ returns to VMS. Fields for hardware
+the controller does not have, such as requestor, port, CI node number and
+HSC memory, show `--`; `SHOW REQUESTORS` lists no requestors.
+
+Not yet done:
+
+- Each host gets one console session; a second `SET HOST/HSC` from the
+  same host is disconnected. A console fault ends that session only.
+- Only OpenVMS Alpha 8.4-2L2 has been tested. VAX and x86 hosts are
+  untested, as are two hosts using the console at once.
+- On Ctrl/\ the HSC manual shows `%HSCPAD-F-NOLOCEXE` and
+  `-SYSTEM-F-ABORT` before `%HSCPAD-S-END`; this console shows only
+  `%HSCPAD-S-END`.
+- Other KMON and SETSHO commands (`SHOW TAPES`, `SHOW HOSTS`, `SET`,
+  `RUN`, `DIRECT`) answer `KMON-F Invalid or Ambiguous Command`. Tape
+  units do not appear in `SHOW DISKS`.
+- `SHOW CONNECTIONS` lists disk, tape and console connections, not the
+  `SCS$DIRECTORY` connection.
+
 ## Troubleshooting
 
 | Symptom | Checks |
@@ -138,7 +251,13 @@ position from the OpenVMS client and the media state.
 | A drive changes media or disappears | Check device identity and the relevant Linux driver messages. Dismount when possible. Use a new daemon process after confirming the path and intended medium. |
 | A tape command loses its connection | Check the tape owner and current media position. An interrupted motion or write can require restart and position recovery before normal I/O resumes. |
 
-The active process logs layer, action, peer, unit, and completion information
-where available. Preserve host-local logs for diagnosis. Review any capture
+The active daemon logs commands, I/O completions, and operational events.
+CMake Debug builds also trace individual NISCA frames, acknowledgements,
+retransmissions, and SCS and transfer sends. Configure a diagnostic build
+with `cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug`. For a
+multi-configuration generator, select `--config Debug` at build time.
+Other configurations and the native compiler fallback omit frame tracing
+at preprocessing time. Use a Debug build for log-based ACK and
+retransmission analysis. Preserve host-local logs for diagnosis. Review any capture
 before sharing it, since wire traffic can include authorization fields and
 storage data.
