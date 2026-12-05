@@ -105,6 +105,42 @@ static int test_enter_dir(void)
     return 0;
 }
 
+static int test_directory_routing(void)
+{
+    uint8_t bytes[MSCPD_DLM_P27_SIZE + 2U] = {0};
+    uint8_t *p = bytes+1U;
+    struct mscpd_span input = {p, MSCPD_DLM_P27_SIZE};
+    struct mscpd_mut_span output = {p, input.size};
+    mscpd_dlm_directory_record record;
+    struct mscpd_dlm_root_reply reply;
+    struct mscpd_directory_route route = {MSCPD_ROUTE_RESEND, UINT32_C(0x81000016)};
+    p[8] = 2U; p[9] = 4U; p[47] = 1U;
+    memset(p+36U, 0xee, 8U);
+    CHECK(mscpd_dlm_decode_remove_dir(input, &record) == MSCPD_WIRE_OK && record.name.size == 1U);
+    for (size_t i = 0U; i < input.size; ++i) {
+        CHECK(mscpd_dlm_decode_remove_dir((struct mscpd_span){p,i}, &record) == MSCPD_WIRE_TRUNCATED);
+    }
+    p[4] = 3U;
+    CHECK(mscpd_dlm_decode_remove_dir(input, &record) == MSCPD_WIRE_INVALID);
+    p[9] = 1U;
+    CHECK(mscpd_dlm_decode_root_lookup(input, &record) == MSCPD_WIRE_INVALID);
+    memset(p+36U, 0, 8U);
+    CHECK(mscpd_dlm_decode_root_lookup(input, &record) == MSCPD_WIRE_OK);
+    CHECK(mscpd_dlm_encode_root_reply(5U, 3U, 88U, 10U, 20U, &route, output) == MSCPD_WIRE_OK);
+    CHECK(p[28] == 0x16U && p[31] == 0x81U && p[34] == 0xf8U);
+    CHECK(mscpd_dlm_decode_root_reply(input, &reply) == MSCPD_WIRE_OK && reply.route.destination == route.destination);
+    CHECK(reply.rebuild_sequence == 10U && reply.directory_sequence == 20U && reply.header.response_id == 88U);
+    route.kind = MSCPD_ROUTE_DO_LOCAL;
+    CHECK(mscpd_dlm_encode_root_reply(5U, 3U, 88U, 10U, 20U, &route, output) == MSCPD_WIRE_INVALID);
+    route.destination = 0U;
+    CHECK(mscpd_dlm_encode_root_reply(5U, 3U, 88U, 10U, 20U, &route, output) == MSCPD_WIRE_OK);
+    memset(p+28U, 0xee, 4U); /* No meaningful CSID in DO_LOCAL. */
+    CHECK(mscpd_dlm_decode_root_reply(input, &reply) == MSCPD_WIRE_OK && reply.route.destination == 0U);
+    p[34] = 0xfaU; /* A master grant uses another reply layout. */
+    CHECK(mscpd_dlm_decode_root_reply(input, &reply) == MSCPD_WIRE_UNSUPPORTED);
+    return 0;
+}
+
 int main(void)
 {
     /* Byte zero precedes the message to exercise an unaligned buffer. */
@@ -152,6 +188,7 @@ int main(void)
     CHECK(mscpd_dlm_decode_new_lock(input, &lock) == MSCPD_WIRE_INVALID);
     CHECK(test_grant() == 0);
     CHECK(test_enter_dir() == 0);
+    CHECK(test_directory_routing() == 0);
     puts("DLM wire tests passed");
     return 0;
 }

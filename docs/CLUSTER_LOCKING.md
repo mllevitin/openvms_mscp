@@ -231,3 +231,23 @@ and before step 5. Linux x86-64 and NetBSD amd64 replayed the registrations
 from a VAX rejoin, compared each generated response with the OpenVMS result
 and verified the stored resource master. The Unix admission diagnostic still
 stops before membership commitment.
+
+### Root lookup and directory removal
+
+When a root NEWLOCK reaches the directory for a resource with no recorded
+master, the directory records the requester and replies `DO_LOCAL`. A later
+lookup by another member receives `RESEND` with that master's complete CSID.
+An old directory sequence receives `RETRY`. Apply this directory-only path
+after checking for locally mastered resources and pending remasters. A lock
+grant from the master has its own reply layout.
+
+The master sends a one-way `RMVDIR` to remove its directory entry. The
+decoder ignores both unused parent fields in this message. Removal checks
+the directory sequence, destination, full sender CSID and binary resource
+key. A successful removal frees the entry and its capacity. A subsequent
+lookup may assign a new master.
+
+Replaying the directory exchanges from two OpenVMS recordings on Linux and
+NetBSD reproduced 100 root lookup replies and 95 removals. Each removal
+matched a preceding assignment to the sending member. Replies that granted
+locks at the master were outside this directory replay.

@@ -22,6 +22,7 @@ enum mscpd_dlm_function {
     MSCPD_DLM_NEW_LOCK = 1,
     MSCPD_DLM_GRANTED = 2,
     MSCPD_DLM_DEQUEUE = 3,
+    MSCPD_DLM_REMOVE_DIR = 4,
     MSCPD_DLM_CONVERT_REQUEST = 7,
     MSCPD_DLM_ENTER_DIR = 13
 };
@@ -79,6 +80,12 @@ struct mscpd_dlm_enter_dir {
     struct mscpd_span name;
 };
 
+/* Root NEWLOCK and RMVDIR carry the same directory key and generation
+ * fields as ENTER_DIR. Each decoder applies its own parent and response-ID rules. */
+typedef struct mscpd_dlm_enter_dir mscpd_dlm_directory_record;
+enum mscpd_wire_status mscpd_dlm_decode_remove_dir(struct mscpd_span input, mscpd_dlm_directory_record *record);
+enum mscpd_wire_status mscpd_dlm_decode_root_lookup(struct mscpd_span input, mscpd_dlm_directory_record *record);
+
 enum mscpd_dlm_dir_result { MSCPD_DIR_DO_LOCAL = 0xf9, MSCPD_DIR_RETRY = 0xfe };
 
 struct mscpd_dlm_enter_dir_reply {
@@ -93,5 +100,21 @@ enum mscpd_wire_status mscpd_dlm_decode_enter_dir_reply(struct mscpd_span input,
 enum mscpd_wire_status mscpd_dlm_encode_enter_dir_reply(uint16_t sequence, uint16_t acknowledged,
     uint32_t response_id, uint16_t rebuild_sequence, uint16_t directory_sequence,
     enum mscpd_dlm_dir_result result, struct mscpd_mut_span output);
+
+/* Short NEWLOCK directory decisions do not create or grant a lock. */
+enum mscpd_directory_route_kind { MSCPD_ROUTE_RESEND = 0xf8, MSCPD_ROUTE_DO_LOCAL = 0xf9, MSCPD_ROUTE_RETRY = 0xfe };
+struct mscpd_directory_route {
+    enum mscpd_directory_route_kind kind;
+    uint32_t destination; /* RESEND only */
+};
+struct mscpd_dlm_root_reply {
+    struct mscpd_cluster_header header;
+    uint16_t rebuild_sequence, directory_sequence;
+    struct mscpd_directory_route route;
+};
+enum mscpd_wire_status mscpd_dlm_decode_root_reply(struct mscpd_span input, struct mscpd_dlm_root_reply *reply);
+enum mscpd_wire_status mscpd_dlm_encode_root_reply(uint16_t sequence, uint16_t acknowledged, uint32_t response_id,
+    uint16_t rebuild_sequence, uint16_t directory_sequence, const struct mscpd_directory_route *route,
+    struct mscpd_mut_span output);
 
 #endif

@@ -329,6 +329,17 @@ static int print_cluster(struct mscpd_span input)
         }
         (void)putchar('\n');
     }
+    if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && !header.response && header.function == MSCPD_DLM_REMOVE_DIR) {
+        mscpd_dlm_directory_record record;
+        status = mscpd_dlm_decode_remove_dir(input, &record);
+        if (status != MSCPD_WIRE_OK) {
+            (void)fprintf(stderr, "RMVDIR: %s\n", mscpd_wire_status_name(status));
+            return 2;
+        }
+        (void)printf("RMVDIR group=%u access=%u name_bytes=%zu hash=%08" PRIx32 " directory=%u\n",
+            (unsigned int)record.group, (unsigned int)record.access_mode, record.name.size, record.hash,
+            (unsigned int)record.directory_sequence);
+    }
     if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && header.function == MSCPD_DLM_ENTER_DIR) {
         if (header.response) {
             struct mscpd_dlm_enter_dir_reply reply;

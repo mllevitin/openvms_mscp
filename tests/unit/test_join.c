@@ -287,11 +287,59 @@ static int test_directory_store(void)
     return 0;
 }
 
+static int test_directory_routing(void)
+{
+    struct mscpd_join view = {0};
+    uint16_t weights[MSCPD_CLUSTER_SLOTS] = {0};
+    uint8_t bytes[] = {'R', 0U, 'A'};
+    mscpd_dlm_directory_record key = {.directory_sequence = 18U, .name = {bytes, sizeof(bytes)}};
+    struct mscpd_directory_route route;
+    const uint32_t local = UINT32_C(0x20001), a = UINT32_C(0x30004), b = UINT32_C(0x10009);
+    view.phase = MSCPD_JOIN_REBUILD;
+    view.released_step = 4U;
+    view.proposal.directory_sequence = 18U;
+    view.local.incarnation = 8U;
+    view.local.system_id[0] = 4U;
+    view.members[1].csid = local;
+    view.members[1].identity = view.local;
+    view.members[4].csid = a;
+    view.members[9].csid = b;
+    struct mscpd_directory_store *store = mscpd_directory_store_create(&view, weights, 1U);
+    CHECK(store != NULL);
+    CHECK(mscpd_directory_route_root(store, a, &key, &route) && route.kind == MSCPD_ROUTE_DO_LOCAL);
+    CHECK(mscpd_directory_route_root(store, a, &key, &route) && route.kind == MSCPD_ROUTE_DO_LOCAL);
+    CHECK(mscpd_directory_route_root(store, b, &key, &route) && route.kind == MSCPD_ROUTE_RESEND
+        && route.destination == a);
+    CHECK(mscpd_directory_remove(store, b, &key) == MSCPD_DIRECTORY_INCONSISTENT);
+    CHECK(mscpd_directory_remove(store, UINT32_C(0x40004), &key) == MSCPD_DIRECTORY_INCONSISTENT);
+    --key.directory_sequence;
+    CHECK(mscpd_directory_remove(store, a, &key) == MSCPD_DIRECTORY_STALE);
+    CHECK(mscpd_directory_route_root(store, b, &key, &route) && route.kind == MSCPD_ROUTE_RETRY);
+    CHECK(mscpd_directory_master(store, key.group, key.access_mode, key.name) == a);
+    ++key.directory_sequence;
+    ++key.group;
+    CHECK(!mscpd_directory_route_root(store, b, &key, &route));
+    --key.group;
+    CHECK(mscpd_directory_remove(store, a, &key) == MSCPD_DIRECTORY_REMOVED);
+    CHECK(mscpd_directory_master(store, key.group, key.access_mode, key.name) == 0U);
+    CHECK(mscpd_directory_remove(store, a, &key) == MSCPD_DIRECTORY_INCONSISTENT);
+    CHECK(mscpd_directory_route_root(store, b, &key, &route) && route.kind == MSCPD_ROUTE_DO_LOCAL);
+    CHECK(mscpd_directory_master(store, key.group, key.access_mode, key.name) == b);
+    key.hash = UINT32_C(1) << 16U;
+    CHECK(mscpd_directory_route_root(store, b, &key, &route) && route.kind == MSCPD_ROUTE_RESEND
+        && route.destination == a);
+    CHECK(mscpd_directory_route_root(store, a, &key, &route) && route.kind == MSCPD_ROUTE_DO_LOCAL);
+    CHECK(mscpd_directory_remove(store, b, &key) == MSCPD_DIRECTORY_INCONSISTENT);
+    mscpd_directory_store_destroy(store);
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_admission() == 0);
     CHECK(test_directory() == 0);
     CHECK(test_directory_store() == 0);
+    CHECK(test_directory_routing() == 0);
     CHECK(test_initial_connect() == 0);
     const struct mscpd_cluster_identity local = {{2, 1}, UINT64_C(0x100000002)};
     const struct mscpd_cluster_identity peer = {{3, 1}, UINT64_C(0x200000003)};

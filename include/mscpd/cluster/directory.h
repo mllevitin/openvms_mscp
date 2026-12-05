@@ -39,4 +39,15 @@ bool mscpd_directory_enter(struct mscpd_directory_store *store, uint32_t sender,
 uint32_t mscpd_directory_master(const struct mscpd_directory_store *store, uint16_t group,
     uint8_t access_mode, struct mscpd_span name);
 
+/* Use for a root lookup after excluding locally mastered locks and remastering
+ * operations. Transport admission, quorum and the requester's lock grant are separate. */
+bool mscpd_directory_route_root(struct mscpd_directory_store *store, uint32_t sender,
+    const mscpd_dlm_directory_record *request, struct mscpd_directory_route *route);
+
+enum mscpd_directory_removal { MSCPD_DIRECTORY_REMOVED, MSCPD_DIRECTORY_STALE, MSCPD_DIRECTORY_INCONSISTENT };
+/* One-way removal of a directory-only entry. A local resource with locks or
+ * waiters requires the lock master's own state transition. */
+enum mscpd_directory_removal mscpd_directory_remove(struct mscpd_directory_store *store,
+    uint32_t sender, const mscpd_dlm_directory_record *request);
+
 #endif
