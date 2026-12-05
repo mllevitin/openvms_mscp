@@ -3191,8 +3191,11 @@ static void test_multiunit_runtime_initialization(void)
     CHECK(unlink(second_path) == 0);
 }
 
-static void test_cluster_connect(void)
+enum cluster_probe_test { PROBE_ACCEPT, PROBE_RECEIVE_STATUS, PROBE_INCOMPLETE_STATUS };
+
+static void test_cluster_connect(enum cluster_probe_test scenario)
 {
+    bool wait_status = scenario != PROBE_ACCEPT;
     struct active_runtime runtime;
     struct active_options options;
     struct mscpd_scs_session_config config;
@@ -3205,8 +3208,12 @@ static void test_cluster_connect(void)
         "--lookup-process", "VMS$VAXcluster"
     };
     int count = (int)(sizeof(args) / sizeof(args[0]));
+    if (wait_status) {
+        args[count - 3] = "--cluster-status";
+    }
 #if defined(__x86_64__) && (defined(__linux__) || defined(__NetBSD__))
     CHECK(parse_options(count - 2, args, &options) && options.cluster_connect && options.unix_node);
+    CHECK(options.wait_cluster_status == wait_status);
 #endif
     CHECK(!parse_options(count, args, &options));
     args[count - 5] = "--controller-profile";
@@ -3216,6 +3223,7 @@ static void test_cluster_connect(void)
     initialise_runtime(&runtime);
     runtime.options.scs_probe = true;
     runtime.options.cluster_connect = true;
+    runtime.options.wait_cluster_status = wait_status;
     runtime.options.unix_node = true;
     runtime.options.mscp_enabled = false;
     config = active_scs_config(&runtime.options);
@@ -3268,13 +3276,36 @@ static void test_cluster_connect(void)
         CHECK(mscpd_scs_encode_connect(&request, (struct mscpd_mut_span){bytes, sizeof(bytes)}, &error)
             == MSCPD_WIRE_OK);
         receive_scs(peer, bytes, sizeof(bytes));
-        CHECK(peer->outbound_verified && peer->cluster_link.connected && !peer->outbound_closed);
+        CHECK(peer->cluster_link.connected && !peer->outbound_closed);
+        CHECK(peer->outbound_verified == !wait_status);
+        if (scenario == PROBE_INCOMPLETE_STATUS && i == 0U) {
+            size = encode_control(bytes, MSCPD_SCS_DISC_REQ, 0U, 0U, local, remote);
+            CHECK(mscpd_scs_session_receive(peer->scs, peer->vc_generation,
+                (struct mscpd_span){bytes, size}, runtime.now_ms, process_scs_action, peer) == MSCPD_SCS_SESSION_OK);
+            CHECK(runtime.failed && !peer->outbound_closed);
+            runtime.failed = false; /* The second fixture peer tests an out-of-order STATUS. */
+            continue;
+        }
+        if (wait_status) {
+            uint8_t status[MSCPD_CLUSTER_P27_MESSAGE_SIZE] = {0};
+            uint8_t application[MSCPD_CLUSTER_P27_MESSAGE_SIZE + 16U];
+            status[0] = scenario == PROBE_INCOMPLETE_STATUS ? 2U : 1U;
+            status[8] = 1U;
+            status[9] = 1U;
+            status[12] = 1U;
+            status[18] = 2U;
+            size = encode_application(application, sizeof(application), local, remote, status, sizeof(status));
+            receive_scs(peer, application, size);
+            CHECK(peer->outbound_verified == (scenario != PROBE_INCOMPLETE_STATUS) && !peer->outbound_closed);
+        }
         size = encode_control(bytes, MSCPD_SCS_DISC_RSP, 0U, 0U, local, remote);
         receive_scs(peer, bytes, size);
         CHECK(!peer->outbound_closed);
         size = encode_control(bytes, MSCPD_SCS_DISC_REQ, 0U, 0U, local, remote);
-        receive_scs(peer, bytes, size);
-        CHECK(peer->outbound_closed && !peer->cluster_link.connected);
+        CHECK(mscpd_scs_session_receive(peer->scs, peer->vc_generation,
+            (struct mscpd_span){bytes, size}, runtime.now_ms, process_scs_action, peer) == MSCPD_SCS_SESSION_OK);
+        CHECK(runtime.failed == (scenario == PROBE_INCOMPLETE_STATUS));
+        CHECK(peer->outbound_closed == (scenario != PROBE_INCOMPLETE_STATUS) && !peer->cluster_link.connected);
     }
     captured_count = 0U;
     mscpd_mscp_target_destroy(runtime.mscp);
@@ -3337,7 +3368,9 @@ int main(void)
     test_runtime_file_preflight();
     test_multiunit_runtime_initialization();
     test_advertised_identity();
-    test_cluster_connect();
+    test_cluster_connect(PROBE_ACCEPT);
+    test_cluster_connect(PROBE_RECEIVE_STATUS);
+    test_cluster_connect(PROBE_INCOMPLETE_STATUS);
     test_dynamic_peer_discovery();
     test_tmscp_only_accepts_scs_sequence();
     test_shared_transfer_capacity();

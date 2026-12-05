@@ -8,6 +8,50 @@
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; } } while (0)
 
+static int test_p27_status(void)
+{
+    uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE + 2U] = {0};
+    uint8_t *p = bytes + 1U;
+    struct mscpd_cluster_status report = {0};
+    struct mscpd_span input = {p, MSCPD_CLUSTER_P27_MESSAGE_SIZE};
+    p[0] = 2U;
+    p[8] = 1U;
+    p[9] = 1U;
+    p[12] = 0x21U;
+    p[14] = 0xffU;
+    p[16] = 0xffU;
+    p[18] = 3U;
+    p[20] = 0x23U;
+    p[21] = 0x01U;
+    p[22] = 2U;
+    p[26] = 0x42U;
+    p[27] = 0x01U;
+    p[28] = 0xefU;
+    p[35] = 0xabU;
+    p[76] = 0x34U;
+    p[77] = 0x12U;
+    memcpy(p + 88U, "V7.3    ", 8U);
+    for (size_t size = 0U; size < input.size; ++size) {
+        CHECK(mscpd_cluster_decode_p27_status((struct mscpd_span){p, size}, &report) == MSCPD_WIRE_TRUNCATED);
+        CHECK(!report.member && report.node_quorum == 0U);
+    }
+    CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_OK);
+    CHECK(report.header.sequence == 2U && report.member && report.members == 3U);
+    CHECK(report.node_quorum == 0x123U && report.node_votes == 2U && report.expected_votes == 0x1234U);
+    CHECK(report.lock_directory_weight == 0x142U && report.formation_time == UINT64_C(0xab000000000000ef));
+    CHECK(memcmp(report.software_version, "V7.3    ", 8U) == 0);
+    p[12] = 0x20U;
+    CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_OK && !report.member);
+    CHECK(mscpd_cluster_decode_p27_status((struct mscpd_span){p, input.size + 1U}, &report) == MSCPD_WIRE_UNSUPPORTED);
+    CHECK(mscpd_cluster_decode_p27_status(input, NULL) == MSCPD_WIRE_INVALID);
+    p[8] = 0x81U;
+    CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_UNSUPPORTED);
+    p[8] = 1U;
+    p[9] = 20U;
+    CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_UNSUPPORTED);
+    return 0;
+}
+
 int main(void)
 {
     uint8_t bytes[116] = {0};
@@ -50,6 +94,7 @@ int main(void)
     CHECK(mscpd_cluster_decode_join((struct mscpd_span){p,114},&j) == MSCPD_WIRE_UNSUPPORTED);
     p[8]=1; p[16]=0x60;
     CHECK(mscpd_cluster_decode_join((struct mscpd_span){p,114},&j) == MSCPD_WIRE_INVALID);
-    puts("Cluster connect and join tests passed");
+    CHECK(test_p27_status() == 0);
+    puts("Cluster connect, status and join tests passed");
     return 0;
 }

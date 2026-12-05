@@ -162,3 +162,12 @@ protocol version, ECO, current membership count, and quorum. The client closes
 the connection immediately. Success requires a validated reply and completed
 SCS disconnect for every selected peer. Membership and distributed lock
 requests are later protocol operations.
+
+Select `--cluster-status` to keep that connection open until the peer sends
+its first standard P27 STATUS. The client reports the peer's membership flag,
+member count, node quorum, node votes, and formation time before closing SCS.
+The fresh client has sent no application messages and leaves extended status
+disabled. Each peer must supply its own STATUS. The reported quorum and votes
+belong to the sending node. A remote STATUS grants no membership or locks to
+the client. The offline decoder also displays the sender's expected votes,
+lock directory weight, and software version.

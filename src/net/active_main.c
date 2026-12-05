@@ -110,6 +110,7 @@ struct active_options {
     const char *lookup_process;
     bool unix_node;
     bool cluster_connect;
+    bool wait_cluster_status;
     char unix_release[4];
     bool tmscp_probe;
     bool tmscp_enabled;
@@ -843,7 +844,7 @@ static void usage(const char *program)
         "[--remote2-mac MAC --remote2-system ID --remote2-scs-system ID]) "
         "--node-name NAME --cluster-password-file /ABS/PATH "
         "(--duration-ms N | --run-forever) "
-        "[--scs-probe | --tmscp-probe | --lookup-process NAME | --cluster-connect | "
+        "[--scs-probe | --tmscp-probe | --lookup-process NAME | --cluster-connect | --cluster-status | "
         "--mscp-read-only (--read-only-image /ABS/PATH | "
         "(--read-only-unit N:/ABS/PATH | "
         "--read-only-block-unit N:/ABS/DEVICE | "
@@ -1300,11 +1301,13 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
             }
             result->scs_probe = true;
             result->lookup_process = name;
-        } else if (strcmp(argv[index], "--cluster-connect") == 0) {
+        } else if (strcmp(argv[index], "--cluster-connect") == 0
+            || strcmp(argv[index], "--cluster-status") == 0) {
             if (result->scs_probe) {
                 return false;
             }
             result->cluster_connect = true;
+            result->wait_cluster_status = strcmp(argv[index], "--cluster-status") == 0;
             result->scs_probe = true;
         } else if (strcmp(argv[index], "--scs-probe") == 0) {
             if (result->lookup_process != NULL || result->cluster_connect) {
@@ -4008,19 +4011,47 @@ static bool handle_cluster_connect(struct active_peer *peer, const struct mscpd_
     }
     switch (action->type) {
     case MSCPD_SCS_ACTION_CONNECTED:
-        peer->outbound_verified = mscpd_cluster_initial_confirm(&peer->cluster_link, action->bytes, &offer);
+        peer->cluster_link.connected = mscpd_cluster_initial_confirm(&peer->cluster_link, action->bytes, &offer);
         peer->cluster_link.outbound_pending = false;
-        peer->cluster_link.connected = peer->outbound_verified;
-        if (peer->outbound_verified) {
+        if (peer->cluster_link.connected) {
             (void)printf("layer=cluster node=%s action=initial_accept version=%u eco=%u members=%u quorum=%u\n",
                 peer->remote_node_name, (unsigned int)offer.version, (unsigned int)offer.eco,
                 (unsigned int)offer.members, (unsigned int)offer.quorum);
+            if (peer->runtime->options.wait_cluster_status) {
+                return true;
+            }
+            peer->outbound_verified = true;
         } else {
             (void)fprintf(stderr, "layer=cluster node=%s action=incompatible_initial_offer\n",
                 peer->remote_node_name);
         }
         return mscpd_scs_session_disconnect(peer->scs, action->handle, 0U, peer->runtime->now_ms,
             process_scs_action, peer) == MSCPD_SCS_SESSION_OK;
+    case MSCPD_SCS_ACTION_APPLICATION: {
+        struct mscpd_cluster_status report;
+        if (!peer->runtime->options.wait_cluster_status || !peer->cluster_link.connected
+            || peer->outbound_verified) {
+            return false;
+        }
+        /* The fresh client has sent no CM messages and did not offer extended status. */
+        peer->outbound_verified = mscpd_cluster_decode_p27_status(action->bytes, &report) == MSCPD_WIRE_OK
+            && report.header.sequence == 1U && report.header.acknowledged == 0U
+            && report.header.response_id == 0U;
+        if (peer->outbound_verified) {
+            (void)printf("layer=cluster node=%s action=status member=%u members=%u node_quorum=%u"
+                " node_votes=%u formation_time=%016" PRIx64 "\n", peer->remote_node_name,
+                report.member ? 1U : 0U, (unsigned int)report.members,
+                (unsigned int)report.node_quorum, (unsigned int)report.node_votes,
+                report.formation_time);
+        } else {
+            (void)fprintf(stderr, "layer=cluster node=%s action=unexpected_initial_status\n",
+                peer->remote_node_name);
+        }
+        return mscpd_scs_session_release_application(peer->scs, action->handle, peer->runtime->now_ms,
+                process_scs_action, peer) == MSCPD_SCS_SESSION_OK
+            && mscpd_scs_session_disconnect(peer->scs, action->handle, 0U, peer->runtime->now_ms,
+                process_scs_action, peer) == MSCPD_SCS_SESSION_OK;
+    }
     case MSCPD_SCS_ACTION_DISCONNECTED:
         peer->cluster_link.outbound_pending = false;
         peer->cluster_link.connected = false;

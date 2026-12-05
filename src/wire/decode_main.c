@@ -271,6 +271,22 @@ static int print_cluster(struct mscpd_span input)
         " facility=%u function=%u response=%u\n",
         header.sequence, header.acknowledged, header.response_id,
         (unsigned int)header.facility, (unsigned int)header.function, header.response ? 1U : 0U);
+    if (header.facility == 1U && header.function == 1U && !header.response) {
+        struct mscpd_cluster_status report;
+        status = mscpd_cluster_decode_p27_status(input, &report);
+        if (status != MSCPD_WIRE_OK) {
+            (void)fprintf(stderr, "P27 STATUS: %s\n", mscpd_wire_status_name(status));
+            return 2;
+        }
+        (void)printf("STATUS member=%u members=%u node_quorum=%u node_votes=%u expected_votes=%u"
+            " directory_weight=%u formation_time=%016" PRIx64 " software=",
+            report.member ? 1U : 0U, (unsigned int)report.members,
+            (unsigned int)report.node_quorum, (unsigned int)report.node_votes,
+            (unsigned int)report.expected_votes, (unsigned int)report.lock_directory_weight,
+            report.formation_time);
+        print_fixed_text(report.software_version, sizeof(report.software_version));
+        (void)putchar('\n');
+    }
     if (header.facility == 1U && header.function == 9U && !header.response) {
         struct mscpd_cluster_join join;
         status = mscpd_cluster_decode_join(input, &join);

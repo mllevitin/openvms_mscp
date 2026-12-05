@@ -36,6 +36,18 @@ struct mscpd_cluster_connect {
     uint16_t last_received;
     uint8_t cluster_version;
 };
+/* Standard Connection Manager status on a negotiated P27 connection. */
+struct mscpd_cluster_status {
+    struct mscpd_cluster_header header;
+    bool member;
+    uint16_t members, node_quorum, node_votes, expected_votes, lock_directory_weight;
+    uint64_t formation_time;
+    uint8_t software_version[8];
+};
+
+enum mscpd_wire_status mscpd_cluster_decode_p27_status(
+    struct mscpd_span input, struct mscpd_cluster_status *result);
+
 struct mscpd_cluster_join {
     struct mscpd_cluster_header header;
     uint32_t transaction;

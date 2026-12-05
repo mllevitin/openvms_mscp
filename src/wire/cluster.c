@@ -56,6 +56,39 @@ enum mscpd_wire_status mscpd_cluster_encode_connect(
     return MSCPD_WIRE_OK;
 }
 
+enum mscpd_wire_status mscpd_cluster_decode_p27_status(
+    struct mscpd_span input, struct mscpd_cluster_status *result)
+{
+    struct mscpd_cluster_status report = {0};
+    if (result == NULL) {
+        return MSCPD_WIRE_INVALID;
+    }
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(input, &report.header);
+    if (status != MSCPD_WIRE_OK) {
+        return status;
+    }
+    if (report.header.facility != 1U || report.header.function != 1U || report.header.response) {
+        return MSCPD_WIRE_UNSUPPORTED;
+    }
+    if (input.size < MSCPD_CLUSTER_P27_MESSAGE_SIZE) {
+        return MSCPD_WIRE_TRUNCATED;
+    }
+    if (input.size != MSCPD_CLUSTER_P27_MESSAGE_SIZE) {
+        return MSCPD_WIRE_UNSUPPORTED;
+    }
+    report.member = (input.data[12] & 1U) != 0U;
+    /* Offsets 14 and 16 are obsolete. The node's quorum and votes follow the member count. */
+    (void)mscpd_wire_read_le16(input, 18U, &report.members);
+    (void)mscpd_wire_read_le16(input, 20U, &report.node_quorum);
+    (void)mscpd_wire_read_le16(input, 22U, &report.node_votes);
+    (void)mscpd_wire_read_le16(input, 26U, &report.lock_directory_weight);
+    (void)mscpd_wire_read_le64(input, 28U, &report.formation_time);
+    (void)mscpd_wire_read_le16(input, 76U, &report.expected_votes);
+    memcpy(report.software_version, input.data + 88U, sizeof(report.software_version));
+    *result = report;
+    return MSCPD_WIRE_OK;
+}
+
 enum mscpd_wire_status mscpd_cluster_decode_join(
     struct mscpd_span input, struct mscpd_cluster_join *result)
 {
