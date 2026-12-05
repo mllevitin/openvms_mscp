@@ -102,6 +102,11 @@ target_link_libraries(mscpd_nisca PUBLIC mscpd_wire mscpd_net)
 mscpd_set_warnings(mscpd_nisca)
 mscpd_set_sanitizers(mscpd_nisca)
 
+add_library(mscpd_dlm STATIC src/dlm/resource.c)
+target_include_directories(mscpd_dlm PUBLIC include)
+mscpd_set_warnings(mscpd_dlm)
+mscpd_set_sanitizers(mscpd_dlm)
+
 add_library(mscpd_scs STATIC
   src/scs/directory.c
   src/scs/session.c
@@ -239,6 +244,12 @@ install(FILES README.md LICENSE NOTICE docs/ARCHITECTURE.md docs/CONFIGURATION.m
   DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
 if(BUILD_TESTING)
+  add_executable(mscpd-dlm-resource-tests tests/unit/test_dlm_resource.c)
+  target_link_libraries(mscpd-dlm-resource-tests PRIVATE mscpd_dlm)
+  mscpd_set_warnings(mscpd-dlm-resource-tests)
+  mscpd_set_sanitizers(mscpd-dlm-resource-tests)
+  add_test(NAME dlm-resource COMMAND mscpd-dlm-resource-tests)
+
   add_executable(mscpd-dlm-wire-tests tests/unit/test_dlm_wire.c)
   target_link_libraries(mscpd-dlm-wire-tests PRIVATE mscpd_wire)
   mscpd_set_warnings(mscpd-dlm-wire-tests)

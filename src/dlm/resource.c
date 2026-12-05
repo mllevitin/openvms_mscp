@@ -1,0 +1,171 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Created by mlevitin & Codex.
+ */
+#include "mscpd/dlm/resource.h"
+#include <string.h>
+
+/* Bits correspond to NL, CR, CW, PR, PW and EX, in that order. */
+static const unsigned int compatible_modes[] = {0x3fU, 0x1fU, 0x07U, 0x0bU, 0x03U, 0x01U};
+
+static bool valid_mode(enum mscpd_lock_mode mode)
+{
+    return (unsigned int)mode <= (unsigned int)MSCPD_LOCK_EX;
+}
+
+static bool compatible(const struct mscpd_dlm_resource *resource, enum mscpd_lock_mode mode,
+    const struct mscpd_dlm_lock *converting)
+{
+    for (unsigned int i = 0; i < 6U; ++i) {
+        size_t self = converting != NULL && (unsigned int)converting->held == i ? 1U : 0U;
+        if (resource->held_count[i] > self && (compatible_modes[mode] & (1U << i)) == 0U) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void append(struct mscpd_dlm_queue *queue, struct mscpd_dlm_lock *lock)
+{
+    lock->previous = queue->last;
+    lock->next = NULL;
+    if (queue->last != NULL) {
+        queue->last->next = lock;
+    } else {
+        queue->first = lock;
+    }
+    queue->last = lock;
+}
+
+static void unlink_lock(struct mscpd_dlm_queue *queue, struct mscpd_dlm_lock *lock)
+{
+    if (lock->previous != NULL) {
+        lock->previous->next = lock->next;
+    } else {
+        queue->first = lock->next;
+    }
+    if (lock->next != NULL) {
+        lock->next->previous = lock->previous;
+    } else {
+        queue->last = lock->previous;
+    }
+    lock->previous = NULL;
+    lock->next = NULL;
+}
+
+static void grant(struct mscpd_dlm_lock *lock, bool conversion)
+{
+    struct mscpd_dlm_resource *resource = lock->resource;
+    if (lock->use_value) {
+        if (conversion && lock->held >= MSCPD_LOCK_PW && lock->requested <= lock->held) {
+            memcpy(resource->value, lock->value, sizeof(resource->value));
+        } else if (!conversion || lock->requested >= lock->held) {
+            memcpy(lock->value, resource->value, sizeof(lock->value));
+        }
+    }
+    if (conversion) {
+        --resource->held_count[lock->held];
+    }
+    lock->held = lock->requested;
+    ++resource->held_count[lock->held];
+    lock->state = MSCPD_LOCK_GRANTED;
+}
+
+enum mscpd_lock_result mscpd_dlm_request(struct mscpd_dlm_resource *resource,
+    struct mscpd_dlm_lock *lock, enum mscpd_lock_mode mode, bool no_queue, bool use_value)
+{
+    if (resource == NULL || lock == NULL || lock->state != MSCPD_LOCK_FREE || !valid_mode(mode)) {
+        return MSCPD_LOCK_BAD_REQUEST;
+    }
+    bool ready = resource->waiting.first == NULL && resource->converting.first == NULL
+        && compatible(resource, mode, NULL);
+    if (!ready && no_queue) {
+        return MSCPD_LOCK_NOT_QUEUED;
+    }
+    lock->resource = resource;
+    lock->requested = mode;
+    lock->use_value = use_value;
+    if (ready) {
+        grant(lock, false);
+        return MSCPD_LOCK_SUCCESS;
+    }
+    lock->state = MSCPD_LOCK_WAITING;
+    append(&resource->waiting, lock);
+    return MSCPD_LOCK_PENDING;
+}
+
+enum mscpd_lock_result mscpd_dlm_convert(struct mscpd_dlm_lock *lock,
+    enum mscpd_lock_mode mode, bool no_queue, bool use_value)
+{
+    if (lock == NULL || lock->state != MSCPD_LOCK_GRANTED || !valid_mode(mode)) {
+        return MSCPD_LOCK_BAD_REQUEST;
+    }
+    bool ready = compatible(lock->resource, mode, lock);
+    if (!ready && no_queue) {
+        return MSCPD_LOCK_NOT_QUEUED;
+    }
+    lock->requested = mode;
+    lock->use_value = use_value;
+    if (ready) {
+        grant(lock, true);
+        return MSCPD_LOCK_SUCCESS;
+    }
+    lock->state = MSCPD_LOCK_CONVERTING;
+    append(&lock->resource->converting, lock);
+    return MSCPD_LOCK_PENDING;
+}
+
+bool mscpd_dlm_cancel_conversion(struct mscpd_dlm_lock *lock)
+{
+    if (lock == NULL || lock->state != MSCPD_LOCK_CONVERTING) {
+        return false;
+    }
+    unlink_lock(&lock->resource->converting, lock);
+    lock->requested = lock->held;
+    lock->state = MSCPD_LOCK_GRANTED;
+    return true;
+}
+
+bool mscpd_dlm_release(struct mscpd_dlm_lock *lock, const uint8_t value[16])
+{
+    if (lock == NULL || lock->state == MSCPD_LOCK_FREE) {
+        return false;
+    }
+    struct mscpd_dlm_resource *resource = lock->resource;
+    if (lock->state == MSCPD_LOCK_WAITING) {
+        unlink_lock(&resource->waiting, lock);
+    } else {
+        if (lock->state == MSCPD_LOCK_CONVERTING) {
+            unlink_lock(&resource->converting, lock);
+        }
+        if (value != NULL && lock->held >= MSCPD_LOCK_PW) {
+            memcpy(resource->value, value, sizeof(resource->value));
+        }
+        --resource->held_count[lock->held];
+    }
+    *lock = (struct mscpd_dlm_lock){0};
+    if (resource->waiting.first == NULL && resource->converting.first == NULL) {
+        for (size_t i = 0; i < 6U; ++i) {
+            if (resource->held_count[i] != 0U) {
+                return true;
+            }
+        }
+        memset(resource->value, 0, sizeof(resource->value));
+    }
+    return true;
+}
+
+struct mscpd_dlm_lock *mscpd_dlm_next_grant(struct mscpd_dlm_resource *resource)
+{
+    if (resource == NULL) {
+        return NULL;
+    }
+    bool conversion = resource->converting.first != NULL;
+    struct mscpd_dlm_queue *queue = conversion ? &resource->converting : &resource->waiting;
+    struct mscpd_dlm_lock *lock = queue->first;
+    if (lock == NULL || !compatible(resource, lock->requested, conversion ? lock : NULL)) {
+        return NULL;
+    }
+    unlink_lock(queue, lock);
+    grant(lock, conversion);
+    return lock;
+}
