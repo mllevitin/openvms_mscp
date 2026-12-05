@@ -33,7 +33,8 @@ enum mscpd_scs_service {
     MSCPD_SCS_SERVICE_DIRECTORY,
     MSCPD_SCS_SERVICE_MSCP_DISK,
     MSCPD_SCS_SERVICE_TMSCP_TAPE,
-    MSCPD_SCS_SERVICE_DUP
+    MSCPD_SCS_SERVICE_DUP,
+    MSCPD_SCS_SERVICE_OUTBOUND
 };
 
 enum mscpd_scs_connection_state {
@@ -44,7 +45,9 @@ enum mscpd_scs_connection_state {
     /* SCA 6.3: our DISCONNECT_REQ was acknowledged; waiting for the peer's. */
     MSCPD_SCS_CONNECTION_DISCONNECT_ACK,
     /* Both sides have sent DISCONNECT_REQ; waiting for the last response. */
-    MSCPD_SCS_CONNECTION_DISCONNECT_MATCH
+    MSCPD_SCS_CONNECTION_DISCONNECT_MATCH,
+    MSCPD_SCS_CONNECTION_CONNECT_SENT,
+    MSCPD_SCS_CONNECTION_CONNECT_ACK
 };
 
 struct mscpd_scs_handle {
@@ -75,6 +78,7 @@ struct mscpd_scs_session_config {
     bool disk_enabled;
     bool tape_enabled;
     bool dup_enabled;
+    bool allow_outbound;
 };
 
 enum mscpd_scs_action_type {
@@ -150,6 +154,20 @@ void mscpd_scs_session_channel_closed(
     mscpd_scs_action_fn action,
     void *action_context
 );
+struct mscpd_scs_open_request {
+    uint8_t local_process[MSCPD_SCS_PROCESS_NAME_SIZE];
+    uint8_t remote_process[MSCPD_SCS_PROCESS_NAME_SIZE];
+    uint8_t data[16];
+    uint16_t credit;
+    uint16_t minimum_credit;
+};
+
+/* A successful start allocates a handle. CONNECTED carries the 16 bytes of
+ * remote SYSAP data. Rejection, channel loss and timeout retire the handle. */
+enum mscpd_scs_session_status mscpd_scs_session_connect(
+    struct mscpd_scs_session *session, uint32_t channel_generation,
+    const struct mscpd_scs_open_request *request, uint64_t now_ms,
+    mscpd_scs_action_fn action, void *context, struct mscpd_scs_handle *handle);
 enum mscpd_scs_session_status mscpd_scs_session_receive(
     struct mscpd_scs_session *session,
     uint32_t channel_generation,

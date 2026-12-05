@@ -342,6 +342,8 @@ static void process_text(char output[17], const uint8_t name[16])
 static const char *scs_state_text(enum mscpd_scs_connection_state state)
 {
     switch (state) {
+    case MSCPD_SCS_CONNECTION_CONNECT_SENT: return "CONNECT_SENT";
+    case MSCPD_SCS_CONNECTION_CONNECT_ACK: return "CONNECT_ACK";
     case MSCPD_SCS_CONNECTION_ACCEPT_SENT: return "ACCEPT_SENT";
     case MSCPD_SCS_CONNECTION_OPEN: return "OPEN";
     case MSCPD_SCS_CONNECTION_DISCONNECT_SENT: return "DISCONNECT_SENT";
