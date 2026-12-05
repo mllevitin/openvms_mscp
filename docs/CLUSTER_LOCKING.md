@@ -267,3 +267,18 @@ and rebuild sequences. A directory reply may direct the requester to a
 different master. Completion at the requesting process depends on the
 master's grant. Linux and NetBSD reproduced the defined fields of 104 root
 requests from OpenVMS recordings and the hashes in 95 directory removals.
+
+### Cluster Server Process calls during admission
+
+A member can issue Cluster Server Process (CSP) requests on the same SCS
+connection that carries membership and DLM messages. In two OpenVMS joins
+a CSP exchange took place during directory or lock recovery. An independent
+remote GETSYI call in each direction identified its CSP client and both
+successful writeback completions. The operation inside a CSP call cannot
+be identified from facility 6 and function 0 alone.
+
+The Unix admission client has no CSP server process. After a peer has
+reported its membership, the client answers a CSP call with NOCSP and the
+caller's response ID. It starts no block transfer. Integration tests exercise
+this reply on two SCS connections. The offline decoder reports the client,
+server and descriptor size in requests, or the completion code in replies.

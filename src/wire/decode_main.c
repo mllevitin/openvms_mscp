@@ -271,6 +271,21 @@ static int print_cluster(struct mscpd_span input)
         " facility=%u function=%u response=%u\n",
         header.sequence, header.acknowledged, header.response_id,
         (unsigned int)header.facility, (unsigned int)header.function, header.response ? 1U : 0U);
+    if (header.facility == MSCPD_CLUSTER_CSP && header.function == 0U) {
+        struct mscpd_cluster_csp csp;
+        status = mscpd_cluster_decode_csp(input, &csp);
+        if (status != MSCPD_WIRE_OK) {
+            (void)fprintf(stderr, "P27 CSP: %s\n", mscpd_wire_status_name(status));
+            return 2;
+        }
+        if (header.response) {
+            (void)printf("CSP reply result=%u\n", (unsigned int)csp.result);
+        } else {
+            (void)printf("CSP request client=%u server=%u descriptor_bytes=%" PRIu32 "\n",
+                (unsigned int)csp.client, (unsigned int)csp.server, csp.descriptor_size);
+        }
+        return 0;
+    }
     if (header.facility == 1U && header.function == 1U && !header.response) {
         struct mscpd_cluster_status report;
         status = mscpd_cluster_decode_p27_status(input, &report);

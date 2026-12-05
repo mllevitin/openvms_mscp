@@ -3191,6 +3191,33 @@ static void test_multiunit_runtime_initialization(void)
     CHECK(unlink(second_path) == 0);
 }
 
+static void check_candidate_csp_reply(struct active_peer *peer, uint32_t local, uint32_t remote)
+{
+    uint8_t call[MSCPD_CLUSTER_P27_MESSAGE_SIZE] = {0};
+    uint8_t application[sizeof(call) + 16U];
+    const uint16_t ack = peer->cm_stream.sent;
+    call[0] = 2;
+    (void)mscpd_wire_write_le16((struct mscpd_mut_span){call, sizeof(call)}, 2U, ack);
+    call[4] = 0x47; call[5] = 0x2a; call[8] = MSCPD_CLUSTER_CSP;
+    call[26] = 10U; call[28] = 0x88U; call[29] = 4U;
+    size_t size = encode_application(application, sizeof(application), local, remote, call, sizeof(call));
+    captured_count = 0U;
+    receive_scs(peer, application, size);
+    unsigned int replies = 0;
+    for (size_t i = 0; i < captured_count; ++i) {
+        struct mscpd_scs_message message;
+        if (decode_captured_scs(i, &message) && message.type == MSCPD_SCS_APPL_MSG) {
+            struct mscpd_cluster_csp csp = {0};
+            CHECK(message.source_connection == local && message.destination_connection == remote);
+            CHECK(mscpd_cluster_decode_csp(message.body, &csp) == MSCPD_WIRE_OK);
+            CHECK(csp.header.response && csp.header.response_id == 0x2a47U && csp.result == MSCPD_CSP_NO_SERVER);
+            CHECK(csp.header.sequence == mscpd_cm_next(ack) && csp.header.acknowledged == 2U);
+            ++replies;
+        }
+    }
+    CHECK(replies == 1U && !peer->runtime->failed && !peer->outbound_closed);
+}
+
 enum cluster_probe_test { PROBE_ACCEPT, PROBE_RECEIVE_STATUS, PROBE_INCOMPLETE_STATUS, PROBE_PREPARE, PROBE_MIXED_FORMATION };
 
 static void test_cluster_connect(enum cluster_probe_test scenario)
@@ -3314,6 +3341,9 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
                 CHECK(runtime.admission_coordinator == (selected ? peer : NULL));
                 CHECK(peer->cm_stream.sent == (selected ? 2U : 1U));
                 CHECK(runtime.failed == (scenario == PROBE_MIXED_FORMATION && i == 1U));
+                if (scenario == PROBE_PREPARE) {
+                    check_candidate_csp_reply(peer, local, remote);
+                }
                 continue;
             }
             CHECK(peer->outbound_verified == (scenario != PROBE_INCOMPLETE_STATUS) && !peer->outbound_closed);

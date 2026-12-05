@@ -52,8 +52,48 @@ static int test_p27_status(void)
     return 0;
 }
 
+static int test_csp(void)
+{
+    static const uint8_t expected[MSCPD_CLUSTER_P27_MESSAGE_SIZE] = {
+        [0] = 4, 3, 6, 5, 0x44, 0x33, 0x22, 0x11, 0x86, [24] = 3
+    };
+    uint8_t space[sizeof(expected) + 2U];
+    uint8_t *p = space + 1U;
+    struct mscpd_span input = {p, sizeof(expected)};
+    struct mscpd_mut_span output = {p, sizeof(expected)};
+    struct mscpd_cluster_csp csp;
+    memset(space, 0xa5, sizeof(space));
+    memcpy(p + 4U, expected + 4U, 4U);
+    p[8] = 6; p[9] = 0; p[26] = 10; p[27] = 0;
+    p[28] = 0x88; p[29] = 0x04; p[30] = 0; p[31] = 0;
+    CHECK(mscpd_cluster_decode_csp(input, &csp) == MSCPD_WIRE_OK);
+    CHECK(csp.client == 10 && csp.server == 0 && csp.descriptor_size == 1160 && csp.result == 0);
+    for (size_t size = 0; size < sizeof(expected); ++size) {
+        CHECK(mscpd_cluster_decode_csp((struct mscpd_span){p, size}, &csp) == MSCPD_WIRE_TRUNCATED);
+        CHECK(mscpd_cluster_no_csp(input, 0, 0, (struct mscpd_mut_span){p, size}) == MSCPD_WIRE_NO_SPACE);
+    }
+    CHECK(mscpd_cluster_no_csp(input, 0x0304, 0x0506, output) == MSCPD_WIRE_OK);
+    CHECK(memcmp(p, expected, sizeof(expected)) == 0 && space[0] == 0xa5 && space[sizeof(space)-1U] == 0xa5);
+    CHECK(mscpd_cluster_decode_csp(input, &csp) == MSCPD_WIRE_OK && csp.result == MSCPD_CSP_NO_SERVER);
+    CHECK(mscpd_cluster_no_csp(input, 0, 0, output) == MSCPD_WIRE_INVALID);
+    p[24] = 5;
+    CHECK(mscpd_cluster_decode_csp(input, &csp) == MSCPD_WIRE_OK && csp.result == 5);
+    p[24] = 9;
+    CHECK(mscpd_cluster_decode_csp(input, &csp) == MSCPD_WIRE_UNSUPPORTED);
+    p[24] = 0;
+    CHECK(mscpd_cluster_decode_csp(input, &csp) == MSCPD_WIRE_UNSUPPORTED);
+    p[9] = 1;
+    CHECK(mscpd_cluster_decode_csp(input, &csp) == MSCPD_WIRE_UNSUPPORTED);
+    p[9] = 0; p[8] = 2;
+    CHECK(mscpd_cluster_decode_csp(input, &csp) == MSCPD_WIRE_UNSUPPORTED);
+    p[8] = 6; memset(p + 4U, 0, 4U);
+    CHECK(mscpd_cluster_decode_csp(input, &csp) == MSCPD_WIRE_INVALID);
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_csp() == 0);
     uint8_t bytes[116] = {0};
     uint8_t *p = bytes + 1U;
     struct mscpd_cluster_connect c = {0};

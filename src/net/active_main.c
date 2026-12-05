@@ -4248,6 +4248,11 @@ static bool receive_candidate_message(struct active_peer *peer, struct mscpd_spa
     bool ok;
     if (header.facility == 4U) {
         ok = !header.response && header.response_id == 0U && header.function == 0U;
+    } else if (header.facility == MSCPD_CLUSTER_CSP && peer->cm_has_status && peer->cm_status.member) {
+        uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
+        ok = mscpd_cluster_no_csp(input, mscpd_cm_next(peer->cm_stream.sent), peer->cm_stream.received,
+                 (struct mscpd_mut_span){bytes, sizeof(bytes)}) == MSCPD_WIRE_OK
+            && send_cm_message(peer, bytes);
     } else if (input.size != MSCPD_CLUSTER_P27_MESSAGE_SIZE || header.facility != 1U) {
         ok = false;
     } else if (header.function == 1U) {

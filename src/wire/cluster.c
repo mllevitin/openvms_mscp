@@ -4,6 +4,63 @@
 #include "mscpd/wire/cluster.h"
 #include <string.h>
 
+enum mscpd_wire_status mscpd_cluster_decode_csp(struct mscpd_span input, struct mscpd_cluster_csp *result)
+{
+    struct mscpd_cluster_csp csp = {0};
+    if (result == NULL) {
+        return MSCPD_WIRE_INVALID;
+    }
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(input, &csp.header);
+    if (status != MSCPD_WIRE_OK) {
+        return status;
+    }
+    if (csp.header.facility != MSCPD_CLUSTER_CSP || csp.header.function != 0U
+        || input.size > MSCPD_CLUSTER_P27_MESSAGE_SIZE) {
+        return MSCPD_WIRE_UNSUPPORTED;
+    }
+    if (input.size < MSCPD_CLUSTER_P27_MESSAGE_SIZE) {
+        return MSCPD_WIRE_TRUNCATED;
+    }
+    if (csp.header.response_id == 0U) {
+        return MSCPD_WIRE_INVALID;
+    }
+    if (csp.header.response) {
+        csp.result = input.data[24];
+        if (csp.result == 0U || csp.result >= 9U) {
+            return MSCPD_WIRE_UNSUPPORTED;
+        }
+    } else {
+        csp.client = input.data[26];
+        csp.server = input.data[27];
+        (void)mscpd_wire_read_le32(input, 28U, &csp.descriptor_size);
+    }
+    *result = csp;
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_cluster_no_csp(struct mscpd_span request, uint16_t sequence,
+    uint16_t acknowledged, struct mscpd_mut_span output)
+{
+    struct mscpd_cluster_csp csp;
+    enum mscpd_wire_status status = mscpd_cluster_decode_csp(request, &csp);
+    if (status != MSCPD_WIRE_OK) {
+        return status;
+    }
+    if (csp.header.response || (output.data == NULL && output.size != 0U)) {
+        return MSCPD_WIRE_INVALID;
+    }
+    if (output.size < MSCPD_CLUSTER_P27_MESSAGE_SIZE) {
+        return MSCPD_WIRE_NO_SPACE;
+    }
+    memset(output.data, 0, MSCPD_CLUSTER_P27_MESSAGE_SIZE);
+    (void)mscpd_wire_write_le16(output, 0U, sequence);
+    (void)mscpd_wire_write_le16(output, 2U, acknowledged);
+    (void)mscpd_wire_write_le32(output, 4U, csp.header.response_id);
+    output.data[8] = MSCPD_CLUSTER_CSP | 0x80U;
+    output.data[24] = MSCPD_CSP_NO_SERVER;
+    return MSCPD_WIRE_OK;
+}
+
 enum mscpd_wire_status mscpd_cluster_decode_connect(
     struct mscpd_span input, struct mscpd_cluster_connect *result)
 {

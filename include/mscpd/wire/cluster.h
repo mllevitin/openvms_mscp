@@ -10,6 +10,20 @@
 #define MSCPD_CLUSTER_VECTOR_BYTES 32U
 #define MSCPD_CLUSTER_P27_MESSAGE_SIZE 132U
 
+#define MSCPD_CLUSTER_CSP 6U
+#define MSCPD_CSP_NO_SERVER 3U
+struct mscpd_cluster_csp {
+    struct mscpd_cluster_header header;
+    uint8_t client, server;      /* Request only. */
+    uint32_t descriptor_size;    /* Request only, in bytes. */
+    uint8_t result;              /* Response only. */
+};
+enum mscpd_wire_status mscpd_cluster_decode_csp(struct mscpd_span input, struct mscpd_cluster_csp *result);
+/* A Unix member without a Cluster Server Process returns NOCSP without
+ * initiating an SCS block transfer or dereferencing the remote descriptor. */
+enum mscpd_wire_status mscpd_cluster_no_csp(struct mscpd_span request, uint16_t sequence,
+    uint16_t acknowledged, struct mscpd_mut_span output);
+
 enum mscpd_cluster_step_kind {
     MSCPD_CLUSTER_READY, MSCPD_CLUSTER_READY_REPLY, MSCPD_CLUSTER_DOSTEP
 };
