@@ -103,6 +103,12 @@ target_link_libraries(mscpd_nisca PUBLIC mscpd_wire mscpd_net)
 mscpd_set_warnings(mscpd_nisca)
 mscpd_set_sanitizers(mscpd_nisca)
 
+add_library(mscpd_cluster STATIC src/cluster/join.c)
+target_include_directories(mscpd_cluster PUBLIC include)
+target_link_libraries(mscpd_cluster PUBLIC mscpd_wire)
+mscpd_set_warnings(mscpd_cluster)
+mscpd_set_sanitizers(mscpd_cluster)
+
 add_library(mscpd_dlm STATIC src/dlm/resource.c)
 target_include_directories(mscpd_dlm PUBLIC include)
 mscpd_set_warnings(mscpd_dlm)
@@ -245,6 +251,12 @@ install(FILES README.md LICENSE NOTICE docs/ARCHITECTURE.md docs/CONFIGURATION.m
   DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
 if(BUILD_TESTING)
+  add_executable(mscpd-cluster-join-tests tests/unit/test_join.c)
+  target_link_libraries(mscpd-cluster-join-tests PRIVATE mscpd_cluster)
+  mscpd_set_warnings(mscpd-cluster-join-tests)
+  mscpd_set_sanitizers(mscpd-cluster-join-tests)
+  add_test(NAME cluster-join COMMAND mscpd-cluster-join-tests)
+
   add_executable(mscpd-cluster-wire-tests tests/unit/test_cluster_wire.c)
   target_link_libraries(mscpd-cluster-wire-tests PRIVATE mscpd_wire)
   mscpd_set_warnings(mscpd-cluster-wire-tests)

@@ -100,3 +100,11 @@ Membership and recovery require separate evidence. Establish a normal connection
 The finite-duration Ethernet diagnostic accepts `--lookup-process 'VMS$VAXcluster'` with its standard interface, controller identity and peer options. Use a distinct identity on the cluster LAN. The diagnostic opens the remote SCS directory, submits the case-sensitive process name and closes the connection after the reply. Each peer produces a `present` flag and its directory status word. OpenVMS returns `0001` for a registered process and `20a4` for an unknown name. A successful diagnostic exit means every configured peer answered and completed disconnect. The diagnostic publishes no disks or tapes.
 
 This exchange discovers a SYSAP. Cluster membership additionally requires the Connection Manager transaction and recovery steps described above.
+
+## Joining an existing membership
+
+The staging component in `src/cluster/join.c` handles node descriptions, empty cluster vector entries, a phase-one membership proposal and the coordinator's phase-two message. Begin with a zero-initialized object for the current coordinator connection and an acquired transaction. Each described node must match an independently established system ID and software incarnation. Store the full CSID for each occupied slot. Empty-slot sequence numbers preserve the distinction between successive holders of a CSID index.
+
+For a new member, the proposed membership bitmap must agree with the described systems, including the coordinator and the local node. A phase-one proposal prepares the view. Phase two moves it into recovery. The component currently covers joins without a voting quorum disk. Quorum decisions, coordination-lock arbitration, recovery steps and permission to grant distributed locks belong to the subsequent member runtime.
+
+Tests on Linux and NetBSD replayed a mixed VAX/Alpha membership change. They matched the identities against independently observed PPD starts, processed the repeated description of the joining node and all 255 transmitted empty-slot descriptions, and found the same two CSIDs as OpenVMS. This was replay of an OpenVMS membership change. Both Unix platforms also performed live directory queries on both OpenVMS platforms.
