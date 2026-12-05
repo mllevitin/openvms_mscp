@@ -3188,6 +3188,53 @@ static void test_multiunit_runtime_initialization(void)
     CHECK(unlink(second_path) == 0);
 }
 
+static void test_advertised_identity(void)
+{
+    struct active_runtime runtime;
+    struct mscpd_wire_error error;
+    struct mscpd_nisca_envelope envelope = {0};
+    struct mscpd_nisca_cc15 cc = {0};
+    struct mscpd_nisca_tr15 tr = {0};
+    struct mscpd_ppc_view ppc = {0};
+    struct mscpd_ppd_start start = {0};
+    uint8_t frame[ACTIVE_FRAME_BYTES];
+    size_t size;
+    initialise_runtime(&runtime);
+    for (size_t n = 0; n < runtime.peer_count; ++n) {
+        open_nisca(&runtime.peers[n], 10U);
+    }
+    memcpy(runtime.options.unix_release, "10.1", 4U);
+    for (unsigned int mode = 0; mode < 2; ++mode) {
+        runtime.options.unix_node = mode != 0U;
+        for (size_t n = 0; n < runtime.peer_count; ++n) {
+            struct active_peer *peer = &runtime.peers[n];
+            CHECK(build_cc_frame(peer, MSCPD_CC_HELLO, true, frame, &size));
+            CHECK(mscpd_nisca_decode_envelope((struct mscpd_span){frame, size}, &envelope, &error) == MSCPD_WIRE_OK);
+            CHECK(mscpd_nisca_decode_cc15(envelope.body, &cc, &error) == MSCPD_WIRE_OK);
+            CHECK(cc.node_hardware_type == (mode ? 4U : 16U));
+            captured_count = 0;
+            CHECK(send_ppd(peer, n == 0 ? MSCPD_PPD_START : MSCPD_PPD_STACK));
+            CHECK(captured_count == 1U);
+            if (captured_count != 1U) {
+                continue;
+            }
+            CHECK(mscpd_nisca_decode_envelope((struct mscpd_span){captured[0].bytes, captured[0].size},
+                &envelope, &error) == MSCPD_WIRE_OK);
+            CHECK(mscpd_nisca_decode_tr15(envelope.body, &tr, &error) == MSCPD_WIRE_OK);
+            CHECK(mscpd_ppc_decode(tr.ppc, &ppc, &error) == MSCPD_WIRE_OK);
+            CHECK(mscpd_ppd_decode_start(ppc.payload, &start, &error) == MSCPD_WIRE_OK);
+            CHECK(start.software_incarnation != 0U && start.software_incarnation == runtime.ppd_incarnation);
+            CHECK(memcmp(start.hardware_type, mode ? "X64 " : "HS50", 4) == 0);
+            CHECK(memcmp(start.software_type, mode ? ACTIVE_UNIX_SOFTWARE : "HSC ", 4) == 0);
+            CHECK(memcmp(start.software_version, mode ? "10.1" : "V1.0", 4) == 0);
+        }
+    }
+    captured_count = 0;
+    mscpd_mscp_target_destroy(runtime.mscp);
+    destroy_transfer_runtime(&runtime);
+    destroy_peer_protocols(&runtime);
+}
+
 int main(void)
 {
     test_cluster_password_file();
@@ -3195,6 +3242,7 @@ int main(void)
     test_service_options();
     test_runtime_file_preflight();
     test_multiunit_runtime_initialization();
+    test_advertised_identity();
     test_dynamic_peer_discovery();
     test_tmscp_only_accepts_scs_sequence();
     test_shared_transfer_capacity();

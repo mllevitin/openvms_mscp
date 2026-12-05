@@ -34,6 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -50,6 +51,7 @@
 #define ACTIVE_CC_PORT_FCN UINT32_C(0x83ff0180)
 #define ACTIVE_CC_STA_INFO UINT32_C(0x00000400)
 #define ACTIVE_CC_NODE_HW_CMDNAS 16U
+#define ACTIVE_CC_NODE_HW_X86_64 4U
 #define ACTIVE_TR_DATA_EXT UINT8_C(0x41)
 #define ACTIVE_TR_ACK_EXT UINT8_C(0x48)
 #define ACTIVE_TR_SEQUENCE_EXT UINT8_C(0x4b)
@@ -105,6 +107,8 @@ struct active_options {
     bool run_forever;
     bool scs_probe;
     const char *lookup_process;
+    bool unix_node;
+    char unix_release[4];
     bool tmscp_probe;
     bool tmscp_enabled;
     bool tmscp_writable;
@@ -227,7 +231,6 @@ struct active_peer {
     bool ppd_stack_received;
     bool ppd_ack_received;
     bool ppd_opened;
-    uint64_t ppd_incarnation;
     uint64_t sent_cc;
     uint64_t sent_tr;
     uint64_t application_packets_ignored;
@@ -268,6 +271,7 @@ struct active_runtime {
     struct mscpd_mscp_target *mscp;
     struct mscpd_tmscp_target *tmscp;
     struct active_options options;
+    uint64_t ppd_incarnation;
     uint8_t authorization[8];
     uint64_t now_ms;
     bool failed;
@@ -308,6 +312,12 @@ static bool send_transfer_ppc(
 );
 
 static time_t active_start_seconds;
+
+#if defined(__NetBSD__)
+#define ACTIVE_UNIX_SOFTWARE "NBSD"
+#else
+#define ACTIVE_UNIX_SOFTWARE "LNUX"
+#endif
 
 /* The controller identity mscpd announces in PPD START; VMS shows it in
  * SHOW CLUSTER, and the console's SHOW SYSTEM repeats it. */
@@ -841,7 +851,7 @@ static void usage(const char *program)
         "--read-only-optical-unit N:/ABS/DEVICE | "
         "--writable-block-unit N:/ABS/DEVICE) [...]) "
         "--allocation-class N] "
-        "--controller-profile cmdnas-hsc "
+        "(--controller-profile cmdnas-hsc | --node-profile unix-x86-64) "
         "--active-confirmed "
         "[--validate-config-only | --preflight-config "
         "[--preflight-wait-ms N]]\n",
@@ -1378,10 +1388,27 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
             result->allocation_class = (uint8_t)value;
         } else if (strcmp(argv[index], "--controller-profile") == 0
             && index + 1 < argc) {
-            profile = strcmp(argv[++index], "cmdnas-hsc") == 0;
-            if (!profile) {
+            if (profile || strcmp(argv[++index], "cmdnas-hsc") != 0) {
                 return false;
             }
+            profile = true;
+        } else if (strcmp(argv[index], "--node-profile") == 0 && index + 1 < argc) {
+#if defined(__x86_64__) && (defined(__linux__) || defined(__NetBSD__))
+            if (profile || strcmp(argv[++index], "unix-x86-64") != 0) {
+                return false;
+            }
+            struct utsname host;
+            if (uname(&host) != 0) {
+                return false;
+            }
+            memset(result->unix_release, ' ', sizeof(result->unix_release));
+            memcpy(result->unix_release, host.release,
+                strnlen(host.release, sizeof(result->unix_release)));
+            result->unix_node = true;
+            profile = true;
+#else
+            return false;
+#endif
         } else if (strcmp(argv[index], "--active-confirmed") == 0) {
             if (result->active_confirmed) {
                 return false;
@@ -1413,6 +1440,8 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
         result->maximum_peers = result->remote_count;
     }
     return profile
+        && (!result->unix_node || (result->lookup_process != NULL && !result->run_forever
+            && !result->tmscp_enabled && !result->console_enabled))
         && (discover_peers != remote_mac)
         && (remote2_mac == remote2_system)
         && (remote2_system == remote2_scs_system)
@@ -1809,7 +1838,8 @@ static bool build_cc_frame(
     counted_text(cc.device_name, sizeof(cc.device_name), runtime->options.interface_name);
     memcpy(cc.lan_address, runtime->options.local_ethernet, sizeof(cc.lan_address));
     cc.device_type = 0U;
-    cc.node_hardware_type = ACTIVE_CC_NODE_HW_CMDNAS;
+    cc.node_hardware_type = runtime->options.unix_node
+        ? ACTIVE_CC_NODE_HW_X86_64 : ACTIVE_CC_NODE_HW_CMDNAS;
     cc.load_class = 100U;
 
     if (mscpd_nisca_encode_prefix(&envelope, MSCPD_NISCA_CC15_SIZE,
@@ -1987,10 +2017,11 @@ static bool send_ppd(struct active_peer *active_peer, uint16_t type)
         value.protocol = 1U;
         value.max_datagram = ACTIVE_PPD_MAX_DATAGRAM;
         value.max_message = ACTIVE_PPD_MAX_MESSAGE;
-        memcpy(value.software_type, "HSC ", 4U);
-        memcpy(value.software_version, controller_software_version, 4U);
-        value.software_incarnation = active_peer->ppd_incarnation;
-        memcpy(value.hardware_type, controller_hardware_type, 4U);
+        memcpy(value.software_type, runtime->options.unix_node ? ACTIVE_UNIX_SOFTWARE : "HSC ", 4U);
+        memcpy(value.software_version, runtime->options.unix_node
+            ? runtime->options.unix_release : controller_software_version, 4U);
+        value.software_incarnation = runtime->ppd_incarnation;
+        memcpy(value.hardware_type, runtime->options.unix_node ? "X64 " : controller_hardware_type, 4U);
         memset(value.hardware_version, ' ', sizeof(value.hardware_version));
         memset(value.node_name, ' ', sizeof(value.node_name));
         memcpy(value.node_name, runtime->options.node_name,
@@ -3571,9 +3602,10 @@ static void update_ppd_open(struct active_peer *active_peer)
         }
         active_peer->ppd_opened = true;
         (void)printf("time_ms=%" PRIu64
-            " layer=ppd peer=%zu action=path_open role=HSC"
-            " hwtype=HS50 swtype=HSC\n",
-            runtime->now_ms, active_peer->index);
+            " layer=ppd peer=%zu action=path_open role=%s hwtype=%s swtype=%s\n",
+            runtime->now_ms, active_peer->index, runtime->options.unix_node ? "Unix" : "HSC",
+            runtime->options.unix_node ? "X64" : controller_hardware_type,
+            runtime->options.unix_node ? ACTIVE_UNIX_SOFTWARE : "HSC");
         if ((runtime->options.scs_probe || runtime->options.mscp_enabled
                 || runtime->options.tmscp_enabled)
             && mscpd_scs_session_channel_open(active_peer->scs,
@@ -4529,13 +4561,14 @@ static bool initialise_transport(
     active_peer->transport_config.retransmit_initial_ms = 2000U;
     active_peer->transport_config.retransmit_maximum_ms = 3000U;
     active_peer->transport_config.maximum_frame_bytes = ACTIVE_FRAME_BYTES;
-    active_peer->ppd_incarnation = (uint64_t)random[0]
-        | (uint64_t)random[1] << 8U | (uint64_t)random[2] << 16U
-        | (uint64_t)random[3] << 24U | (uint64_t)random[4] << 32U
-        | (uint64_t)random[5] << 40U | (uint64_t)random[6] << 48U
-        | (uint64_t)random[7] << 56U;
-    if (active_peer->ppd_incarnation == 0U) {
-        active_peer->ppd_incarnation = 1U;
+    /* All paths advertise the same SCS system incarnation, including paths
+     * created by a later discovery or reconnect. */
+    if (runtime->ppd_incarnation == 0U) {
+        (void)mscpd_wire_read_le64((struct mscpd_span){random, sizeof(random)},
+            0U, &runtime->ppd_incarnation);
+        if (runtime->ppd_incarnation == 0U) {
+            runtime->ppd_incarnation = 1U;
+        }
     }
     memset(random, 0, sizeof(random));
     if (!mscpd_nisca_config_valid(&active_peer->transport_config)) {
@@ -5404,10 +5437,11 @@ int main(int argc, char **argv)
     }
     runtime.now_ms = start_ms;
     (void)printf("time_ms=%" PRIu64 " layer=packet mode=active action=start"
-        " profile=cmdnas-hsc node=%s group=%u peer_mode=%s peers=%zu"
+        " profile=%s node=%s group=%u peer_mode=%s peers=%zu"
         " peer_limit=%zu duration_ms=%" PRIu32
         " run_forever=%u\n",
-        start_ms, runtime.options.node_name, (unsigned int)runtime.options.group,
+        start_ms, runtime.options.unix_node ? "unix-x86-64" : "cmdnas-hsc",
+        runtime.options.node_name, (unsigned int)runtime.options.group,
         runtime.options.discover_peers ? "cluster" : "static",
         runtime.peer_count, runtime.peer_limit, runtime.options.duration_ms,
         runtime.options.run_forever ? 1U : 0U);

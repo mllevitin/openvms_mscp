@@ -144,3 +144,12 @@ The caller must complete the local recovery work before calling
 and discard the staged join on channel loss. Receiving messages alone cannot
 declare local work complete or grant quorum. The offline decoder displays READY,
 its reply, and DOSTEP for inspection.
+
+On Linux x86-64 and NetBSD amd64, a directory client can select
+`--node-profile unix-x86-64` together with `--lookup-process NAME`. Use a
+distinct SCS system ID and node name for this client. Its LAN channel advertises
+hardware byte 4. In PPD START and STACK it publishes the local identifiers
+`LNUX` or `NBSD`, hardware string `X64 `, and the first four characters of the
+running kernel release, padded with spaces. All paths to one running process
+advertise the same software incarnation. The directory lookup closes after it
+receives the named process's status.
