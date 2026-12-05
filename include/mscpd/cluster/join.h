@@ -17,6 +17,10 @@ enum mscpd_join_phase {
     MSCPD_JOIN_IDLE, MSCPD_JOIN_COLLECTING, MSCPD_JOIN_PREPARED, MSCPD_JOIN_REBUILD
 };
 
+enum mscpd_join_barrier {
+    MSCPD_JOIN_LOCAL_WORK, MSCPD_JOIN_WAIT_READY_REPLY, MSCPD_JOIN_WAIT_DOSTEP
+};
+
 struct mscpd_cluster_member {
     struct mscpd_cluster_identity identity;
     uint32_t csid;
@@ -36,6 +40,8 @@ struct mscpd_join {
     uint16_t previous_sequence[MSCPD_CLUSTER_SLOTS];
     uint8_t vector_received[MSCPD_CLUSTER_VECTOR_BYTES];
     struct mscpd_cluster_join proposal;
+    enum mscpd_join_barrier barrier;
+    uint32_t released_step, ready_response_id;
 };
 
 /* Share highest_seen across peer connections for the local incarnation.
@@ -50,5 +56,16 @@ enum mscpd_wire_status mscpd_join_description(struct mscpd_join *join,
     struct mscpd_span message, const struct mscpd_cluster_identity *endpoint);
 enum mscpd_wire_status mscpd_join_prepare(struct mscpd_join *join, struct mscpd_span message);
 enum mscpd_wire_status mscpd_join_phase_two(struct mscpd_join *join, struct mscpd_span message);
+
+/* Call only after the local recovery work for this transaction and step has
+ * completed, with space reserved for sending. The caller allocates a fresh
+ * response ID for each request, including retries after a negative reply.
+ * On loss of the SCS connection discard the entire staging object. */
+enum mscpd_wire_status mscpd_join_ready(struct mscpd_join *join, uint32_t transaction,
+    uint32_t step, uint16_t sequence, uint16_t acknowledged, uint32_t response_id,
+    struct mscpd_mut_span output);
+/* Deliver only messages from the committed coordinator on the same SCS link.
+ * A READY reply acknowledges the request. Only DOSTEP releases the barrier. */
+enum mscpd_wire_status mscpd_join_receive_step(struct mscpd_join *join, struct mscpd_span input);
 
 #endif

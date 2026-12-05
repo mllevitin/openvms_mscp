@@ -57,6 +57,74 @@ static int test_initial_connect(void)
     return 0;
 }
 
+static int test_barriers(struct mscpd_join *view)
+{
+    uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE + 2U];
+    uint8_t *p = bytes + 1U;
+    struct mscpd_mut_span out = {p, MSCPD_CLUSTER_P27_MESSAGE_SIZE};
+    struct mscpd_span msg = {p, out.size};
+    const uint32_t tx = view->transaction;
+    const uint32_t id = UINT32_C(0x76543210);
+    struct mscpd_cluster_step event;
+    memset(bytes, 0xbe, sizeof(bytes));
+    CHECK(mscpd_join_ready(view, tx + 1U, 1U, 4U, 3U, id, out) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_join_ready(view, tx, 2U, 4U, 3U, id, out) == MSCPD_WIRE_INVALID);
+    for (size_t n = 0U; n < out.size; ++n) {
+        CHECK(mscpd_join_ready(view, tx, 1U, 4U, 3U, id,
+            (struct mscpd_mut_span){p, n}) == MSCPD_WIRE_NO_SPACE);
+        CHECK(p[n] == 0xbeU && view->barrier == MSCPD_JOIN_LOCAL_WORK);
+    }
+    CHECK(mscpd_join_ready(view, tx, 1U, 4U, 3U, id, out) == MSCPD_WIRE_OK);
+    CHECK(bytes[0] == 0xbeU && bytes[sizeof(bytes) - 1U] == 0xbeU);
+    CHECK(p[10] == 0U && p[11] == 0U);
+    for (size_t n = 20U; n < out.size; ++n) {
+        CHECK(p[n] == 0U);
+    }
+    CHECK(mscpd_join_ready(view, tx, 1U, 4U, 3U, id, out) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_cluster_decode_step(msg, &event) == MSCPD_WIRE_OK);
+    CHECK(event.kind == MSCPD_CLUSTER_READY && event.transaction == tx && event.step == 1U
+        && event.header.response_id == id && event.header.sequence == 4U && event.header.acknowledged == 3U);
+    CHECK(mscpd_join_receive_step(view, msg) == MSCPD_WIRE_UNSUPPORTED);
+    p[9] = 12U;
+    CHECK(mscpd_join_receive_step(view, msg) == MSCPD_WIRE_INVALID);
+    p[8] = 0x81U;
+    CHECK(mscpd_join_receive_step(view, msg) == MSCPD_WIRE_UNSUPPORTED);
+    p[9] = 11U;
+    for (size_t n = 0U; n < 19U; ++n) {
+        CHECK(mscpd_join_receive_step(view, (struct mscpd_span){p, n}) == MSCPD_WIRE_TRUNCATED);
+    }
+    p[18] = 2U;
+    CHECK(mscpd_join_receive_step(view, msg) == MSCPD_WIRE_INVALID);
+    p[18] = 1U; ++p[12];
+    CHECK(mscpd_join_receive_step(view, msg) == MSCPD_WIRE_INVALID);
+    p[18] = 0U;
+    CHECK(mscpd_join_receive_step(view, msg) == MSCPD_WIRE_OK);
+    CHECK(view->barrier == MSCPD_JOIN_LOCAL_WORK && view->released_step == 0U);
+    CHECK(mscpd_join_ready(view, tx, 1U, 5U, 4U, id + 1U, out) == MSCPD_WIRE_OK);
+    p[8] = 0x81U; p[18] = 1U; --p[4];
+    CHECK(mscpd_join_receive_step(view, msg) == MSCPD_WIRE_INVALID);
+    ++p[4];
+    CHECK(mscpd_join_receive_step(view, msg) == MSCPD_WIRE_OK);
+    CHECK(view->barrier == MSCPD_JOIN_WAIT_DOSTEP && view->released_step == 0U);
+    CHECK(mscpd_join_receive_step(view, msg) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_join_ready(view, tx, 2U, 6U, 5U, id + 2U, out) == MSCPD_WIRE_INVALID);
+    p[8] = 1U; p[9] = 12U; p[18] = 0U;
+    for (size_t n = 0U; n < 20U; ++n) {
+        CHECK(mscpd_join_receive_step(view, (struct mscpd_span){p, n}) == MSCPD_WIRE_TRUNCATED);
+    }
+    ++p[12];
+    CHECK(mscpd_join_receive_step(view, msg) == MSCPD_WIRE_INVALID);
+    --p[12]; p[16] = 2U;
+    CHECK(mscpd_join_receive_step(view, msg) == MSCPD_WIRE_INVALID);
+    p[16] = 1U;
+    CHECK(mscpd_join_receive_step(view, msg) == MSCPD_WIRE_OK);
+    CHECK(mscpd_join_receive_step(view, msg) == MSCPD_WIRE_INVALID);
+    CHECK(view->released_step == 1U && view->barrier == MSCPD_JOIN_LOCAL_WORK);
+    CHECK(mscpd_join_ready(view, tx, 1U, 6U, 5U, id + 2U, out) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_join_ready(view, tx, 2U, 6U, 5U, id + 2U, out) == MSCPD_WIRE_OK);
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_initial_connect() == 0);
@@ -144,6 +212,7 @@ int main(void)
     p[12] = 9U;
     CHECK(mscpd_join_phase_two(&view, msg) == MSCPD_WIRE_OK);
     CHECK(view.phase == MSCPD_JOIN_REBUILD);
-    puts("Cluster join staging tests passed");
+    CHECK(test_barriers(&view) == 0);
+    puts("Cluster join staging and recovery barrier tests passed");
     return 0;
 }

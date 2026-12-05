@@ -208,3 +208,56 @@ enum mscpd_wire_status mscpd_join_phase_two(struct mscpd_join *join, struct mscp
     join->phase = MSCPD_JOIN_REBUILD;
     return MSCPD_WIRE_OK;
 }
+
+enum mscpd_wire_status mscpd_join_ready(struct mscpd_join *join, uint32_t transaction,
+    uint32_t step, uint16_t sequence, uint16_t acknowledged, uint32_t response_id,
+    struct mscpd_mut_span output)
+{
+    if (join == NULL || join->phase != MSCPD_JOIN_REBUILD || join->transaction != transaction
+        || join->barrier != MSCPD_JOIN_LOCAL_WORK || join->released_step == UINT32_MAX
+        || step != join->released_step + 1U) {
+        return MSCPD_WIRE_INVALID;
+    }
+    enum mscpd_wire_status status = mscpd_cluster_encode_ready(transaction, step,
+        sequence, acknowledged, response_id, output);
+    if (status == MSCPD_WIRE_OK) {
+        join->ready_response_id = response_id;
+        join->barrier = MSCPD_JOIN_WAIT_READY_REPLY;
+    }
+    return status;
+}
+
+enum mscpd_wire_status mscpd_join_receive_step(struct mscpd_join *join, struct mscpd_span input)
+{
+    struct mscpd_cluster_step event;
+    if (join == NULL || join->phase != MSCPD_JOIN_REBUILD) {
+        return MSCPD_WIRE_INVALID;
+    }
+    enum mscpd_wire_status status = mscpd_cluster_decode_step(input, &event);
+    if (status != MSCPD_WIRE_OK) {
+        return status;
+    }
+    if (event.kind == MSCPD_CLUSTER_READY_REPLY) {
+        if (join->barrier != MSCPD_JOIN_WAIT_READY_REPLY
+            || event.header.response_id != join->ready_response_id) {
+            return MSCPD_WIRE_INVALID;
+        }
+        /* A coordinator can decline while it is still on another transition.
+         * Its reply describes its own state. Correlate the negative result
+         * by the outstanding request ID on this connection. */
+        if (event.accepted && event.transaction != join->transaction) {
+            return MSCPD_WIRE_INVALID;
+        }
+        join->barrier = event.accepted ? MSCPD_JOIN_WAIT_DOSTEP : MSCPD_JOIN_LOCAL_WORK;
+    } else if (event.kind == MSCPD_CLUSTER_DOSTEP) {
+        if (join->barrier != MSCPD_JOIN_WAIT_DOSTEP || event.transaction != join->transaction
+            || event.step != join->released_step + 1U) {
+            return MSCPD_WIRE_INVALID;
+        }
+        join->released_step = event.step;
+        join->barrier = MSCPD_JOIN_LOCAL_WORK;
+    } else {
+        return MSCPD_WIRE_UNSUPPORTED;
+    }
+    return MSCPD_WIRE_OK;
+}

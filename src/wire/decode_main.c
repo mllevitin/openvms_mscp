@@ -283,6 +283,21 @@ static int print_cluster(struct mscpd_span input)
             join.transaction, join.generation, join.membership_sequence,
             (unsigned int)join.quorum, (unsigned int)join.expected_votes);
     }
+    if (header.facility == 1U && (header.function == 11U || header.function == 12U)) {
+        struct mscpd_cluster_step event;
+        status = mscpd_cluster_decode_step(input, &event);
+        if (status != MSCPD_WIRE_OK) {
+            (void)fprintf(stderr, "cluster recovery step: %s\n", mscpd_wire_status_name(status));
+            return 2;
+        }
+        if (event.kind == MSCPD_CLUSTER_READY_REPLY) {
+            (void)printf("READY reply transaction=%" PRIu32 " accepted=%u\n",
+                event.transaction, event.accepted ? 1U : 0U);
+        } else {
+            (void)printf("%s transaction=%" PRIu32 " step=%" PRIu32 "\n",
+                event.kind == MSCPD_CLUSTER_READY ? "READY" : "DOSTEP", event.transaction, event.step);
+        }
+    }
     if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && !header.response
         && header.function == MSCPD_DLM_NEW_LOCK) {
         struct mscpd_dlm_new_lock lock;

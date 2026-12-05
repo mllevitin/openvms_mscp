@@ -8,6 +8,25 @@
 
 #define MSCPD_CLUSTER_CONNECT_SIZE 16U
 #define MSCPD_CLUSTER_VECTOR_BYTES 32U
+#define MSCPD_CLUSTER_P27_MESSAGE_SIZE 132U
+
+enum mscpd_cluster_step_kind {
+    MSCPD_CLUSTER_READY, MSCPD_CLUSTER_READY_REPLY, MSCPD_CLUSTER_DOSTEP
+};
+
+struct mscpd_cluster_step {
+    struct mscpd_cluster_header header;
+    enum mscpd_cluster_step_kind kind;
+    uint32_t transaction;
+    uint32_t step;  /* READY and DOSTEP only */
+    bool accepted;  /* READY reply only */
+};
+
+enum mscpd_wire_status mscpd_cluster_decode_step(
+    struct mscpd_span input, struct mscpd_cluster_step *result);
+/* Write the full P27 message, including its cluster sequence and acknowledgment. */
+enum mscpd_wire_status mscpd_cluster_encode_ready(uint32_t transaction, uint32_t step,
+    uint16_t sequence, uint16_t acknowledged, uint32_t response_id, struct mscpd_mut_span output);
 
 /* The two SCS endpoints each advertise their own version and connection data. */
 struct mscpd_cluster_connect {

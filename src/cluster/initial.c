@@ -7,7 +7,6 @@
 
 /* A nonfatal SYSAP refusal lets the other endpoint finish its own attempt. */
 #define CLUSTER_PROTOCOL_REFUSAL UINT16_C(0x8004)
-#define CLUSTER_P27_MESSAGE_BYTES 132U
 #define CLUSTER_INITIAL_CONNECT 1U
 #define CLUSTER_P27 27U
 #define CLUSTER_P30 30U
@@ -19,8 +18,8 @@ static bool valid_endpoints(const struct mscpd_cluster_initial *link)
         && memcmp(link->local_system, zero, sizeof(zero)) != 0
         && memcmp(link->remote_system, zero, sizeof(zero)) != 0
         && memcmp(link->local_system, link->remote_system, sizeof(zero)) != 0
-        && link->local_max_message >= CLUSTER_P27_MESSAGE_BYTES
-        && link->remote_max_message >= CLUSTER_P27_MESSAGE_BYTES
+        && link->local_max_message >= MSCPD_CLUSTER_P27_MESSAGE_SIZE
+        && link->remote_max_message >= MSCPD_CLUSTER_P27_MESSAGE_SIZE
         && link->local.kind == CLUSTER_INITIAL_CONNECT
         && link->local.version == CLUSTER_P27;
 }

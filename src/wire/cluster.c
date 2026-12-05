@@ -96,3 +96,64 @@ enum mscpd_wire_status mscpd_cluster_decode_join(
     *result = j;
     return MSCPD_WIRE_OK;
 }
+
+#define CNX_FACILITY 1U
+#define CNX_READY 11U
+#define CNX_DOSTEP 12U
+
+enum mscpd_wire_status mscpd_cluster_decode_step(
+    struct mscpd_span input, struct mscpd_cluster_step *result)
+{
+    struct mscpd_cluster_step event = {0};
+    if (result == NULL) {
+        return MSCPD_WIRE_INVALID;
+    }
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(input, &event.header);
+    if (status != MSCPD_WIRE_OK) {
+        return status;
+    }
+    if (event.header.facility != CNX_FACILITY
+        || (event.header.function != CNX_READY && event.header.function != CNX_DOSTEP)
+        || (event.header.function == CNX_DOSTEP && event.header.response)) {
+        return MSCPD_WIRE_UNSUPPORTED;
+    }
+    if (input.size < (event.header.response ? 19U : 20U)) {
+        return MSCPD_WIRE_TRUNCATED;
+    }
+    (void)mscpd_wire_read_le32(input, 12U, &event.transaction);
+    if (event.header.response) {
+        event.kind = MSCPD_CLUSTER_READY_REPLY;
+        if (input.data[18] > 1U) {
+            return MSCPD_WIRE_INVALID;
+        }
+        event.accepted = input.data[18] == 1U;
+    } else {
+        event.kind = event.header.function == CNX_READY ? MSCPD_CLUSTER_READY : MSCPD_CLUSTER_DOSTEP;
+        (void)mscpd_wire_read_le32(input, 16U, &event.step);
+        if (event.step == 0U) {
+            return MSCPD_WIRE_INVALID;
+        }
+    }
+    *result = event;
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_cluster_encode_ready(uint32_t transaction, uint32_t step,
+    uint16_t sequence, uint16_t acknowledged, uint32_t response_id, struct mscpd_mut_span output)
+{
+    if (step == 0U || (output.data == NULL && output.size != 0U)) {
+        return MSCPD_WIRE_INVALID;
+    }
+    if (output.size < MSCPD_CLUSTER_P27_MESSAGE_SIZE) {
+        return MSCPD_WIRE_NO_SPACE;
+    }
+    memset(output.data, 0, MSCPD_CLUSTER_P27_MESSAGE_SIZE);
+    (void)mscpd_wire_write_le16(output, 0U, sequence);
+    (void)mscpd_wire_write_le16(output, 2U, acknowledged);
+    (void)mscpd_wire_write_le32(output, 4U, response_id);
+    output.data[8] = CNX_FACILITY;
+    output.data[9] = CNX_READY;
+    (void)mscpd_wire_write_le32(output, 12U, transaction);
+    (void)mscpd_wire_write_le32(output, 16U, step);
+    return MSCPD_WIRE_OK;
+}

@@ -128,3 +128,19 @@ The `departure` mode of `DLM_PAIR` runs on two OpenVMS members. It requires a di
 5. Require `REMASTERED` and successful exit. The survivor must have become resource master, upgraded its original PR to EX with the same lock ID and read the original 16 bytes with normal completion. The cluster can assign different masters in other topologies. Record an unexpected master or completion as a separate outcome.
 
 This exercises an orderly departure with a surviving protected reader. Losing the last writer or abruptly losing a node with writes outstanding are separate cases.
+
+## Synchronization after a join
+
+After phase two of a join, the joining member completes its local recovery work
+up to the next synchronization point. It sends READY with the transaction ID
+and the one-based synchronization step. The coordinator acknowledges that
+request by its response ID. The joining member can advance only when the
+coordinator also sends DOSTEP for the same transaction and step. A negative
+READY reply allows another request for the same step with a fresh response ID.
+
+The join library tracks the last released step for one coordinator connection.
+The caller must complete the local recovery work before calling
+`mscpd_join_ready`, reserve transport capacity for the resulting P27 message,
+and discard the staged join on channel loss. Receiving messages alone cannot
+declare local work complete or grant quorum. The offline decoder displays READY,
+its reply, and DOSTEP for inspection.
