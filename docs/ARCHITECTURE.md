@@ -61,6 +61,26 @@ retries the entire write once, including both host transfers. A second
 mismatch returns Compare Error for that command. An ordinary write completes
 after durable storage, with a single host transfer.
 
+For each failed verification attempt on a compare READ or WRITE, a client can
+receive an MSCP Compare Error event as an SCS application datagram. STCON
+flags select events independently on each disk connection. CF.THIS (0x10)
+selects the client's own commands, and CF.OTH (0x20) selects commands from
+other clients. Both are initially clear. Datagrams consume no sequential
+message credits. The first failed attempt sets Operation Continuing while a
+retry is pending. A second mismatch ends the retry sequence.
+
+Each event has one 16-bit sequence number across recipients. The first
+datagram sent to each peer after controller startup carries Sequence Number
+Reset. Reconnecting the disk service preserves the event sequence. The
+issuing client's END carries EF.LOG and the number of its last generated
+datagram when it subscribed. An observer receives a zero command reference.
+
+The Disk Transfer Errors record reports the first differing block. Its
+header code has 28 bits for the LBN. For a larger LBN, mscpd reports its
+verification failure in the Controller Errors format. In that format,
+mscpd puts the unit number at byte 22 and the full LBN at byte 24 of the
+record, both little-endian, in the controller-dependent data.
+
 The client grants SCS credits for traffic in the reply direction. When a
 client runs out of reply credits or the transport transmit cache fills,
 the event loop holds disk output for that connection. A new credit grant

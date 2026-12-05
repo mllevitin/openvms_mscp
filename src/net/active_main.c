@@ -252,6 +252,8 @@ struct active_peer {
     bool service_discovery_recovery_used;
     struct mscpd_scs_handle current_mscp_connection;
     bool current_mscp_connection_valid;
+    /* Per SCS identity, across disk reconnects for this controller incarnation. */
+    bool sent_mscp_error_log;
     struct mscpd_scs_handle current_tmscp_connection;
     bool current_tmscp_connection_valid;
     bool channel_close_requested;
@@ -2603,6 +2605,42 @@ static bool submit_write_group(struct active_runtime *runtime, const struct mscp
         == MSCPD_STORAGE_WORKER_OK;
 }
 
+static void send_mscp_error_log(struct active_peer *peer, struct mscpd_scs_handle connection,
+    const struct mscpd_mscp_compare_log *log)
+{
+    uint8_t packet[1U + MSCPD_SCS_HEADER_SIZE + MSCPD_MSCP_TARGET_MESSAGE_MAX];
+    struct mscpd_scs_connection_info info;
+    struct mscpd_scs_message scs = {0};
+    struct mscpd_wire_error error;
+
+    struct mscpd_mut_span body = {packet + 1U + MSCPD_SCS_HEADER_SIZE, MSCPD_MSCP_TARGET_MESSAGE_MAX};
+    size_t size;
+    if (mscpd_mscp_encode_compare_log(log, !peer->sent_mscp_error_log, body, &size, &error) != MSCPD_WIRE_OK
+        || !mscpd_scs_session_connection_info(peer->scs, connection, &info)
+        || info.state != MSCPD_SCS_CONNECTION_OPEN || info.service != MSCPD_SCS_SERVICE_MSCP_DISK) {
+        peer->runtime->failed = true;
+        return;
+    }
+    scs.type = MSCPD_SCS_APPL_DG;
+    scs.ppd_type = MSCPD_PPD_SCS_DG;
+    scs.length = (uint16_t)(MSCPD_SCS_HEADER_SIZE - 2U + size);
+    scs.source_connection = info.local_connection;
+    scs.destination_connection = info.remote_connection;
+    packet[0] = MSCPD_PPC_SNT_DG;
+    if (mscpd_scs_encode_message(&scs, (struct mscpd_span){body.data, size},
+            (struct mscpd_mut_span){packet + 1U, sizeof(packet) - 1U}, &error) != MSCPD_WIRE_OK) {
+        peer->runtime->failed = true;
+        return;
+    }
+    /* Datagram delivery is best effort and uses no sequential credits. */
+    if (send_tr(peer, (struct mscpd_span){packet, 1U + MSCPD_SCS_HEADER_SIZE + size},
+            ACTIVE_TR_DATA_EXT, 0U, 0U, 0U, FRAME_LABEL("MSCP_ERROR_LOG"))) {
+        peer->sent_mscp_error_log = true;
+    } else {
+        (void)fprintf(stderr, "MSCP error-log datagram send failed for peer %zu\n", peer->index);
+    }
+}
+
 static void execute_mscp_action(
     void *context,
     const struct mscpd_mscp_action *action
@@ -2627,6 +2665,13 @@ static void execute_mscp_action(
         (unsigned int)action->type,
         action->request.slot, action->request.generation, action->byte_count);
     switch (action->type) {
+    case MSCPD_MSCP_ACTION_SEND_ERROR_LOG:
+        if (active_peer == NULL || !connection_valid) {
+            runtime->failed = true;
+        } else {
+            send_mscp_error_log(active_peer, connection, &action->compare_log);
+        }
+        return;
     case MSCPD_MSCP_ACTION_SEND_END:
     case MSCPD_MSCP_ACTION_TERMINATE:
         if (active_peer == NULL || !connection_valid

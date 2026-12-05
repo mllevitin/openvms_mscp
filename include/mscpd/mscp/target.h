@@ -7,7 +7,7 @@
 
 #include "mscpd/storage/backend.h"
 #include "mscpd/mscp/unit_access.h"
-#include "mscpd/wire/base.h"
+#include "mscpd/wire/mscp.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -52,7 +52,8 @@ enum mscpd_mscp_action_type {
     /* Re-fetch host memory after READ delivery or durable WRITE. */
     MSCPD_MSCP_ACTION_COMPARE_TRANSFER,
     /* Compare a fresh unit read with the newly received host data. */
-    MSCPD_MSCP_ACTION_COMPARE_STORAGE
+    MSCPD_MSCP_ACTION_COMPARE_STORAGE,
+    MSCPD_MSCP_ACTION_SEND_ERROR_LOG
 };
 
 struct mscpd_mscp_request_handle {
@@ -99,6 +100,7 @@ struct mscpd_mscp_action {
     size_t group_count;
     size_t message_size;
     union {
+        struct mscpd_mscp_compare_log compare_log;
         struct mscpd_mscp_request_handle group[MSCPD_MSCP_TARGET_MAX_COMMANDS];
         uint8_t message[MSCPD_MSCP_TARGET_MESSAGE_MAX];
     };

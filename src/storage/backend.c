@@ -334,7 +334,11 @@ struct mscpd_storage_result mscpd_storage_compare(
             return result;
         }
         if (memcmp(check, buffer + done, count) != 0) {
-            return mscpd_storage_make_result(MSCPD_STORAGE_COMPARE_FAILED, done, 0);
+            uint32_t first = 0U;
+            while (check[first] == buffer[done + first]) {
+                ++first;
+            }
+            return mscpd_storage_make_result(MSCPD_STORAGE_COMPARE_FAILED, done + first, 0);
         }
         done += count;
     }

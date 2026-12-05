@@ -11,6 +11,33 @@
 #define MSCPD_MSCP_TRANSFER_SIZE 32U
 #define MSCPD_MSCP_MAX_MESSAGE_SIZE 52U
 
+#define MSCPD_MSCP_CF_THIS UINT16_C(0x0010)
+#define MSCPD_MSCP_CF_OTHER UINT16_C(0x0020)
+#define MSCPD_MSCP_EF_ERLOG UINT8_C(0x20)
+#define MSCPD_MSCP_LF_CONT UINT8_C(0x40)
+#define MSCPD_MSCP_LF_SQNRS UINT8_C(0x01)
+
+/* Compare Error datagrams describe a failed verification attempt. */
+struct mscpd_mscp_compare_log {
+    uint32_t command_reference;
+    uint16_t unit;
+    uint16_t sequence;
+    uint64_t controller_id;
+    uint64_t unit_id;
+    uint32_t volume_serial;
+    uint32_t lbn;
+    uint16_t multiunit;
+    uint8_t controller_software;
+    uint8_t controller_hardware;
+    uint8_t unit_software;
+    uint8_t attempt;
+    bool continuing;
+};
+
+enum mscpd_wire_status mscpd_mscp_encode_compare_log(
+    const struct mscpd_mscp_compare_log *log, bool sequence_reset,
+    struct mscpd_mut_span output, size_t *written, struct mscpd_wire_error *error);
+
 struct mscpd_mscp_header {
     uint32_t command_reference;
     uint16_t unit;

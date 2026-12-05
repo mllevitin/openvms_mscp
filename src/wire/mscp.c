@@ -291,6 +291,47 @@ enum mscpd_wire_status mscpd_mscp_encode(
     return fail(MSCPD_WIRE_OK, 0U, error);
 }
 
+enum mscpd_wire_status mscpd_mscp_encode_compare_log(
+    const struct mscpd_mscp_compare_log *log, bool sequence_reset,
+    struct mscpd_mut_span output, size_t *written, struct mscpd_wire_error *error)
+{
+    if (written == NULL || log == NULL || !log->attempt || (output.data == NULL && output.size != 0U)) {
+        return fail(MSCPD_WIRE_INVALID, 0U, error);
+    }
+    bool disk_format = log->lbn <= UINT32_C(0x0fffffff);
+    size_t size = disk_format ? 44U : 28U;
+    if (output.size < size) {
+        return fail(MSCPD_WIRE_NO_SPACE, output.size, error);
+    }
+    memset(output.data, 0, size);
+    (void)mscpd_wire_write_le32(output, 0U, log->command_reference);
+    (void)mscpd_wire_write_le16(output, 6U, log->sequence);
+    output.data[9] = (uint8_t)((log->continuing ? MSCPD_MSCP_LF_CONT : 0U)
+        | (sequence_reset ? MSCPD_MSCP_LF_SQNRS : 0U));
+    (void)mscpd_wire_write_le16(output, 10U, 7U); /* Compare Error, table B-4. */
+    (void)mscpd_wire_write_le64(output, 12U, log->controller_id);
+    output.data[20] = log->controller_software;
+    output.data[21] = log->controller_hardware;
+    if (disk_format) {
+        /* Disk Transfer Errors, section 5.9.5. Header code is a 28-bit LBN. */
+        output.data[8] = 2U;
+        (void)mscpd_wire_write_le16(output, 4U, log->unit);
+        (void)mscpd_wire_write_le16(output, 22U, log->multiunit);
+        (void)mscpd_wire_write_le64(output, 24U, log->unit_id);
+        output.data[32] = log->unit_software;
+        output.data[35] = log->attempt;
+        (void)mscpd_wire_write_le32(output, 36U, log->volume_serial);
+        (void)mscpd_wire_write_le32(output, 40U, log->lbn);
+    } else {
+        /* Controller Errors, section 5.9.3. The controller-dependent tail
+         * identifies the unit and full LBN of its failed verification. */
+        (void)mscpd_wire_write_le16(output, 22U, log->unit);
+        (void)mscpd_wire_write_le32(output, 24U, log->lbn);
+    }
+    *written = size;
+    return fail(MSCPD_WIRE_OK, 0U, error);
+}
+
 const char *mscpd_mscp_opcode_name(uint8_t opcode)
 {
     switch (opcode) {

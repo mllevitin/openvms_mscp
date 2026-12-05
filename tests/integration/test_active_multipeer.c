@@ -446,11 +446,11 @@ static size_t mscp_command(
     return 36U;
 }
 
-static struct mscpd_mscp_message send_mscp_command(
+static struct mscpd_mscp_message send_mscp_command_with_flags(
     struct active_peer *active_peer,
     uint32_t reference,
     uint16_t unit,
-    uint8_t opcode
+    uint8_t opcode, uint16_t flags
 )
 {
     uint8_t command[36];
@@ -465,6 +465,7 @@ static struct mscpd_mscp_message send_mscp_command(
     CHECK(mscpd_scs_session_connection_info(active_peer->scs,
         active_peer->current_mscp_connection, &info));
     size = mscp_command(command, reference, unit, opcode);
+    CHECK(mscpd_wire_write_le16((struct mscpd_mut_span){command, size}, 14U, flags) == MSCPD_WIRE_OK);
     size = encode_application(application, sizeof(application),
         info.local_connection, info.remote_connection, command, size);
     receive_scs(active_peer, application, size);
@@ -472,6 +473,12 @@ static struct mscpd_mscp_message send_mscp_command(
     CHECK(scs.type == MSCPD_SCS_APPL_MSG);
     CHECK(mscpd_mscp_decode(scs.body, &mscp, &error) == MSCPD_WIRE_OK);
     return mscp;
+}
+
+static struct mscpd_mscp_message send_mscp_command(struct active_peer *peer,
+    uint32_t reference, uint16_t unit, uint8_t opcode)
+{
+    return send_mscp_command_with_flags(peer, reference, unit, opcode, 0U);
 }
 
 static size_t make_route_frame(
@@ -1028,7 +1035,7 @@ static bool hold_unit1_write(
 }
 
 enum group_test { SINGLE, MIXED_DISK, GROUP_OK, BUSY_DISK, SYNC_ERROR, WRITE_ERROR, DETACH_DURING_SYNC,
-    DISCONNECT_DURING_SYNC, CONSOLE_BESIDE_DISK, COMPARE_READ, COMPARE_READ_ONLY, CONSOLE_BESIDE_COMPARE };
+    DISCONNECT_DURING_SYNC, CONSOLE_BESIDE_DISK, COMPARE_READ, COMPARE_READ_ONLY, CONSOLE_BESIDE_COMPARE, COMPARE_ERROR_LOG };
 
 struct group_io {
     enum group_test mode;
@@ -1582,10 +1589,14 @@ static int compare_read_case(struct active_runtime *runtime, struct active_peer 
         struct active_read *read;
         size_t first;
 
-        /* The data read from the unit goes to the host with no END. */
-        CHECK(poll(&worker, 1U, 1000) == 1);
-        process_storage_completions(runtime, &runtime->units[1]);
+        /* Draining the failed compare may already have delivered the retry
+         * read. Acknowledge that transfer here, after recording its state. */
         read = unit_read(runtime, 1U);
+        if (read == NULL || !read->transfer_started) {
+            CHECK(poll(&worker, 1U, 1000) == 1);
+            process_storage_completions(runtime, &runtime->units[1]);
+            read = unit_read(runtime, 1U);
+        }
         CHECK(read != NULL && read->transfer_started && read->packet_waiting);
         if (read == NULL) {
             return -1;
@@ -1617,8 +1628,8 @@ static int compare_read_case(struct active_runtime *runtime, struct active_peer 
         /* The unit is read again and compared with the fetched copy. */
         CHECK(poll(&worker, 1U, 1000) == 1);
         process_storage_completions(runtime, &runtime->units[1]);
-        acknowledge_all_transmitted(peer);
         if (last_end_status(disk->remote_connection, 0xa1U) != -1) {
+            acknowledge_all_transmitted(peer);
             break;
         }
     }
@@ -1637,21 +1648,22 @@ static bool compare_write_case(struct active_runtime *runtime,
     struct mscpd_scs_block_descriptor original, verification;
     uint8_t expected[MSCPD_STORAGE_BLOCK_SIZE], actual[sizeof(expected)];
 
+    size_t next = 0U;
     submit_unit1_block(peer, disk, 600U + mismatches, 0x22U, true);
     for (unsigned attempt = 0U; attempt < 2U; ++attempt) {
         uint8_t value = (uint8_t)(0x51U + attempt);
-        if (!requested_buffer(0U, &original)) {
+        if (!requested_buffer(next, &original)) {
             return false;
         }
         acknowledge_all_transmitted(peer);
-        captured_count = 0U;
+        next = captured_count;
         return_compare_block(peer, original, value, false);
         if (poll(&worker, 1U, 1000) != 1) {
             return false;
         }
         process_storage_completions(runtime, &runtime->units[1]);
         if (last_end_status(disk->remote_connection, 0xa2U) != -1
-            || !requested_buffer(0U, &verification)) {
+            || !requested_buffer(next, &verification)) {
             return false;
         }
         CHECK(original.response_id != verification.response_id);
@@ -1663,7 +1675,7 @@ static bool compare_write_case(struct active_runtime *runtime,
         CHECK(pread(image, actual, sizeof(actual), 0) == (ssize_t)sizeof(actual));
         CHECK(memcmp(expected, actual, sizeof(actual)) == 0);
         acknowledge_all_transmitted(peer);
-        captured_count = 0U;
+        next = captured_count;
         return_compare_block(peer, verification, attempt < mismatches ? 0x98U : value, true);
         CHECK(last_end_status(disk->remote_connection, 0xa2U) == -1);
         if (poll(&worker, 1U, 1000) != 1) {
@@ -1683,6 +1695,129 @@ static bool compare_write_case(struct active_runtime *runtime,
             && mscpd_mscp_target_host_unit_online(runtime->mscp, runtime->peers[0].mscp_host, UINT16_C(0x4001));
     }
     return false;
+}
+
+/* Read the entire captured exchange, including datagrams on the observer's
+ * connection. Expected fields are literal wire values from MSCP 5.9. */
+static void check_error_log_frames(struct active_runtime *runtime, uint32_t reference,
+    uint8_t opcode, unsigned failures_expected, uint16_t first_sequence,
+    const bool subscribers[2], bool received_before[2])
+{
+    unsigned count[2] = {0U, 0U};
+    unsigned ends = 0U;
+    struct mscpd_scs_connection_info info[2];
+    for (size_t h = 0U; h < 2U; ++h) {
+        struct active_peer *peer = &runtime->peers[h];
+        CHECK(mscpd_scs_session_connection_info(peer->scs, peer->current_mscp_connection, &info[h]));
+    }
+    for (size_t i = 0U; i < captured_count; ++i) {
+        struct mscpd_nisca_envelope envelope = {0};
+        struct mscpd_nisca_tr15 tr;
+        struct mscpd_scs_message scs = {0};
+        struct mscpd_wire_error error;
+        CHECK(mscpd_nisca_decode_envelope((struct mscpd_span){captured[i].bytes, captured[i].size},
+            &envelope, &error) == MSCPD_WIRE_OK);
+        if (envelope.body_kind != MSCPD_NISCA_BODY_TR
+            || mscpd_nisca_decode_tr15(envelope.body, &tr, &error) != MSCPD_WIRE_OK
+            || tr.ppc.size <= 1U) {
+            continue;
+        }
+        if (tr.ppc.data[0] == MSCPD_PPC_SNT_DG) {
+            size_t h = memcmp(envelope.destination_mac, runtime->peers[0].transport_config.remote_ethernet, 6U) == 0 ? 0U : 1U;
+            CHECK(memcmp(envelope.destination_mac, runtime->peers[h].transport_config.remote_ethernet, 6U) == 0);
+            CHECK(tr.flags == ACTIVE_TR_DATA_EXT);
+            CHECK(mscpd_scs_decode_message((struct mscpd_span){tr.ppc.data + 1U, tr.ppc.size - 1U},
+                &scs, &error) == MSCPD_WIRE_OK);
+            CHECK(scs.type == 11U && scs.ppd_type == 3U && scs.credit == 0U);
+            CHECK(scs.destination_connection == info[h].remote_connection
+                && scs.source_connection == info[h].local_connection);
+            CHECK(scs.body.size == 44U);
+            if (scs.body.size != 44U) {
+                continue;
+            }
+            uint32_t ref, serial, lbn;
+            uint16_t unit, sequence, event;
+            CHECK(mscpd_wire_read_le32(scs.body, 0U, &ref) == MSCPD_WIRE_OK && ref == (h ? reference : 0U));
+            CHECK(mscpd_wire_read_le16(scs.body, 4U, &unit) == MSCPD_WIRE_OK && unit == UINT16_C(0x4001));
+            CHECK(mscpd_wire_read_le16(scs.body, 6U, &sequence) == MSCPD_WIRE_OK
+                && sequence == (uint16_t)(first_sequence + count[h]));
+            CHECK(mscpd_wire_read_le16(scs.body, 10U, &event) == MSCPD_WIRE_OK && event == 7U);
+            CHECK(scs.body.data[8] == 2U && scs.body.data[9]
+                == ((count[h] == 0U ? 0x40U : 0U) | (received_before[h] ? 0U : 1U)));
+            CHECK(scs.body.data[20] == 1U && scs.body.data[21] == 5U && scs.body.data[32] == 1U);
+            CHECK(scs.body.data[34] == 0U && scs.body.data[35] == count[h] + 1U);
+            CHECK(mscpd_wire_read_le32(scs.body, 36U, &serial) == MSCPD_WIRE_OK && serial == 0x1350U);
+            CHECK(mscpd_wire_read_le32(scs.body, 40U, &lbn) == MSCPD_WIRE_OK && lbn == 0U);
+            received_before[h] = true;
+            ++count[h];
+        } else if (decode_captured_scs(i, &scs) && scs.type == MSCPD_SCS_APPL_MSG
+            && scs.body.size >= 12U && scs.body.data[8] == (opcode | 0x80U)) {
+            struct mscpd_mscp_message end;
+            CHECK(mscpd_mscp_decode(scs.body, &end, &error) == MSCPD_WIRE_OK);
+            bool logged = subscribers[1] && failures_expected != 0U;
+            CHECK(end.header.command_reference == reference && scs.destination_connection == info[1].remote_connection);
+            CHECK(end.header.flags == (logged ? 0x20U : 0U));
+            CHECK(end.header.sequence_number == (logged ? (uint16_t)(first_sequence + failures_expected - 1U) : 0U));
+            ++ends;
+        }
+    }
+    CHECK(ends == 1U);
+    for (size_t h = 0U; h < 2U; ++h) {
+        CHECK(count[h] == (subscribers[h] ? failures_expected : 0U));
+    }
+}
+
+static void exercise_error_logs(struct active_runtime *runtime, int image,
+    const struct mscpd_scs_connection_info *disk)
+{
+    bool received[2] = {false, false};
+    uint16_t sequence = 0U;
+    const struct {
+        bool subscribers[2];
+        unsigned mismatches;
+        uint8_t opcode;
+    } cases[] = {
+        {{false, false}, 2U, 0x21U}, {{true, true}, 2U, 0x21U},
+        {{false, true}, 1U, 0x21U}, {{true, true}, 0U, 0x22U},
+        {{true, false}, 1U, 0x22U}, {{true, true}, 2U, 0x22U}
+    };
+    for (size_t c = 0U; c < sizeof(cases) / sizeof(cases[0]); ++c) {
+        const bool *subscribers = cases[c].subscribers;
+        unsigned mismatches = cases[c].mismatches;
+        for (size_t h = 0U; h < 2U; ++h) {
+            struct active_peer *peer = &runtime->peers[h];
+            uint16_t flags = subscribers[h] ? (h ? 0x10U : 0x20U) : 0U;
+            struct mscpd_mscp_message end = send_mscp_command_with_flags(peer, 801U, 0U, 0x04U, flags);
+            CHECK(end.stcon.controller_flags == (flags | MSCPD_MSCP_CF_MLTHS));
+            end = send_mscp_command(peer, 802U, 0x4001U, 0x09U);
+            CHECK(end.header.modifier_status == 0U);
+            acknowledge_all_transmitted(peer);
+        }
+        if (c == 1U) {
+            struct active_peer *observer = &runtime->peers[0];
+            struct mscpd_scs_connection_info info;
+            uint8_t body[36];
+            CHECK(mscpd_scs_session_connection_info(observer->scs, observer->current_mscp_connection, &info));
+            for (uint16_t i = 0U; i < info.send_credit; ++i) {
+                mscp_command(body, 900U + i, 0x4001U, 0x03U);
+                send_without_reply_credit(observer, &info, body);
+                acknowledge_all_transmitted(observer);
+            }
+            CHECK(mscpd_scs_session_connection_info(observer->scs, observer->current_mscp_connection, &info)
+                && info.send_credit == 0U);
+        }
+        if (cases[c].opcode == 0x22U) {
+            CHECK(compare_write_case(runtime, disk, image, mismatches));
+            check_error_log_frames(runtime, 600U + mismatches, 0x22U, mismatches, sequence, subscribers, received);
+        } else {
+            CHECK(compare_read_case(runtime, &runtime->peers[1], disk, 804U, mismatches)
+                == (mismatches == 2U ? 7 : 0));
+            check_error_log_frames(runtime, 804U, 0x21U, mismatches, sequence, subscribers, received);
+        }
+        if (subscribers[0] || subscribers[1]) {
+            sequence = (uint16_t)(sequence + mismatches);
+        }
+    }
 }
 
 /* Cancel a queued verification fetch or drain an already issued one. */
@@ -1998,7 +2133,7 @@ static void test_active_multipeer(enum group_test mode)
     struct mscpd_storage_io_ops ops = *mscpd_storage_posix_io();
     struct mixed_counts mixed = {0};
     bool writable = mode != COMPARE_READ_ONLY && mode != CONSOLE_BESIDE_COMPARE;
-    bool compare = mode == COMPARE_READ || !writable;
+    bool compare = mode == COMPARE_READ || mode == COMPARE_ERROR_LOG || !writable;
     bool console = mode == CONSOLE_BESIDE_DISK || mode == CONSOLE_BESIDE_COMPARE;
     bool gated = mode != SINGLE && mode != MIXED_DISK && !compare && !console;
     if (mode == MIXED_DISK) {
@@ -2111,6 +2246,10 @@ static void test_active_multipeer(enum group_test mode)
     acknowledge_all_transmitted(&runtime.peers[0]);
     acknowledge_all_transmitted(&runtime.peers[1]);
 
+    if (mode == COMPARE_ERROR_LOG) {
+        exercise_error_logs(&runtime, unit1_fd, &info1);
+        goto cleanup;
+    }
     if (mode == CONSOLE_BESIDE_COMPARE) {
         exercise_console_beside_compare(&runtime, &scs_config, &info1);
         goto cleanup;
@@ -3071,6 +3210,7 @@ int main(void)
     test_active_multipeer(DISCONNECT_DURING_SYNC);
     test_active_multipeer(CONSOLE_BESIDE_DISK);
     test_active_multipeer(CONSOLE_BESIDE_COMPARE);
+    test_active_multipeer(COMPARE_ERROR_LOG);
     test_active_multipeer(COMPARE_READ);
     test_active_multipeer(COMPARE_READ_ONLY);
     test_scs_timeout_isolates_peer();

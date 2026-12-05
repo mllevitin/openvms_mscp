@@ -213,7 +213,8 @@ enum mscpd_wire_status mscpd_scs_decode_message(
     (void)mscpd_wire_read_le16(input, 6U, &temporary.credit);
     (void)mscpd_wire_read_le32(input, 8U, &temporary.destination_connection);
     (void)mscpd_wire_read_le32(input, 12U, &temporary.source_connection);
-    if (temporary.ppd_type != 4U) {
+    if (temporary.ppd_type != (temporary.type == MSCPD_SCS_APPL_DG
+            ? MSCPD_PPD_SCS_DG : MSCPD_PPD_SCS_MSG)) {
         return fail(MSCPD_WIRE_UNSUPPORTED, 2U, error);
     }
     status = validate_scs_length(temporary.type, temporary.length, error);
@@ -261,7 +262,8 @@ enum mscpd_wire_status mscpd_scs_encode_message(
     if (status != MSCPD_WIRE_OK) {
         return status;
     }
-    if (value->ppd_type != 4U) {
+    if (value->ppd_type != (value->type == MSCPD_SCS_APPL_DG
+            ? MSCPD_PPD_SCS_DG : MSCPD_PPD_SCS_MSG)) {
         return fail(MSCPD_WIRE_UNSUPPORTED, 2U, error);
     }
     if (!mscpd_checked_add_size(MSCPD_SCS_HEADER_SIZE, body.size, &wire_size)) {
