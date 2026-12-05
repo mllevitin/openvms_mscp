@@ -62,7 +62,7 @@ static int lock_info(unsigned int id, unsigned int *master, unsigned int *conver
         && ml == 4 && cl == 4 && *master != 0;
 }
 
-static int holder(struct dsc$descriptor_s *name)
+static int holder(struct dsc$descriptor_s *name, int rundown)
 {
     struct lock_status lock = {0};
     char input[80], expected[80];
@@ -72,6 +72,13 @@ static int holder(struct dsc$descriptor_s *name)
     if (!success("ENQW EX", s) || !success("EX completion", lock.status)
         || !lock_info(lock.id, &master, &converting))
         return 0;
+    if (rundown) {
+        memcpy(lock.value, payload, sizeof(payload));
+        s = sys$enqw(0, LCK$K_EXMODE, &lock, LCK$M_CONVERT | LCK$M_VALBLK,
+                     0, 0, 0, 0, blocking_ast, 0, 0);
+        if (!success("publish initial value", s) || lock.status != SS$_NORMAL)
+            return 0;
+    }
     printf("HELD %s master=%08X\n", name->dsc$a_pointer, master);
     fflush(stdout);
     sprintf(expected, "QUEUED %s\n", name->dsc$a_pointer);
@@ -87,10 +94,14 @@ static int holder(struct dsc$descriptor_s *name)
             sleep(1);
     } while (!blocked || converting == 0);
     printf("BLOCKING_AST conversions=%u master=%08X\n", converting, master);
+    if (rundown) {
+        puts("EXIT_WITH_EX");
+        return 1;
+    }
     return success("DEQ EX with value", sys$deq(lock.id, (void *)payload, 0, 0));
 }
 
-static int contender(struct dsc$descriptor_s *name)
+static int contender(struct dsc$descriptor_s *name, int rundown)
 {
     struct lock_status lock = {0};
     unsigned int master = 0, converting = 0, ef = 0, s;
@@ -116,13 +127,31 @@ static int contender(struct dsc$descriptor_s *name)
     }
     printf("QUEUED %s\n", name->dsc$a_pointer);
     fflush(stdout);
-    if (!success("WAITFR", sys$waitfr(ef)) || !success("conversion completion", lock.status)
-        || memcmp(lock.value, payload, sizeof(payload)) != 0
-        || !lock_info(lock.id, &master, &converting)) {
-        fprintf(stderr, "Conversion, value block or master verification failed\n");
+    if (!success("WAITFR", sys$waitfr(ef)) || !lock_info(lock.id, &master, &converting))
+        return 0;
+    if (rundown) {
+        if (lock.status != SS$_VALNOTVALID) {
+            fprintf(stderr, "Expected SS$_VALNOTVALID, got %04X\n", (unsigned int)lock.status);
+            return 0;
+        }
+        printf("GRANTED EX master=%08X SS$_VALNOTVALID=%04X\n", master, (unsigned int)lock.status);
+        /* Publish a replacement on a down-conversion, then read it back. */
+        memcpy(lock.value, payload, sizeof(payload));
+        s = sys$enqw(ef, LCK$K_NLMODE, &lock, LCK$M_CONVERT | LCK$M_VALBLK,
+                     0, 0, 0, 0, 0, 0, 0);
+        if (!success("replace value", s) || lock.status != SS$_NORMAL)
+            return 0;
+        memset(lock.value, 0, sizeof(lock.value));
+        s = sys$enqw(ef, LCK$K_EXMODE, &lock, LCK$M_CONVERT | LCK$M_VALBLK,
+                     0, 0, 0, 0, 0, 0, 0);
+        if (!success("read replacement", s) || lock.status != SS$_NORMAL)
+            return 0;
+    }
+    if (lock.status != SS$_NORMAL || memcmp(lock.value, payload, sizeof(payload)) != 0) {
+        fprintf(stderr, "Conversion completion=%04X or value block mismatch\n", (unsigned int)lock.status);
         return 0;
     }
-    printf("GRANTED EX master=%08X value_bytes=%u\n", master, (unsigned int)sizeof(payload));
+    printf("%s EX master=%08X value_bytes=%u\n", rundown ? "VALID" : "GRANTED", master, (unsigned int)sizeof(payload));
     return success("DEQ EX", sys$deq(lock.id, 0, 0, 0))
         && success("LIB$FREE_EF", lib$free_ef(&ef));
 }
@@ -130,10 +159,10 @@ static int contender(struct dsc$descriptor_s *name)
 int main(int argc, char **argv)
 {
     struct dsc$descriptor_s resource = {0, DSC$K_DTYPE_T, DSC$K_CLASS_S, 0};
-    int ok;
-    if (argc != 3 || (strcmp(argv[1], "holder") && strcmp(argv[1], "contender"))
+    int ok, rundown = argc == 4 && strcmp(argv[3], "rundown") == 0;
+    if ((argc != 3 && !rundown) || (strcmp(argv[1], "holder") && strcmp(argv[1], "contender"))
         || !argv[2][0] || strlen(argv[2]) > 31) {
-        fprintf(stderr, "Usage: DLM_PAIR holder|contender resource-name (1..31 bytes)\n");
+        fprintf(stderr, "Usage: DLM_PAIR holder|contender resource-name [rundown] (1..31 bytes)\n");
         return SS$_ABORT;
     }
     if (offsetof(struct lock_status, value) != 8 || sizeof(struct item) != 12) {
@@ -144,7 +173,7 @@ int main(int argc, char **argv)
     resource.dsc$w_length = (unsigned short)strlen(argv[2]);
     /* A failed test exits the image, which runs down its process-owned locks. */
     alarm(120);
-    ok = strcmp(argv[1], "holder") == 0 ? holder(&resource) : contender(&resource);
+    ok = strcmp(argv[1], "holder") == 0 ? holder(&resource, rundown) : contender(&resource, rundown);
     alarm(0);
     if (!ok)
         return SS$_ABORT;

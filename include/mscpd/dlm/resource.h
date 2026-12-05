@@ -15,7 +15,9 @@ enum mscpd_lock_state {
     MSCPD_LOCK_FREE, MSCPD_LOCK_GRANTED, MSCPD_LOCK_WAITING, MSCPD_LOCK_CONVERTING
 };
 enum mscpd_lock_result {
-    MSCPD_LOCK_SUCCESS, MSCPD_LOCK_PENDING, MSCPD_LOCK_NOT_QUEUED, MSCPD_LOCK_BAD_REQUEST
+    MSCPD_LOCK_SUCCESS, MSCPD_LOCK_PENDING, MSCPD_LOCK_NOT_QUEUED, MSCPD_LOCK_BAD_REQUEST,
+    /* The lock was granted, but the returned value is invalid. */
+    MSCPD_LOCK_VALUE_INVALID
 };
 
 struct mscpd_dlm_resource;
@@ -25,6 +27,7 @@ struct mscpd_dlm_lock {
     enum mscpd_lock_state state;
     enum mscpd_lock_mode held, requested;
     bool use_value;
+    bool value_invalid;
     uint8_t value[16];
 };
 struct mscpd_dlm_queue {
@@ -33,6 +36,7 @@ struct mscpd_dlm_queue {
 struct mscpd_dlm_resource {
     size_t held_count[6];
     struct mscpd_dlm_queue waiting, converting;
+    bool value_invalid;
     uint8_t value[16];
 };
 
@@ -47,5 +51,8 @@ enum mscpd_lock_result mscpd_dlm_convert(struct mscpd_dlm_lock *lock,
     enum mscpd_lock_mode mode, bool no_queue, bool use_value);
 bool mscpd_dlm_cancel_conversion(struct mscpd_dlm_lock *lock);
 bool mscpd_dlm_release(struct mscpd_dlm_lock *lock, const uint8_t value[16]);
+/* Run down one owner lock. Losing PW or EX invalidates the resource value. */
+bool mscpd_dlm_rundown(struct mscpd_dlm_lock *lock);
+/* A queued grant reports the value warning in lock->value_invalid. */
 struct mscpd_dlm_lock *mscpd_dlm_next_grant(struct mscpd_dlm_resource *resource);
 #endif

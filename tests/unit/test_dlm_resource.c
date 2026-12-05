@@ -83,9 +83,36 @@ static bool queue_order(void)
     return mscpd_dlm_release(&reader, NULL);
 }
 
+static bool lost_writer_value(void)
+{
+    struct mscpd_dlm_resource resource = {0};
+    struct mscpd_dlm_lock writer = {0}, reader = {0}, late = {0};
+    CHECK(mscpd_dlm_request(&resource, &writer, MSCPD_LOCK_EX, false, false) == MSCPD_LOCK_SUCCESS);
+    CHECK(mscpd_dlm_request(&resource, &reader, MSCPD_LOCK_NL, false, false) == MSCPD_LOCK_SUCCESS);
+    memset(writer.value, 0x71, sizeof(writer.value));
+    CHECK(mscpd_dlm_convert(&writer, MSCPD_LOCK_EX, false, true) == MSCPD_LOCK_SUCCESS);
+    CHECK(mscpd_dlm_convert(&reader, MSCPD_LOCK_EX, false, true) == MSCPD_LOCK_PENDING);
+    CHECK(mscpd_dlm_rundown(&writer));
+    CHECK(mscpd_dlm_next_grant(&resource) == &reader);
+    CHECK(reader.state == MSCPD_LOCK_GRANTED && reader.value_invalid && reader.held == MSCPD_LOCK_EX);
+    CHECK(mscpd_dlm_request(&resource, &late, MSCPD_LOCK_NL, false, true) == MSCPD_LOCK_VALUE_INVALID);
+    CHECK(late.state == MSCPD_LOCK_GRANTED && late.value_invalid);
+    CHECK(mscpd_dlm_rundown(&late));
+    memset(reader.value, 0x86, sizeof(reader.value));
+    CHECK(mscpd_dlm_convert(&reader, MSCPD_LOCK_NL, false, true) == MSCPD_LOCK_SUCCESS);
+    CHECK(!reader.value_invalid);
+    memset(reader.value, 0, sizeof(reader.value));
+    CHECK(mscpd_dlm_convert(&reader, MSCPD_LOCK_EX, false, true) == MSCPD_LOCK_SUCCESS);
+    CHECK(!reader.value_invalid && reader.value[0] == 0x86U && reader.value[15] == 0x86U);
+    CHECK(mscpd_dlm_rundown(&reader));
+    CHECK(mscpd_dlm_request(&resource, &writer, MSCPD_LOCK_PW, false, true) == MSCPD_LOCK_SUCCESS);
+    CHECK(!writer.value_invalid && writer.value[0] == 0U);
+    return mscpd_dlm_release(&writer, NULL);
+}
+
 int main(void)
 {
-    if (!mode_pairs() || !named_conversion() || !queue_order()) {
+    if (!mode_pairs() || !named_conversion() || !queue_order() || !lost_writer_value()) {
         return 1;
     }
     puts("DLM resource tests passed");

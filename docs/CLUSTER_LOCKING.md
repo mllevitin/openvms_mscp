@@ -85,6 +85,10 @@ Build `tests/openvms/dlm_pair.c` using `CC DLM_PAIR.C` and `LINK DLM_PAIR.OBJ` o
 
 This test passed in both directions on emulated VAX 7.3 and Alpha 8.3. In these runs each initial holder mastered its resource. Both members reported the same master for each resource. Each holder observed one queued conversion. There was no mounted-volume dependency in this test.
 
+### Owner image exit
+
+Add `rundown` after the resource name (for example, `DLM_PAIR holder named02 rundown` and `DLM_PAIR contender named02 rundown`). The holder publishes a known value in EX, observes the waiter's conversion and exits with EX still held. The lock manager grants the waiting conversion and reports `SS$_VALNOTVALID` in the lock status block. The new owner publishes a replacement on conversion to NL, obtains EX again and verifies the 16 bytes with a normal completion. This passed with VAX and Alpha taking each role. Both cluster members remained online during these tests. [VSI OpenVMS Programming Concepts Manual, volume I, chapter 7](https://docs.vmssoftware.com/vsi-openvms-programming-concepts-manual-volume-i/)
+
 ## Native DLM membership on Unix
 
 The implementation target is a Linux x86-64 or NetBSD amd64 member of the same lock domain as OpenVMS VAX and Alpha. A Unix process must be able to hold a named resource that blocks an OpenVMS process, and vice versa. Test this independently of the storage service. Give each member its own identity. Keep the standalone controller usable on its own.
