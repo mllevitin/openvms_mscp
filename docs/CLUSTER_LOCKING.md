@@ -29,6 +29,25 @@ The MSCP target advertises multi-host support, tracks each host's online state a
 
 Planning, client development and offline controller regression can proceed with the cluster powered down. Book the cluster for step 2, starting with compilation and the reference run. The acceptance setup needs two physical cluster members (VAX 7.3 and Alpha 8.4), an existing writable test directory on a cluster-mounted OpenVMS-served Files-11 disk, and a separate writable test volume served by Linux x86-64 on the cluster Ethernet. An existing scratch disk image suffices. Both paths use ordinary file operations on mounted volumes. Fibre Channel, tape, Itanium and PowerPC are outside the equipment requirements. The member-departure experiment additionally requires the survivor to retain quorum.
 
+## Running the first same-record test
+
+The [native OpenVMS C client](../tests/openvms/rms_pair.c) implements the no-wait indexed-file case. Native compilation and cluster acceptance are pending. Copy the source to each member and run these DCL commands from the directory containing it. Define the foreign command in each terminal.
+
+```text
+$ CC RMS_PAIR.C
+$ LINK RMS_PAIR.OBJ
+$ RMS_PAIR :== $'F$ENVIRONMENT("DEFAULT")'RMS_PAIR.EXE
+```
+
+Choose a **new file name** in an existing shared scratch directory. In the example, both nodes define `TEST_DISK` to refer to the same cluster disk. The holder creates version 1 without superseding an existing file. Use another new name for each run. Keep both terminals open and relay the complete phase lines between them, including the node and device/file ID. Each input phase has a 180-second deadline.
+
+1. On A, start `RMS_PAIR holder TEST_DISK:[SCRATCH]PAIR01.IDX;1`. Wait for the `HELD` line. The key is `DLMTEST1` and its initial value is 0.
+2. On B, start `RMS_PAIR contender TEST_DISK:[SCRATCH]PAIR01.IDX;1`. Paste A's `HELD` line into B. B must receive `RMS$_RLK` from its own synchronous keyed GET before it prints `LOCKED`. Paste that line into A.
+3. A updates the value to 1 and closes the file. Paste its `RELEASED` line into B. B reads 1, writes 2, closes, reopens and reads 2. Paste B's `UPDATED` line into A. A also reopens and checks for 2.
+4. Require `PASS` and successful OpenVMS image status on **both** nodes. Keep both transcripts. Repeat with the roles reversed, then run both directions on the other storage path. A file-ID or device-ID mismatch is a setup failure. Resolve naming or routing before interpreting the locking result.
+
+Console input is independent of the disk under test. Missing input, EOF, a phase from the same node, a changed peer, a wrong file identity, unexpected RMS status or data all prevent a passing pair. On interruption, exit the remaining image before starting a fresh run.
+
 ## Implementation and acceptance
 
 1. **Build the two-node test harness.** Write portable OpenVMS C clients with holder and contender roles. Use native RMS and lock system services on VAX 7.3 and Alpha 8.4. Use a separate control channel for phase acknowledgments, bounded deadlines and cleanup. Record the volume identity, file ID, key, role, immediate and completion status where applicable, old value and new value. Ensure both roles agree on the file ID and volume. A timeout alone cannot establish that a lock conflict occurred.
