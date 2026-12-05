@@ -282,3 +282,19 @@ reported its membership, the client answers a CSP call with NOCSP and the
 caller's response ID. It starts no block transfer. Integration tests exercise
 this reply on two SCS connections. The offline decoder reports the client,
 server and descriptor size in requests, or the completion code in replies.
+
+### Live recovery for a fresh Unix node
+
+With the same connections and identity settings as `--cluster-prepare`,
+`--cluster-join` accepts a directory rebuild for a fresh nonvoting node.
+All proposed peers must be connected and their reported votes must cover
+the proposed quorum. Accepting JOIN changes membership on the OpenVMS
+peers. Phase two advances the directory generation before registration.
+The candidate serves the directory while the coordinator releases the
+recovery barriers and disconnects its SCS paths after step 12. This is a
+bounded diagnostic for a node with no local lock owners or mounted volumes.
+
+Linux x86-64 completed this exchange with OpenVMS VAX 7.3 and Alpha 8.3.
+Both peers registered resource masters with Linux during recovery. The
+diagnostic does not yet acquire an application lock. A live NetBSD run
+and coverage of a proposal cancelled by another participant remain open.

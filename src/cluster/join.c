@@ -205,6 +205,29 @@ enum mscpd_wire_status mscpd_join_phase_two(struct mscpd_join *join, struct mscp
     if (header.function != 10U) {
         return MSCPD_WIRE_UNSUPPORTED;
     }
+    if (header.response_id != 0U) {
+        return MSCPD_WIRE_INVALID;
+    }
+    uint16_t full = join->proposal.rebuild_sequence;
+    uint16_t directory = join->proposal.directory_sequence;
+    uint16_t partial = join->proposal.partial_sequence;
+    switch (join->proposal.rebuild_type) {
+    case 1U: /* Merge reuses the current generations. */
+        break;
+    case 3U: /* Directory rebuild. */
+        ++directory;
+        ++partial;
+        break;
+    case 4U: /* A full rebuild first aligns both subordinate generations. */
+        ++full;
+        directory = partial = full;
+        break;
+    default:
+        return MSCPD_WIRE_UNSUPPORTED;
+    }
+    join->rebuild_sequence = full;
+    join->directory_sequence = directory;
+    join->partial_sequence = partial;
     join->phase = MSCPD_JOIN_REBUILD;
     return MSCPD_WIRE_OK;
 }

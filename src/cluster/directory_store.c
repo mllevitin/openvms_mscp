@@ -50,7 +50,7 @@ struct mscpd_directory_store *mscpd_directory_store_create(const struct mscpd_jo
         return NULL;
     }
     store->capacity = capacity;
-    store->directory_sequence = view->proposal.directory_sequence;
+    store->directory_sequence = view->directory_sequence;
     return store;
 }
 
