@@ -9,6 +9,7 @@
 #include <lkidef.h>
 #include <lib$routines.h>
 #include <ssdef.h>
+#include <syidef.h>
 #include <starlet.h>
 #include <signal.h>
 #include <stddef.h>
@@ -156,13 +157,83 @@ static int contender(struct dsc$descriptor_s *name, int rundown)
         && success("LIB$FREE_EF", lib$free_ef(&ef));
 }
 
+/* The surviving process keeps its original PR lock until after its master has left. */
+static int departure_phase(const char *wanted)
+{
+    char line[32];
+    if (fgets(line, sizeof(line), stdin) == NULL || strcmp(line, wanted) != 0) {
+        fprintf(stderr, "Missing departure phase %s", wanted);
+        return 0;
+    }
+    return 1;
+}
+
+static int master_departure(struct dsc$descriptor_s *name, int seed)
+{
+    struct lock_status lock = {0};
+    unsigned int master = 0, before = 0, converting = 0, s, local = 0;
+    unsigned int item = SYI$_NODE_CSID;
+    if (!success("get local CSID", lib$getsyi(&item, &local)) || local == 0)
+        return 0;
+    s = sys$enqw(0, seed ? LCK$K_EXMODE : LCK$K_PRMODE, &lock,
+                 seed ? LCK$M_SYSTEM : (LCK$M_SYSTEM | LCK$M_VALBLK),
+                 name, 0, 0, 0, 0, 0, 0);
+    if (!success("acquire departure lock", s) || lock.status != SS$_NORMAL ||
+        !lock_info(lock.id, &master, &converting))
+        return 0;
+    if (seed) {
+        if (master != local) {
+            fprintf(stderr, "Use a fresh resource mastered by this node\n");
+            return 0;
+        }
+        memcpy(lock.value, payload, sizeof(payload));
+        s = sys$enqw(0, LCK$K_PRMODE, &lock, LCK$M_CONVERT | LCK$M_VALBLK,
+                     0, 0, 0, 0, 0, 0, 0);
+        if (!success("publish departure value", s) || lock.status != SS$_NORMAL)
+            return 0;
+        printf("SEEDED %s master=%08X\n", name->dsc$a_pointer, master);
+        fflush(stdout);
+        if (!departure_phase("RELEASE\n"))
+            return 0;
+    } else {
+        unsigned int original_lock = lock.id;
+        if (master == local || memcmp(lock.value, payload, sizeof(payload)) != 0) {
+            fprintf(stderr, "Expected a remote master and the published value\n");
+            return 0;
+        }
+        printf("RETAINED %s local=%08X master=%08X lock=%08X\n",
+               name->dsc$a_pointer, local, master, lock.id);
+        fflush(stdout);
+        if (!departure_phase("BEFORE\n") || !lock_info(lock.id, &before, &converting)
+            || before != master)
+            return 0;
+        printf("BEFORE master=%08X lock=%08X\n", before, lock.id);
+        fflush(stdout);
+        if (!departure_phase("AFTER\n") || !lock_info(lock.id, &master, &converting)
+            || master != local || master == before)
+            return 0;
+        memset(lock.value, 0, sizeof(lock.value));
+        s = sys$enqw(0, LCK$K_EXMODE, &lock, LCK$M_CONVERT | LCK$M_VALBLK,
+                     0, 0, 0, 0, 0, 0, 0);
+        if (!success("upgrade retained lock", s) || lock.status != SS$_NORMAL ||
+            lock.id != original_lock || memcmp(lock.value, payload, sizeof(payload)) != 0) {
+            fprintf(stderr, "Retained EX completion=%04X or value/ID mismatch\n", (unsigned int)lock.status);
+            return 0;
+        }
+        printf("REMASTERED local=%08X master=%08X lock=%08X value_bytes=%u\n",
+               local, master, lock.id, (unsigned int)sizeof(payload));
+    }
+    return success("release departure lock", sys$deq(lock.id, 0, 0, 0));
+}
+
 int main(int argc, char **argv)
 {
     struct dsc$descriptor_s resource = {0, DSC$K_DTYPE_T, DSC$K_CLASS_S, 0};
     int ok, rundown = argc == 4 && strcmp(argv[3], "rundown") == 0;
-    if ((argc != 3 && !rundown) || (strcmp(argv[1], "holder") && strcmp(argv[1], "contender"))
+    int departure = argc == 4 && strcmp(argv[3], "departure") == 0;
+    if ((argc != 3 && !rundown && !departure) || (strcmp(argv[1], "holder") && strcmp(argv[1], "contender"))
         || !argv[2][0] || strlen(argv[2]) > 31) {
-        fprintf(stderr, "Usage: DLM_PAIR holder|contender resource-name [rundown] (1..31 bytes)\n");
+        fprintf(stderr, "Usage: DLM_PAIR holder|contender resource-name [rundown|departure] (1..31 bytes)\n");
         return SS$_ABORT;
     }
     if (offsetof(struct lock_status, value) != 8 || sizeof(struct item) != 12) {
@@ -172,8 +243,11 @@ int main(int argc, char **argv)
     resource.dsc$a_pointer = argv[2];
     resource.dsc$w_length = (unsigned short)strlen(argv[2]);
     /* A failed test exits the image, which runs down its process-owned locks. */
-    alarm(120);
-    ok = strcmp(argv[1], "holder") == 0 ? holder(&resource, rundown) : contender(&resource, rundown);
+    alarm(departure ? 900 : 120);
+    if (departure)
+        ok = master_departure(&resource, strcmp(argv[1], "holder") == 0);
+    else
+        ok = strcmp(argv[1], "holder") == 0 ? holder(&resource, rundown) : contender(&resource, rundown);
     alarm(0);
     if (!ok)
         return SS$_ABORT;

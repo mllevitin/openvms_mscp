@@ -116,3 +116,15 @@ Tests on Linux and NetBSD replayed a mixed VAX/Alpha membership change. They mat
 The SCS session library supports an optional incoming `VMS$VAXcluster` listener. The member supplies the 16 bytes published by the SCS directory and a callback to examine each request before acceptance. The callback returns its current connection data or a SYSAP rejection reason. An accepted connection delivers the peer's original offer after the SCS handshake. A rejected request completes the SCS reject exchange and releases its connection slot. Standalone storage servers use their existing listeners. The member runtime must separately validate identities, coordinate simultaneous connections, and complete membership and recovery.
 
 Fresh P27 connections can use `mscpd_cluster_initial_accept` as the SCS listener callback. Bind it to each peer's actual PPD endpoint IDs and maximum message sizes. When initial attempts cross, the lower system ID continues as initiator (compare the six bytes in wire order). A newer peer can accept an outbound P27 offer and advertise its own P30 data in return. The initial handler refuses a reconnect, a duplicate established link, a link with insufficient message space, and an incompatible version. The caller records the accepted endpoint only after SCS confirmation.
+
+## Keeping a lock through an orderly master departure
+
+The `departure` mode of `DLM_PAIR` runs on two OpenVMS members. It requires a disposable cluster where the administrator can reboot the resource master and restore normal cluster operation within 15 minutes. The test process on the surviving node must remain logged in.
+
+1. Start `DLM_PAIR holder resource-name departure` on the node that will leave. Choose a new resource name. This node acquires EX, publishes a 16-byte value on conversion to PR and reports its own CSID in `SEEDED`.
+2. Start `DLM_PAIR contender resource-name departure` on the survivor. Its compatible PR must read the same value. Compare its `RETAINED` master with the seed's CSID. Record the survivor's own CSID and lock ID.
+3. Enter `RELEASE` on the seed. Require a successful holder exit. Enter `BEFORE` on the survivor. It checks that the departing node still masters the resource after releasing its own PR. The survivor keeps its original lock.
+4. Shut down the seed node normally, reboot it and verify its new CSID and the membership view on both systems. With two votes and a quorum of two, allow for a quorum wait until the second member returns. Enter `AFTER` on the survivor once quorum is restored.
+5. Require `REMASTERED` and successful exit. The survivor must have become resource master, upgraded its original PR to EX with the same lock ID and read the original 16 bytes with normal completion. The cluster can assign different masters in other topologies. Record an unexpected master or completion as a separate outcome.
+
+This exercises an orderly departure with a surviving protected reader. Losing the last writer or abruptly losing a node with writes outstanding are separate cases.
