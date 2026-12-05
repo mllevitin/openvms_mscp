@@ -25,6 +25,7 @@ struct connection {
     uint64_t deadline_ms;
     uint8_t local_process[16];
     uint8_t remote_process[16];
+    uint8_t remote_connect_data[16];
     /* DISCONNECTED was emitted when the host asked to close. */
     bool disconnect_emitted;
 };
@@ -43,6 +44,7 @@ struct mscpd_scs_session {
  * the wire as fixed-width fields without the terminating NUL.
  */
 static const char directory_process_name[] = "SCS$DIRECTORY   ";
+static const uint8_t cluster_process_name[16] = "VMS$VAXcluster  ";
 static const char disk_process_name[] = "MSCP$DISK       ";
 static const char tape_process_name[] = "MSCP$TAPE       ";
 static const char dup_process_name[] = "MSCP$DUP        ";
@@ -156,6 +158,24 @@ bool mscpd_scs_session_config_enable_dup(
     return true;
 }
 
+bool mscpd_scs_session_config_enable_cluster(struct mscpd_scs_session_config *config,
+    uint16_t initial_credit, uint16_t minimum_credit, const uint8_t information[16],
+    mscpd_scs_negotiate_fn negotiate, void *context)
+{
+    if (config == NULL || information == NULL || negotiate == NULL || initial_credit == 0U
+        || initial_credit > config->maximum_credit || minimum_credit > config->maximum_credit) {
+        return false;
+    }
+    config->cluster.service = MSCPD_SCS_SERVICE_CLUSTER;
+    memcpy(config->cluster.process, cluster_process_name, sizeof(cluster_process_name));
+    config->cluster.initial_credit = initial_credit;
+    config->cluster.minimum_credit = minimum_credit;
+    memcpy(config->cluster_information, information, sizeof(config->cluster_information));
+    config->negotiate_cluster = negotiate;
+    config->cluster_context = context;
+    return true;
+}
+
 bool mscpd_scs_session_config_disable_disk(
     struct mscpd_scs_session_config *config
 )
@@ -196,7 +216,14 @@ bool mscpd_scs_session_config_valid(const struct mscpd_scs_session_config *confi
         && listener_valid(&config->directory, MSCPD_SCS_SERVICE_DIRECTORY,
             config->maximum_credit)
         && (config->disk_enabled
-            || config->tape_enabled || config->allow_outbound)
+            || config->tape_enabled || config->allow_outbound || config->negotiate_cluster != NULL)
+        && (config->negotiate_cluster == NULL
+            || (listener_valid(&config->cluster, MSCPD_SCS_SERVICE_CLUSTER, config->maximum_credit)
+                && memcmp(config->cluster.process, cluster_process_name, sizeof(cluster_process_name)) == 0
+                && memcmp(config->directory.process, cluster_process_name, sizeof(cluster_process_name)) != 0
+                && (!config->disk_enabled || memcmp(config->disk.process, cluster_process_name, 16U) != 0)
+                && (!config->tape_enabled || memcmp(config->tape.process, cluster_process_name, 16U) != 0)
+                && (!config->dup_enabled || memcmp(config->dup.process, cluster_process_name, 16U) != 0)))
         && (!config->disk_enabled
             || listener_valid(&config->disk, MSCPD_SCS_SERVICE_MSCP_DISK,
                 config->maximum_credit))
@@ -411,6 +438,9 @@ static const struct mscpd_scs_listener_config *find_listener(
         && memcmp(process, session->config.dup.process, 16U) == 0) {
         return &session->config.dup;
     }
+    if (session->config.negotiate_cluster != NULL && memcmp(process, cluster_process_name, 16U) == 0) {
+        return &session->config.cluster;
+    }
     return NULL;
 }
 
@@ -562,6 +592,7 @@ static void send_connect_response(
 static void send_accept_request(
     const struct mscpd_scs_listener_config *listener,
     const struct mscpd_scs_connect *request,
+    const uint8_t response_data[16],
     const struct connection *connection,
     size_t slot,
     mscpd_scs_action_fn action,
@@ -580,7 +611,7 @@ static void send_accept_request(
     accept.status = 0U;
     memcpy(accept.destination_process, request->source_process, 16U);
     memcpy(accept.source_process, listener->process, 16U);
-    memcpy(accept.connection_data, listener->response_connection_data, 16U);
+    memcpy(accept.connection_data, response_data, sizeof(accept.connection_data));
     if (mscpd_scs_encode_connect(&accept,
         (struct mscpd_mut_span){bytes, sizeof(bytes)}, &error) == MSCPD_WIRE_OK) {
         emit(connection, slot, MSCPD_SCS_ACTION_SEND, MSCPD_SCS_SESSION_OK,
@@ -629,7 +660,17 @@ static enum mscpd_scs_session_status receive_connect(
         send_connect_response(&request, MSCPD_SCS_STNORS, action, context);
         return MSCPD_SCS_SESSION_OK;
     }
-    connection->state = MSCPD_SCS_CONNECTION_ACCEPT_SENT;
+    uint8_t response_data[16];
+    uint16_t reject_reason = 0U;
+    memcpy(response_data, listener->response_connection_data, sizeof(response_data));
+    if (listener->service == MSCPD_SCS_SERVICE_CLUSTER) {
+        reject_reason = session->config.negotiate_cluster(session->config.cluster_context,
+            request.source_process, request.connection_data, response_data);
+        memcpy(connection->remote_connect_data, request.connection_data,
+            sizeof(connection->remote_connect_data));
+    }
+    connection->state = reject_reason == 0U ? MSCPD_SCS_CONNECTION_ACCEPT_SENT
+                                            : MSCPD_SCS_CONNECTION_REJECT_SENT;
     connection->service = listener->service;
     connection->remote_connection = request.common.source_connection;
     connection->send_credit = request.common.credit;
@@ -640,7 +681,14 @@ static enum mscpd_scs_session_status receive_connect(
     connection->deadline_ms = deadline_after(now_ms,
         session->config.handshake_timeout_ms);
     send_connect_response(&request, MSCPD_SCS_STNORMAL, action, context);
-    send_accept_request(listener, &request, connection, slot, action, context);
+    if (reject_reason != 0U) {
+        /* No application connection was established on this listener. */
+        connection->disconnect_emitted = true;
+        send_control(connection, slot, MSCPD_SCS_REJ_REQ, 0U, 0U, reject_reason,
+            connection->remote_connection, connection->local_connection, action, context);
+    } else {
+        send_accept_request(listener, &request, response_data, connection, slot, action, context);
+    }
     return MSCPD_SCS_SESSION_OK;
 }
 
@@ -773,6 +821,12 @@ static enum mscpd_scs_session_status handle_directory(
         memcpy(response.information, session->config.tape.process,
             sizeof(response.information));
     }
+    if (session->config.negotiate_cluster != NULL
+        && memcmp(request.process, cluster_process_name, sizeof(request.process)) == 0) {
+        response.status = MSCPD_SCS_DIRECTORY_PRESENT;
+        published_service = MSCPD_SCS_SERVICE_CLUSTER;
+        memcpy(response.information, session->config.cluster_information, sizeof(response.information));
+    }
     if (mscpd_scs_directory_encode(&response,
         (struct mscpd_mut_span){bytes, sizeof(bytes)}, &error) != MSCPD_WIRE_OK) {
         return protocol_failure(session, action, context);
@@ -852,7 +906,15 @@ static enum mscpd_scs_session_status receive_control(
         connection->state = MSCPD_SCS_CONNECTION_OPEN;
         connection->deadline_ms = 0U;
         emit(connection, slot, MSCPD_SCS_ACTION_CONNECTED,
-            MSCPD_SCS_SESSION_OK, (struct mscpd_span){NULL, 0U}, action, context);
+            MSCPD_SCS_SESSION_OK, connection->service == MSCPD_SCS_SERVICE_CLUSTER
+                ? (struct mscpd_span){connection->remote_connect_data, sizeof(connection->remote_connect_data)}
+                : (struct mscpd_span){NULL, 0U}, action, context);
+        return MSCPD_SCS_SESSION_OK;
+    case MSCPD_SCS_REJ_RSP:
+        if (connection->state != MSCPD_SCS_CONNECTION_REJECT_SENT || control.common.credit != 0U) {
+            return protocol_failure(session, action, context);
+        }
+        invalidate_connection(connection, slot, MSCPD_SCS_SESSION_BAD_STATE, action, context);
         return MSCPD_SCS_SESSION_OK;
     case MSCPD_SCS_CR_REQ:
         if (connection->state != MSCPD_SCS_CONNECTION_OPEN

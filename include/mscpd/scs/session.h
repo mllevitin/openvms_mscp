@@ -34,7 +34,8 @@ enum mscpd_scs_service {
     MSCPD_SCS_SERVICE_MSCP_DISK,
     MSCPD_SCS_SERVICE_TMSCP_TAPE,
     MSCPD_SCS_SERVICE_DUP,
-    MSCPD_SCS_SERVICE_OUTBOUND
+    MSCPD_SCS_SERVICE_OUTBOUND,
+    MSCPD_SCS_SERVICE_CLUSTER
 };
 
 enum mscpd_scs_connection_state {
@@ -47,7 +48,8 @@ enum mscpd_scs_connection_state {
     /* Both sides have sent DISCONNECT_REQ; waiting for the last response. */
     MSCPD_SCS_CONNECTION_DISCONNECT_MATCH,
     MSCPD_SCS_CONNECTION_CONNECT_SENT,
-    MSCPD_SCS_CONNECTION_CONNECT_ACK
+    MSCPD_SCS_CONNECTION_CONNECT_ACK,
+    MSCPD_SCS_CONNECTION_REJECT_SENT
 };
 
 struct mscpd_scs_handle {
@@ -65,6 +67,13 @@ struct mscpd_scs_listener_config {
     uint8_t response_connection_data[16];
 };
 
+/* Called synchronously after a cluster listener matches and SCS reserves
+ * a connection. Return zero and fill local_data to accept, or return the
+ * SYSAP rejection reason. Neither buffer survives this call. */
+typedef uint16_t (*mscpd_scs_negotiate_fn)(void *context,
+    const uint8_t remote_process[16], const uint8_t remote_data[16],
+    uint8_t local_data[16]);
+
 struct mscpd_scs_session_config {
     uint8_t maximum_connections;
     uint16_t maximum_credit;
@@ -75,6 +84,10 @@ struct mscpd_scs_session_config {
     struct mscpd_scs_listener_config disk;
     struct mscpd_scs_listener_config tape;
     struct mscpd_scs_listener_config dup;
+    struct mscpd_scs_listener_config cluster;
+    mscpd_scs_negotiate_fn negotiate_cluster;
+    void *cluster_context;
+    uint8_t cluster_information[16];
     bool disk_enabled;
     bool tape_enabled;
     bool dup_enabled;
@@ -134,6 +147,11 @@ bool mscpd_scs_session_config_enable_tape(
 bool mscpd_scs_session_config_enable_dup(
     struct mscpd_scs_session_config *config
 );
+/* Register a connection-manager endpoint on this peer's SCS session.
+ * The caller owns context for the lifetime of the session. */
+bool mscpd_scs_session_config_enable_cluster(struct mscpd_scs_session_config *config,
+    uint16_t initial_credit, uint16_t minimum_credit, const uint8_t information[16],
+    mscpd_scs_negotiate_fn negotiate, void *context);
 bool mscpd_scs_session_config_disable_disk(
     struct mscpd_scs_session_config *config
 );
