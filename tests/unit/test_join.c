@@ -240,10 +240,58 @@ static int test_directory(void)
     return 0;
 }
 
+static int test_directory_store(void)
+{
+    struct mscpd_join view = {0};
+    uint16_t weights[MSCPD_CLUSTER_SLOTS] = {0};
+    uint8_t name[] = {'A', 0U, 'B'};
+    const uint32_t local = UINT32_C(0x70004), remote = UINT32_C(0x30018);
+    view.local.incarnation = 42U;
+    view.local.system_id[0] = 8U;
+    view.members[4].identity = view.local;
+    view.members[4].csid = local;
+    view.members[24].csid = remote;
+    view.proposal.directory_sequence = UINT16_C(0x1534);
+    view.phase = MSCPD_JOIN_PREPARED;
+    CHECK(mscpd_directory_store_create(&view, weights, 3U) == NULL);
+    view.phase = MSCPD_JOIN_REBUILD;
+    CHECK(mscpd_directory_store_create(&view, weights, 3U) == NULL);
+    view.released_step = 4U;
+    CHECK(mscpd_directory_store_create(&view, weights, SIZE_MAX) == NULL);
+    struct mscpd_directory_store *store = mscpd_directory_store_create(&view, weights, 3U);
+    CHECK(store != NULL);
+    struct mscpd_dlm_enter_dir e = {.directory_sequence = 0x1533U, .name = {name, sizeof(name)}};
+    enum mscpd_dlm_dir_result result;
+    CHECK(mscpd_directory_enter(store, remote, &e, &result) && result == MSCPD_DIR_RETRY);
+    CHECK(mscpd_directory_master(store, 0U, 0U, e.name) == 0U);
+    ++e.directory_sequence;
+    CHECK(!mscpd_directory_enter(store, local, &e, &result));
+    CHECK(!mscpd_directory_enter(store, remote + UINT32_C(0x10000), &e, &result));
+    e.hash = UINT32_C(0x12350000);
+    CHECK(!mscpd_directory_enter(store, remote, &e, &result));
+    e.hash = UINT32_C(0x1234ffff);
+    CHECK(mscpd_directory_enter(store, remote, &e, &result) && result == MSCPD_DIR_DO_LOCAL);
+    CHECK(mscpd_directory_master(store, 0U, 0U, e.name) == remote);
+    CHECK(mscpd_directory_enter(store, remote, &e, &result) && result == MSCPD_DIR_RETRY);
+    ++e.group;
+    CHECK(mscpd_directory_master(store, e.group, 0U, e.name) == 0U);
+    CHECK(mscpd_directory_enter(store, remote, &e, &result) && result == MSCPD_DIR_DO_LOCAL);
+    ++e.access_mode;
+    CHECK(mscpd_directory_enter(store, remote, &e, &result) && result == MSCPD_DIR_DO_LOCAL);
+    ++name[2];
+    CHECK(mscpd_directory_enter(store, remote, &e, &result) && result == MSCPD_DIR_RETRY);
+    CHECK(mscpd_directory_master(store, e.group, e.access_mode, e.name) == 0U);
+    --name[2];
+    CHECK(mscpd_directory_master(store, e.group, e.access_mode, e.name) == remote);
+    mscpd_directory_store_destroy(store);
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_admission() == 0);
     CHECK(test_directory() == 0);
+    CHECK(test_directory_store() == 0);
     CHECK(test_initial_connect() == 0);
     const struct mscpd_cluster_identity local = {{2, 1}, UINT64_C(0x100000002)};
     const struct mscpd_cluster_identity peer = {{3, 1}, UINT64_C(0x200000003)};

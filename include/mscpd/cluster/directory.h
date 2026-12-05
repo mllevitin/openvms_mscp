@@ -25,4 +25,18 @@ bool mscpd_directory_build(const struct mscpd_join *view,
  * local destinations. An empty directory has no owner and returns zero. */
 uint32_t mscpd_directory_lookup(const struct mscpd_dlm_directory *directory, uint16_t hash);
 
+/* Directory for an initially empty member during one committed recovery.
+ * Create after DOSTEP 4 and discard on a new view or loss of the coordinator.
+ * The caller serializes access and supplies the sender CSID from its SCS path. */
+struct mscpd_directory_store;
+struct mscpd_directory_store *mscpd_directory_store_create(const struct mscpd_join *view,
+    const uint16_t weights[MSCPD_CLUSTER_SLOTS], size_t capacity);
+void mscpd_directory_store_destroy(struct mscpd_directory_store *store);
+/* A valid registration returns DO_LOCAL or RETRY. An unknown sender or wrong
+ * destination is a routing error and leaves the store unchanged. */
+bool mscpd_directory_enter(struct mscpd_directory_store *store, uint32_t sender,
+    const struct mscpd_dlm_enter_dir *entry, enum mscpd_dlm_dir_result *result);
+uint32_t mscpd_directory_master(const struct mscpd_directory_store *store, uint16_t group,
+    uint8_t access_mode, struct mscpd_span name);
+
 #endif

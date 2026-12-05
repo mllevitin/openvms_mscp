@@ -207,3 +207,27 @@ The directory slot for a resource is its unsigned 16-bit directory hash
 modulo the total number of slots. `mscpd_directory_lookup` returns the full
 CSID of the responsible directory node. The member runtime must use the
 committed view and the appropriate recovery state before routing a lock.
+
+### Registration during directory rebuild
+
+During recovery, a resource master sends `ENTER_DIR` to the directory node
+for its root resource. A fresh directory stores the sending member's full CSID
+under the resource's group, access mode and counted binary name. The request
+includes the full resource hash and the current directory sequence. The
+receiver checks the sender against the committed view and uses the high
+16 bits of the hash to verify the destination. After inserting the entry it
+returns `DO_LOCAL` with the request's response ID and the local rebuild and
+directory sequences. A different sequence, an existing entry or lack of space
+returns `RETRY`. Subsequent lookup returns the recorded master's CSID.
+
+The recovery library creates a fresh store after synchronization step 4, with
+a caller-supplied capacity and one owner for its lifetime. Discard the store
+when the view changes. Processing a pre-existing directory during a remaster
+also requires resolving outstanding lookups and process locks. The offline
+decoder accepts both P27 `ENTER_DIR` requests and responses.
+
+In two reference joins, OpenVMS registered directory entries after step 4
+and before step 5. Linux x86-64 and NetBSD amd64 replayed the registrations
+from a VAX rejoin, compared each generated response with the OpenVMS result
+and verified the stored resource master. The Unix admission diagnostic still
+stops before membership commitment.

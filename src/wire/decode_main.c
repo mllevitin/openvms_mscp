@@ -329,6 +329,30 @@ static int print_cluster(struct mscpd_span input)
         }
         (void)putchar('\n');
     }
+    if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && header.function == MSCPD_DLM_ENTER_DIR) {
+        if (header.response) {
+            struct mscpd_dlm_enter_dir_reply reply;
+            status = mscpd_dlm_decode_enter_dir_reply(input, &reply);
+            if (status == MSCPD_WIRE_OK) {
+                (void)printf("ENTER_DIR reply=%s rebuild=%u directory=%u\n",
+                    reply.result == MSCPD_DIR_DO_LOCAL ? "do_local" : "retry",
+                    (unsigned int)reply.rebuild_sequence, (unsigned int)reply.directory_sequence);
+            }
+        } else {
+            struct mscpd_dlm_enter_dir entry;
+            status = mscpd_dlm_decode_enter_dir(input, &entry);
+            if (status == MSCPD_WIRE_OK) {
+                (void)printf("ENTER_DIR group=%u access=%u name_bytes=%zu hash=%08" PRIx32
+                    " rebuild=%u directory=%u\n", (unsigned int)entry.group, (unsigned int)entry.access_mode,
+                    entry.name.size, entry.hash, (unsigned int)entry.rebuild_sequence,
+                    (unsigned int)entry.directory_sequence);
+            }
+        }
+        if (status != MSCPD_WIRE_OK) {
+            (void)fprintf(stderr, "ENTER_DIR: %s\n", mscpd_wire_status_name(status));
+            return 2;
+        }
+    }
     if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && !header.response
         && header.function == MSCPD_DLM_GRANTED) {
         struct mscpd_dlm_grant grant;

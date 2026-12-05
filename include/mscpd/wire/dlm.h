@@ -22,7 +22,8 @@ enum mscpd_dlm_function {
     MSCPD_DLM_NEW_LOCK = 1,
     MSCPD_DLM_GRANTED = 2,
     MSCPD_DLM_DEQUEUE = 3,
-    MSCPD_DLM_CONVERT_REQUEST = 7
+    MSCPD_DLM_CONVERT_REQUEST = 7,
+    MSCPD_DLM_ENTER_DIR = 13
 };
 
 struct mscpd_dlm_new_lock {
@@ -38,7 +39,8 @@ struct mscpd_dlm_new_lock {
 };
 
 /* Full P27 lock messages exchanged with P27 and P30 peers. */
-#define MSCPD_DLM_GRANT_SIZE 132U
+#define MSCPD_DLM_P27_SIZE 132U
+#define MSCPD_DLM_GRANT_SIZE MSCPD_DLM_P27_SIZE
 struct mscpd_dlm_grant {
     uint16_t rebuild_sequence, directory_sequence;
     uint32_t master_lock, process_lock;
@@ -66,5 +68,30 @@ enum mscpd_wire_status mscpd_dlm_decode_grant(
 enum mscpd_wire_status mscpd_dlm_encode_grant(
     uint16_t sequence, uint16_t acknowledged, uint32_t response_id,
     const struct mscpd_dlm_grant *grant, struct mscpd_mut_span output);
+
+/* A root resource is keyed by its group, access mode and counted binary name.
+ * The sending cluster member supplies its identity through the SCS path. */
+struct mscpd_dlm_enter_dir {
+    struct mscpd_cluster_header header;
+    uint16_t rebuild_sequence, directory_sequence, group;
+    uint8_t access_mode;
+    uint32_t hash;
+    struct mscpd_span name;
+};
+
+enum mscpd_dlm_dir_result { MSCPD_DIR_DO_LOCAL = 0xf9, MSCPD_DIR_RETRY = 0xfe };
+
+struct mscpd_dlm_enter_dir_reply {
+    struct mscpd_cluster_header header;
+    uint16_t rebuild_sequence, directory_sequence;
+    enum mscpd_dlm_dir_result result;
+};
+
+enum mscpd_wire_status mscpd_dlm_decode_enter_dir(struct mscpd_span input, struct mscpd_dlm_enter_dir *entry);
+enum mscpd_wire_status mscpd_dlm_decode_enter_dir_reply(struct mscpd_span input,
+    struct mscpd_dlm_enter_dir_reply *reply);
+enum mscpd_wire_status mscpd_dlm_encode_enter_dir_reply(uint16_t sequence, uint16_t acknowledged,
+    uint32_t response_id, uint16_t rebuild_sequence, uint16_t directory_sequence,
+    enum mscpd_dlm_dir_result result, struct mscpd_mut_span output);
 
 #endif
