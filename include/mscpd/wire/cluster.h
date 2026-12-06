@@ -112,10 +112,11 @@ enum mscpd_wire_status mscpd_cluster_topology_reply(const struct mscpd_cluster_t
 struct mscpd_cluster_join {
     struct mscpd_cluster_header header;
     uint32_t transaction;
+    uint32_t figure_of_merit;
     uint16_t next_csid, next_node, quorum;
     uint8_t rebuild_type;
     uint16_t quorum_disk_votes;
-    uint64_t formation_time;
+    uint64_t formation_time, current_time, time_differential;
     uint8_t flags, founder[6], member_map[MSCPD_CLUSTER_VECTOR_BYTES];
     uint32_t generation, membership_sequence;
     uint16_t expected_votes, rebuild_sequence, directory_sequence, partial_sequence;
@@ -128,5 +129,8 @@ enum mscpd_wire_status mscpd_cluster_encode_connect(
 /* Read the phase-one join proposal. Acceptance and commit are distinct events. */
 enum mscpd_wire_status mscpd_cluster_decode_join(
     struct mscpd_span input, struct mscpd_cluster_join *result);
+/* Emit a phase-one JOIN on the coordinator's current CM stream. */
+enum mscpd_wire_status mscpd_cluster_encode_join(const struct mscpd_cluster_join *proposal,
+    uint16_t sequence, uint16_t acknowledged, uint32_t response_id, struct mscpd_mut_span output);
 
 #endif

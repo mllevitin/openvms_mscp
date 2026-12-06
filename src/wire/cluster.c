@@ -280,7 +280,9 @@ enum mscpd_wire_status mscpd_cluster_decode_join(
     (void)mscpd_wire_read_le16(input, 22U, &j.quorum);
     j.rebuild_type = input.data[24];
     (void)mscpd_wire_read_le16(input, 26U, &j.quorum_disk_votes);
+    (void)mscpd_wire_read_le32(input, 28U, &j.figure_of_merit);
     (void)mscpd_wire_read_le64(input, 32U, &j.formation_time);
+    (void)mscpd_wire_read_le64(input, 40U, &j.current_time);
     j.flags = input.data[48];
     memcpy(j.founder, input.data + 49U, sizeof(j.founder));
     memcpy(j.member_map, input.data + 55U, sizeof(j.member_map));
@@ -291,7 +293,44 @@ enum mscpd_wire_status mscpd_cluster_decode_join(
     (void)mscpd_wire_read_le16(input, 100U, &j.directory_sequence);
     (void)mscpd_wire_read_le16(input, 102U, &j.partial_sequence);
     (void)mscpd_wire_read_le16(input, 104U, &j.next_node);
+    (void)mscpd_wire_read_le64(input, 106U, &j.time_differential);
     *result = j;
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_cluster_encode_join(const struct mscpd_cluster_join *p,
+    uint16_t sequence, uint16_t acknowledged, uint32_t response_id, struct mscpd_mut_span output)
+{
+    if (!p || !sequence || !response_id || !p->transaction || !output.data) return MSCPD_WIRE_INVALID;
+    if (output.size < MSCPD_CLUSTER_P27_MESSAGE_SIZE) return MSCPD_WIRE_NO_SPACE;
+
+    memset(output.data, 0, MSCPD_CLUSTER_P27_MESSAGE_SIZE);
+    (void)mscpd_wire_write_le16(output, 0U, sequence);
+    (void)mscpd_wire_write_le16(output, 2U, acknowledged);
+    (void)mscpd_wire_write_le32(output, 4U, response_id);
+    output.data[8] = 1U;
+    output.data[9] = 9U;
+    (void)mscpd_wire_write_le32(output, 12U, p->transaction);
+    output.data[16] = 0x40U;
+    output.data[17] = 2U;
+    (void)mscpd_wire_write_le16(output, 20U, p->next_csid);
+    (void)mscpd_wire_write_le16(output, 22U, p->quorum);
+    output.data[24] = p->rebuild_type;
+    (void)mscpd_wire_write_le16(output, 26U, p->quorum_disk_votes);
+    (void)mscpd_wire_write_le32(output, 28U, p->figure_of_merit);
+    (void)mscpd_wire_write_le64(output, 32U, p->formation_time);
+    (void)mscpd_wire_write_le64(output, 40U, p->current_time);
+    output.data[48] = p->flags;
+    memcpy(output.data + 49U, p->founder, sizeof(p->founder));
+    memcpy(output.data + 55U, p->member_map, sizeof(p->member_map));
+    (void)mscpd_wire_write_le32(output, 87U, p->generation);
+    (void)mscpd_wire_write_le32(output, 92U, p->membership_sequence);
+    (void)mscpd_wire_write_le16(output, 96U, p->expected_votes);
+    (void)mscpd_wire_write_le16(output, 98U, p->rebuild_sequence);
+    (void)mscpd_wire_write_le16(output, 100U, p->directory_sequence);
+    (void)mscpd_wire_write_le16(output, 102U, p->partial_sequence);
+    (void)mscpd_wire_write_le16(output, 104U, p->next_node);
+    (void)mscpd_wire_write_le64(output, 106U, p->time_differential);
     return MSCPD_WIRE_OK;
 }
 

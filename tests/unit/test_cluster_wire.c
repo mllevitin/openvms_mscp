@@ -254,7 +254,9 @@ int main(void)
     p[8]=1; p[9]=9; p[12]=0x76; p[15]=0x54; p[16]=0x40; p[17]=2;
     p[20]=0x80; p[22]=2; p[24]=3; p[26]=0xff; p[27]=0xff;
     p[32]=0x89; p[39]=0x76; p[48]=2; p[49]=6; p[55]=10; p[86]=1;
-    p[104]=0x76; p[105]=0x98;
+    p[0]=0x90; p[1]=0x12; p[2]=0x8a; p[3]=0x65; p[4]=0x86; p[7]=0xaf;
+    p[28]=0xa6; p[31]=0x81; p[40]=0x8b; p[47]=0xf2;
+    p[104]=0x76; p[105]=0x98; p[106]=0x89; p[113]=0xff;
     p[87]=3; p[90]=7; p[92]=8; p[95]=9; p[96]=2; p[98]=3; p[100]=4; p[102]=5;
     for (size_t size = 0; size < 114; ++size) {
         CHECK(mscpd_cluster_decode_join((struct mscpd_span){p,size},&j) == MSCPD_WIRE_TRUNCATED);
@@ -266,6 +268,22 @@ int main(void)
     CHECK(j.member_map[0] == 10 && j.member_map[31] == 1 && j.generation == 0x07000003U);
     CHECK(j.membership_sequence == 0x09000008U && j.expected_votes == 2);
     CHECK(j.rebuild_sequence == 3 && j.directory_sequence == 4 && j.partial_sequence == 5);
+    CHECK(j.figure_of_merit == UINT32_C(0x810000a6) && j.current_time == UINT64_C(0xf20000000000008b));
+    CHECK(j.time_differential == UINT64_C(0xff00000000000089));
+    uint8_t encoded[MSCPD_CLUSTER_P27_MESSAGE_SIZE + 2U];
+    memset(encoded, 0xee, sizeof(encoded));
+    struct mscpd_mut_span out = {encoded + 1U, MSCPD_CLUSTER_P27_MESSAGE_SIZE};
+    for (size_t n = 0U; n < out.size; ++n) {
+        CHECK(mscpd_cluster_encode_join(&j, 0x1290U, 0x658aU, UINT32_C(0xaf000086),
+            (struct mscpd_mut_span){out.data, n}) == MSCPD_WIRE_NO_SPACE);
+        CHECK(encoded[1] == 0xee);
+    }
+    CHECK(mscpd_cluster_encode_join(&j, 1U, 0U, 0U, out) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_cluster_encode_join(&j, 0U, 0U, 1U, out) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_cluster_encode_join(&j, j.header.sequence, j.header.acknowledged, j.header.response_id, out) == MSCPD_WIRE_OK);
+    CHECK(!memcmp(out.data, p, 114U));
+    for (size_t n = 114U; n < out.size; ++n) CHECK(out.data[n] == 0U);
+    CHECK(encoded[0] == 0xee && encoded[sizeof(encoded)-1U] == 0xee);
     p[8]=0x81;
     CHECK(mscpd_cluster_decode_join((struct mscpd_span){p,114},&j) == MSCPD_WIRE_UNSUPPORTED);
     p[8]=1; p[16]=0x60;
