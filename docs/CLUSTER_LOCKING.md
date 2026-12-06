@@ -851,6 +851,17 @@ from three to two while the Unix member stayed in the cluster. OpenVMS VAX
 7.3 and Alpha 8.3 both observed the NetBSD path loss and restoration. The
 quorum threshold stayed at two throughout.
 
+A four-member run gave Linux and NetBSD independent paths to the same
+virtual disk. Both OpenVMS systems reported the following vote totals. The
+cluster system IDs and membership of both Unix nodes survived both path
+removals.
+
+| Linux path | NetBSD path | Active watchers | Cluster votes | Quorum |
+| --- | --- | --- | ---: | ---: |
+| Up | Up | Linux and NetBSD | 3 | 2 |
+| Down | Up | NetBSD | 3 | 2 |
+| Down | Down | None | 2 | 2 |
+
 A CM STATUS request reports whether each peer has a quorum file path
 (`qf_noaccess`), is active on that path (`qf_active`), or currently verifies
 the file (`qf_watcher`). The reply also carries the node's dynamic quorum
