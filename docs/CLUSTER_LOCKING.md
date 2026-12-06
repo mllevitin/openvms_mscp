@@ -735,9 +735,10 @@ send credit. Lock traffic that still has a destination in the committed
 view can wait for that member's path.
 
 The reconnect offer reports the committed member count, votes and quorum.
-For the local process, dynamic quorum counts the local node votes and the
-votes on open member connections. A requested local lock release waits while those votes are
-below quorum. The Unix member currently counts node votes only. The
+The Unix member counts its own node votes and votes from members on open
+connections when deciding whether a local lock release can proceed. It also
+counts the committed disk votes while its own quorum disk watcher is active.
+A release waits while the total is below quorum. The
 `--cluster-join` option accepts `--reconnect-seconds N` (1 through 65535,
 default 20). The short-break interval starts when the connection breaks
 and uses the larger of that setting and the peer's advertised maximum VC
@@ -861,6 +862,29 @@ removals.
 | Up | Up | Linux and NetBSD | 3 | 2 |
 | Down | Up | NetBSD | 3 | 2 |
 | Down | Down | None | 2 | 2 |
+
+The following tests crossed the quorum threshold with an EX conversion already
+queued. Each Unix watcher had zero node votes. Its network connection stayed
+up while its only disk path was removed and restored.
+
+| Lock clients | Sole disk watcher | Node votes | Disk votes | Quorum | Votes before, during and after path loss |
+| --- | --- | ---: | ---: | ---: | --- |
+| VAX/VMS 7.3 | VAX/VMS 7.3 | 1 | 1 | 2 | 2 → 1 → 2 |
+| OpenVMS Alpha 8.3 | Linux x86-64, then NetBSD amd64 in separate runs | 1 | 1 | 2 | 2 → 1 → 2 |
+| OpenVMS Alpha 8.3 | Linux x86-64, then NetBSD amd64 in separate runs | 2 | 1 | 3 | 3 → 2 → 3 |
+
+On the client system, one process held EX and a second queued its conversion
+to EX. In each healthy control the waiting process acquired EX within 1.2
+seconds of the input authorizing the holder to release it. In the path-loss
+runs the same input arrived below quorum. The waiting process received no
+grant during the observation interval of over eight seconds. When the same
+disk returned, the conversion completed once, the contender verified all
+16 bytes written by the holder, and both processes returned normal status.
+
+For the Unix-watcher cases, Alpha reported loss and restoration of dynamic
+quorum. An independent VAX kernel measurement recorded the corresponding
+vote count and threshold. These checks distinguish the committed cluster
+vote total from the consumer's ability to continue processing locks.
 
 A CM STATUS request reports whether each peer has a quorum file path
 (`qf_noaccess`), is active on that path (`qf_active`), or currently verifies
