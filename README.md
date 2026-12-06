@@ -84,6 +84,7 @@ Linux target host. See [Docker's multi-stage build documentation](https://docs.d
 ## Documentation
 
 - [Architecture and request lifecycle](docs/ARCHITECTURE.md)
+- [Performance TODO and zero-copy plan](docs/TODO.md)
 - [OpenVMS cluster locking, RMS tests, and the experimental Unix DLM client](docs/CLUSTER_LOCKING.md)
 - [Complete YAML and CLI configuration reference](docs/CONFIGURATION.md)
 - [Installation, operation, and troubleshooting](docs/OPERATIONS.md)
