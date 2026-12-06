@@ -323,6 +323,7 @@ struct active_runtime {
     uint64_t admission_start_ms, admission_reference_time, search_expiration;
     bool proposal_seen, admission_released;
     uint16_t directory_weights[MSCPD_CLUSTER_SLOTS];
+    struct mscpd_dlm_search_owner search_owner;
     uint32_t response_serial;
     struct mscpd_directory_store *directory_store;
     uint64_t ppd_incarnation;
@@ -4841,13 +4842,26 @@ static bool release_process_lock(struct active_runtime *runtime)
     return true;
 }
 
+static bool send_search(void *context, uint32_t destination, bool redo, const struct mscpd_dlm_search *message)
+{
+    struct active_peer *peer = destination_member(context, destination);
+    if (!peer) return false;
+    uint8_t bytes[MSCPD_DLM_P27_SIZE];
+    struct mscpd_mut_span output = {bytes, sizeof(bytes)};
+    uint16_t sequence = mscpd_cm_next(peer->cm_stream.sent);
+    enum mscpd_wire_status status = redo
+        ? mscpd_dlm_encode_redo_search(sequence, peer->cm_stream.received, message, output)
+        : mscpd_dlm_encode_search(sequence, peer->cm_stream.received, message, output);
+    return status == MSCPD_WIRE_OK && send_cm_message(peer, bytes);
+}
+
 static bool process_lock_message(struct active_peer *peer, struct mscpd_span input,
     const struct mscpd_cluster_header *header)
 {
     struct active_runtime *runtime = peer->runtime;
     struct mscpd_dlm_grant *lock = &runtime->process_lock;
     const struct mscpd_join *join = runtime->admission;
-    if (runtime->lock_master != peer || !peer->cluster_link.connected) {
+    if (!peer->cluster_link.connected) {
         return false;
     }
     if (header->function == MSCPD_DLM_SEARCH_DEADLOCK) {
@@ -4861,14 +4875,23 @@ static bool process_lock_message(struct active_peer *peer, struct mscpd_span inp
         if (origin >= MSCPD_CLUSTER_SLOTS || join->members[origin].csid != search.origin_csid) {
             return false;
         }
-        /* This process owns only one lock. Walking its other waiting locks
-         * yields an empty set. A search racing dequeue also ends here. */
-        if (search.next_lock == lock->process_lock) {
+        struct mscpd_dlm_process_copy copy = {
+            .lock_id = lock->process_lock, .master_lock = lock->master_lock,
+            .master_csid = runtime->lock_master ? member_csid(runtime->lock_master) : 0U,
+            .remastering = runtime->remaster.phase != RM_IDLE && runtime->remaster.phase != RM_ACCEPTED
+        };
+        if (runtime->lock_phase == LOCK_WAITING) copy.state = MSCPD_LOCK_WAITING;
+        else if (runtime->lock_phase == LOCK_HELD) copy.state = MSCPD_LOCK_GRANTED;
+        if (!mscpd_dlm_search_process(&runtime->search_expiration, &runtime->search_owner,
+                mscpd_directory_local(runtime->directory_store), &copy, &search, send_search, runtime)) return false;
+        if (copy.lock_id == search.next_lock && copy.state != MSCPD_LOCK_FREE && !copy.remastering
+            && search.expiration == runtime->search_owner.visited_expiration) {
             (void)printf("layer=dlm action=search_end process_lock=%08" PRIx32 " origin=%08" PRIx32 "\n",
                 search.next_lock, search.origin_csid);
         }
         return true;
     }
+    if (runtime->lock_master != peer) return false;
     if (header->response) {
         struct mscpd_dlm_lock_reply reply;
         if (runtime->lock_phase != LOCK_REQUESTED || header->response_id != runtime->lock_response_id
@@ -4968,6 +4991,7 @@ static bool recovery_message(struct active_peer *peer, struct mscpd_span input,
             mscpd_directory_store_destroy(runtime->directory_store);
             runtime->directory_store = rebuilt;
             runtime->search_expiration = 0U;
+            runtime->search_owner.visited_expiration = 0U;
         }
         if (!header->response) {
             (void)printf("layer=cluster action=recovery_step transaction=%" PRIu32 " step=%" PRIu32 "\n",

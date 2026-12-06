@@ -8,6 +8,76 @@
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "Line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 
+struct emitted {
+    uint32_t destination;
+    bool redo;
+    struct mscpd_dlm_search message;
+};
+
+struct output_log {
+    size_t count;
+    struct emitted rows[8];
+};
+
+static bool emit(void *context, uint32_t destination, bool redo, const struct mscpd_dlm_search *message)
+{
+    struct output_log *log = context;
+    if (log->count == sizeof(log->rows) / sizeof(log->rows[0])) return false;
+    log->rows[log->count++] = (struct emitted){destination, redo, *message};
+    return true;
+}
+
+static int test_process_search(void)
+{
+    struct mscpd_dlm_search_owner owner = {.priority = 17};
+    struct mscpd_dlm_process_copy granted = {.lock_id=101, .state=MSCPD_LOCK_GRANTED};
+    struct mscpd_dlm_process_copy waiting = {.next=&granted, .lock_id=102, .master_csid=21, .master_lock=11,
+        .state=MSCPD_LOCK_WAITING};
+    struct mscpd_dlm_process_copy converting = {.next=&waiting, .lock_id=103, .master_csid=22, .master_lock=11,
+        .state=MSCPD_LOCK_CONVERTING};
+    struct mscpd_dlm_process_copy ignored = {.next=&converting, .lock_id=104, .state=MSCPD_LOCK_WAITING,
+        .no_deadlock_wait=true};
+    struct mscpd_dlm_search search = {.next_lock=101, .origin_lock=301, .origin_csid=9, .origin_pid=41,
+        .task_pid=42, .expiration=900, .victim_priority=17, .victim_lock=401, .victim_csid=12};
+    uint64_t latest = 0;
+    struct output_log log = {0};
+
+    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&ignored,&search,emit,&log));
+    CHECK(latest==900 && owner.visited_expiration==900 && log.count==2);
+    CHECK(log.rows[0].destination==22 && log.rows[1].destination==21);
+    for (size_t i=0; i<log.count; ++i) {
+        const struct mscpd_dlm_search *next = &log.rows[i].message;
+        CHECK(!log.rows[i].redo && next->next_lock==11 && next->victim_csid==15);
+        CHECK(next->victim_lock==(i==0 ? 103U : 102U) && next->victim_priority==17);
+        CHECK(next->origin_lock==301 && next->origin_csid==9 && next->origin_pid==41 && next->task_pid==42);
+        CHECK(next->expiration==900);
+    }
+    search.next_lock=102;
+    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&ignored,&search,emit,&log) && log.count==2);
+    search.expiration=901;
+    search.victim_priority=0;
+    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&ignored,&search,emit,&log));
+    CHECK(log.count==3 && log.rows[2].message.victim_csid==12 && log.rows[2].message.victim_lock==401);
+    search.next_lock=101;
+    search.expiration=902;
+    converting.remastering=true;
+    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&ignored,&search,emit,&log));
+    CHECK(log.count==5 && !log.rows[3].redo && log.rows[3].destination==21);
+    CHECK(log.rows[4].redo && log.rows[4].destination==9 && log.rows[4].message.lifetime==0);
+    search.expiration=800;
+    search.lifetime=2;
+    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&ignored,&search,emit,&log));
+    CHECK(log.count==6 && log.rows[5].redo && log.rows[5].destination==9 && log.rows[5].message.lifetime==3);
+    CHECK(latest==902 && owner.visited_expiration==902);
+    granted.remastering=true;
+    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&ignored,&search,emit,&log));
+    CHECK(log.count==7 && log.rows[6].redo && log.rows[6].message.lifetime==2);
+    search.next_lock=999;
+    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&ignored,&search,emit,&log) && log.count==7);
+    CHECK(search.victim_lock==401 && search.origin_lock==301 && search.lifetime==2);
+    return 0;
+}
+
 int main(void)
 {
     uint8_t input[MSCPD_DLM_P27_SIZE + 1U] = {0}, output[MSCPD_DLM_P27_SIZE + 1U] = {0};
@@ -45,5 +115,5 @@ int main(void)
     request.data[18] = 0U;
     CHECK(mscpd_dlm_timestamp_request(&expiration, stamp, csid, 3, 5, msg, 11, 8, request));
     CHECK(expiration == stamp + 500000U && request.data[9] == MSCPD_DLM_SEARCH_DEADLOCK);
-    return 0;
+    return test_process_search();
 }

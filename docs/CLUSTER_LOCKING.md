@@ -568,12 +568,18 @@ use the issuer sends REDO_SRCH for the original lock. A directory rebuild
 resets the issuer's expiration. Issuing the timestamp starts the search.
 Following dependencies and choosing a victim are separate operations.
 
-OpenVMS can start a distributed deadlock search while a conflicting request
-remains queued. When the master sends SRCHDLCK to the Unix process holding
-EX, the search identifies the process lock by its local lock ID. The
-single-lock client has no other waiting locks, so this branch of the search
-ends there. EX stays held until its owner releases it. A cycle involving
-multiple locks owned by one Unix process needs a wait-for graph.
+An incoming SRCHDLCK names a process lock by its local LKID. The process
+search follows the owner's other waiting and converting locks to their masters.
+Each hop carries the receiving master's LKID, the original search identity
+and its timestamp. A lower deadlock priority wins. A zero-priority candidate
+already in the message stays selected. A search preempted by a newer timestamp
+requests a retry at the origin with a longer lifetime. An owner visited twice
+under the same timestamp follows its waits once.
+
+The one-lock command-line client has no other waiting locks while it holds
+EX. The search ends at that owner and EX stays held until the application
+releases it. The multi-lock traversal is tested in the DLM library. A live
+cycle with an application owning multiple Unix locks is a separate check.
 
 To exercise this path, seed a resource on one OpenVMS member and acquire EX
 from Unix with `--cluster-wait-ex NAME --release-on-input`. On the other
