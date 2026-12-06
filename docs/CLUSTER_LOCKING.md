@@ -525,3 +525,26 @@ present. On both Unix platforms, replaying an OpenVMS exchange accepted the
 captured score of 514 and declined a modified proposal with a score of 513.
 This exercises the membership library. Recovery of a live Unix process lock
 through a departing and returning voter still requires an end-to-end test.
+
+### Fatal local membership errors
+
+In `--cluster-join` mode, the Unix member restarts its complete process image
+if an open CM connection belongs to a different incarnation of the same SCS system than
+the established path. A first connection and a peer returning after its CM
+connection closed have separate lifecycles. A single PPD offer cannot update
+the identity bound to an open connection.
+
+The member logs the cause, stops servicing requests, closes its transports
+and backends, and executes the daemon again with its original arguments.
+The PID stays available to the service manager. The new image generates its
+own incarnation and performs a fresh admission. Process locks, grants, value
+blocks and CM sequence numbers from the old image have no owner in the new
+image. Surviving cluster members perform their normal owner-loss recovery.
+An operator stop takes precedence if requested during cleanup.
+
+On Linux x86-64 and NetBSD amd64, a test build introduced a one-time mismatch
+in its own open-connection record while holding an exclusive lock. The VMS
+waiter received the lock with an invalid value block, published a replacement
+and verified all 16 bytes. The restarted Unix executable kept its PID, joined
+under a different incarnation and obtained a fresh exclusive lock with the
+published bytes. Fault injection is confined to the test build.

@@ -12,9 +12,15 @@ struct mscpd_cluster_initial {
     uint8_t local_system[6], remote_system[6];
     uint16_t local_max_message, remote_max_message;
     struct mscpd_cluster_connect local;
+    uint64_t open_incarnation; /* Identity of the confirmed CM connection. */
     bool outbound_pending;
     bool connected;
 };
+
+/* Both identities come from locally established paths to the same SCS
+ * system. A closed connection retains no claim on the next incarnation. */
+bool mscpd_cluster_incarnation_conflict(const struct mscpd_cluster_initial *link,
+    uint64_t established_incarnation);
 
 /* SCS negotiation callback. On success, the local endpoint's own data is
  * returned. Record a connected peer only after the SCS ACCEPT completes. */

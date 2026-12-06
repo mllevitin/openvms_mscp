@@ -11,6 +11,13 @@
 #define CLUSTER_P27 27U
 #define CLUSTER_P30 30U
 
+bool mscpd_cluster_incarnation_conflict(const struct mscpd_cluster_initial *link,
+    uint64_t established_incarnation)
+{
+    return link && link->connected && link->open_incarnation && established_incarnation
+        && link->open_incarnation != established_incarnation;
+}
+
 static bool valid_endpoints(const struct mscpd_cluster_initial *link)
 {
     static const uint8_t zero[6] = {0};

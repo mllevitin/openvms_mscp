@@ -27,4 +27,9 @@ enum mscpd_shutdown_action {
 enum mscpd_shutdown_action mscpd_shutdown_step(
     struct mscpd_shutdown *state, bool requested, uint64_t now_ms, bool busy);
 
+/* Called after the old member has closed its transports and backends.
+ * On success the new process image begins at main. On failure return -1
+ * with errno set, so the caller can report the failure to its supervisor. */
+int mscpd_restart_process(char *const argv[]);
+
 #endif

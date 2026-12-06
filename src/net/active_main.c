@@ -267,6 +267,7 @@ struct active_peer {
     uint64_t link_address_updates;
     uint64_t link_address_restarts;
     uint64_t remote_ppd_incarnation;
+    uint64_t negotiating_incarnation;
     uint64_t service_discovery_deadline_ms;
     uint64_t service_discovery_restarts;
     uint8_t service_discovery_pending;
@@ -306,6 +307,7 @@ struct active_runtime {
     uint64_t now_ms;
     bool failed;
     bool shutting_down;
+    bool fatal_cm_restart;
     uint64_t unrouted_frames;
     struct active_peer peers[ACTIVE_MAX_PEERS];
     size_t peer_count;
@@ -3606,7 +3608,8 @@ static bool ppd_identity_accept(
     static const uint8_t zero[6];
     size_t index;
 
-    if (value->protocol != 1U
+    if ((runtime->options.cluster_probe == CLUSTER_JOIN && value->software_incarnation == 0U)
+        || value->protocol != 1U
         || value->max_datagram != ACTIVE_PPD_MAX_DATAGRAM
         || value->max_message != ACTIVE_PPD_MAX_MESSAGE
         || memcmp(value->system_id, zero, sizeof(zero)) == 0
@@ -3618,6 +3621,16 @@ static bool ppd_identity_accept(
         if (memcmp(value->system_id, active_peer->remote_scs_system_id,
                 sizeof(value->system_id)) != 0) {
             return false;
+        }
+        if (runtime->options.cluster_probe == CLUSTER_JOIN) {
+            /* An individual PPD offer cannot replace an established SCS
+             * identity. Publish a new incarnation when the path opens. */
+            if (active_peer->negotiating_incarnation
+                && active_peer->negotiating_incarnation != value->software_incarnation) {
+                return false;
+            }
+            active_peer->negotiating_incarnation = value->software_incarnation;
+            return true;
         }
         if (!active_peer->remote_ppd_incarnation_known
             || active_peer->remote_ppd_incarnation
@@ -3648,6 +3661,10 @@ static bool ppd_identity_accept(
     memcpy(active_peer->remote_scs_system_id, value->system_id,
         sizeof(active_peer->remote_scs_system_id));
     active_peer->scs_identity_known = true;
+    if (runtime->options.cluster_probe == CLUSTER_JOIN) {
+        active_peer->negotiating_incarnation = value->software_incarnation;
+        return true;
+    }
     active_peer->remote_ppd_incarnation = value->software_incarnation;
     active_peer->remote_ppd_incarnation_known = true;
     active_peer->service_discovery_recovery_used = false;
@@ -3706,12 +3723,33 @@ static bool open_remote_service(struct active_peer *peer)
         == MSCPD_SCS_SESSION_OK;
 }
 
+static bool member_path_consistent(struct active_peer *peer)
+{
+    struct active_runtime *runtime = peer->runtime;
+    if (runtime->options.cluster_probe == CLUSTER_JOIN && mscpd_cluster_incarnation_conflict(
+            &peer->cluster_link, peer->remote_ppd_incarnation)) {
+        (void)fprintf(stderr, "layer=cluster action=fatal_restart reason=open_incarnation_conflict peer=%zu\n",
+            peer->index);
+        runtime->fatal_cm_restart = true;
+        runtime->failed = true;
+        return false;
+    }
+    return true;
+}
+
 static void update_ppd_open(struct active_peer *active_peer)
 {
     struct active_runtime *runtime = active_peer->runtime;
 
     if (!active_peer->ppd_opened && active_peer->ppd_start_received
         && active_peer->ppd_stack_received && active_peer->ppd_ack_received) {
+        if (runtime->options.cluster_probe == CLUSTER_JOIN) {
+            active_peer->remote_ppd_incarnation = active_peer->negotiating_incarnation;
+            active_peer->remote_ppd_incarnation_known = active_peer->remote_ppd_incarnation != 0U;
+            if (!member_path_consistent(active_peer)) {
+                return;
+            }
+        }
         if (!active_peer->scs_identity_known || !attach_mscp_host(active_peer)) {
             runtime->failed = true;
             return;
@@ -4077,6 +4115,9 @@ static void process_tmscp_action(
 
 static bool send_cm_message(struct active_peer *peer, const uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE])
 {
+    if (!member_path_consistent(peer)) {
+        return false;
+    }
     enum mscpd_scs_session_status sent = mscpd_scs_session_send_application(peer->scs,
         peer->outbound_connection, (struct mscpd_span){bytes, MSCPD_CLUSTER_P27_MESSAGE_SIZE},
         peer->runtime->now_ms, process_scs_action, peer);
@@ -4823,6 +4864,7 @@ static bool handle_cluster_connect(struct active_peer *peer, const struct mscpd_
             (void)printf("layer=cluster node=%s action=initial_accept version=%u eco=%u members=%u quorum=%u\n",
                 peer->remote_node_name, (unsigned int)offer.version, (unsigned int)offer.eco,
                 (unsigned int)offer.members, (unsigned int)offer.quorum);
+            peer->cluster_link.open_incarnation = peer->remote_ppd_incarnation;
             peer->cm_offer = offer;
             if (peer->runtime->options.cluster_probe >= CLUSTER_STATUS) {
                 return true;
@@ -4837,7 +4879,7 @@ static bool handle_cluster_connect(struct active_peer *peer, const struct mscpd_
     case MSCPD_SCS_ACTION_APPLICATION: {
         struct mscpd_cluster_status report;
         if (peer->runtime->options.cluster_probe >= CLUSTER_PREPARE && peer->cluster_link.connected) {
-            return receive_candidate_message(peer, action->bytes);
+            return member_path_consistent(peer) && receive_candidate_message(peer, action->bytes);
         }
         if (peer->runtime->options.cluster_probe < CLUSTER_STATUS || !peer->cluster_link.connected
             || peer->outbound_verified) {
@@ -5418,6 +5460,7 @@ static void process_action(void *context, const struct mscpd_nisca_action *actio
                 active_peer->vc_generation, process_scs_action, active_peer);
         }
         active_peer->channel_opened = false;
+        active_peer->negotiating_incarnation = 0U;
         active_peer->ppd_start_received = false;
         active_peer->ppd_stack_received = false;
         active_peer->ppd_ack_received = false;
@@ -6761,5 +6804,19 @@ cleanup:
     }
     destroy_peer_protocols(&runtime);
     clear_secret(runtime.authorization, sizeof(runtime.authorization));
+    if (runtime.fatal_cm_restart) {
+        /* Cleanup is complete. A stop arriving during exec must still take
+         * effect, including the interval before the next image sets handlers. */
+        if (signal(SIGTERM, SIG_DFL) == SIG_ERR || signal(SIGINT, SIG_DFL) == SIG_ERR) {
+            perror("Restoring stop signal dispositions");
+            return EXIT_FAILURE;
+        }
+        if (stop_requested) {
+            return EXIT_SUCCESS;
+        }
+        (void)mscpd_restart_process(argv);
+        perror("Restarting the cluster member");
+        return EXIT_FAILURE;
+    }
     return success ? EXIT_SUCCESS : EXIT_FAILURE;
 }

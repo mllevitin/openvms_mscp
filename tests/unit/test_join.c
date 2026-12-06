@@ -479,6 +479,12 @@ int main(void)
     CHECK(test_directory_store() == 0);
     CHECK(test_directory_routing() == 0);
     CHECK(test_initial_connect() == 0);
+    struct mscpd_cluster_initial link = {.connected = true, .open_incarnation = 1001U};
+    CHECK(!mscpd_cluster_incarnation_conflict(&link, 1001U));
+    CHECK(!mscpd_cluster_incarnation_conflict(&link, 0U));
+    CHECK(mscpd_cluster_incarnation_conflict(&link, 1002U));
+    link.connected = false;
+    CHECK(!mscpd_cluster_incarnation_conflict(&link, 1002U));
     const struct mscpd_cluster_identity local = {{2, 1}, UINT64_C(0x100000002)};
     const struct mscpd_cluster_identity peer = {{3, 1}, UINT64_C(0x200000003)};
     struct mscpd_cluster_identity stale = local;
