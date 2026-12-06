@@ -3740,8 +3740,37 @@ static void test_incoming_member_reconnect(void)
     free(runtime);
 }
 
+static void test_quorum_watcher_disconnect(void)
+{
+    struct active_runtime *runtime = calloc(1U, sizeof(*runtime));
+    struct mscpd_join view = {.phase = MSCPD_JOIN_REBUILD, .released_step = 12U};
+    CHECK(runtime != NULL);
+    if (runtime == NULL) {
+        return;
+    }
+    runtime->options.cluster_probe = CLUSTER_JOIN;
+    runtime->options.quorum_disk = "quorum-test";
+    runtime->admission = &view;
+    runtime->admission_released = true;
+    runtime->disk_io.active = true;
+    runtime->disk_io.watcher = true;
+    runtime->peer_count = 1U;
+    struct active_peer *peer = &runtime->peers[0];
+    peer->runtime = runtime;
+    peer->cm_has_status = true;
+    peer->cluster_link.connected = true;
+    /* disconnect_members has requested SCS disconnect. The confirmation
+     * that clears cluster_link.connected is still outstanding. */
+    peer->outbound_verified = true;
+    CHECK(tick_quorum_disk(runtime));
+    CHECK(!runtime->disk_io.active && !runtime->disk_io.watcher);
+    CHECK(!runtime->disk_io.running && peer->cm_stream.count == 0U);
+    free(runtime);
+}
+
 int main(void)
 {
+    test_quorum_watcher_disconnect();
     test_cluster_password_file();
     test_local_identity_resolution();
     test_service_options();

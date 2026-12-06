@@ -5895,7 +5895,9 @@ static bool tick_quorum_disk(struct active_runtime *runtime)
         (unsigned int)io->active, (unsigned int)io->watcher);
     for (size_t i = 0; i < runtime->peer_count; ++i) {
         struct active_peer *peer = &runtime->peers[i];
-        if (peer->cluster_link.connected && peer->cm_has_status && !send_local_status(peer)) return false;
+        /* SCS can already be disconnecting while CM awaits confirmation. */
+        if (peer->cluster_link.connected && peer->cm_has_status && !peer->outbound_verified
+            && !send_local_status(peer)) return false;
     }
     return true;
 }

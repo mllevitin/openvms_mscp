@@ -886,6 +886,15 @@ quorum. An independent VAX kernel measurement recorded the corresponding
 vote count and threshold. These checks distinguish the committed cluster
 vote total from the consumer's ability to continue processing locks.
 
+A further test placed the EX holder and resource master on the Unix watcher.
+An Alpha process queued an EX conversion. A second Alpha process held NL and
+verified the master's cluster system ID with GETLKI. When the last disk path
+disappeared, the Unix member deferred its local release with two votes and a
+quorum of three. Restoring that path allowed the Alpha waiter to acquire EX
+once and verify the 16-byte value published by Unix. Linux x86-64 and NetBSD
+amd64 each passed this sequence. After both node votes again sufficed, each
+Unix member closed its two SCS sessions with the disk still attached.
+
 A CM STATUS request reports whether each peer has a quorum file path
 (`qf_noaccess`), is active on that path (`qf_active`), or currently verifies
 the file (`qf_watcher`). The reply also carries the node's dynamic quorum
