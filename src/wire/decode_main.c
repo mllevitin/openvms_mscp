@@ -368,6 +368,18 @@ static int print_cluster(struct mscpd_span input)
         }
         (void)putchar('\n');
     }
+    if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && !header.response && header.function == MSCPD_DLM_DEADLOCK_FOUND) {
+        struct mscpd_dlm_deadlock_found notice;
+        status = mscpd_dlm_decode_deadlock_found(input, &notice);
+        if (status != MSCPD_WIRE_OK) {
+            (void)fprintf(stderr, "DLCKFND: %s\n", mscpd_wire_status_name(status));
+            return 2;
+        }
+        (void)printf("DLCKFND victim_lock=%08" PRIx32 " victim_csid=%08" PRIx32
+            " origin_lock=%08" PRIx32 " origin_csid=%08" PRIx32 " lifetime=%u rebuild=%u directory=%u\n",
+            notice.victim_lock, notice.victim_csid, notice.origin_lock, notice.origin_csid,
+            (unsigned int)notice.lifetime, (unsigned int)notice.rebuild_sequence, (unsigned int)notice.directory_sequence);
+    }
     if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && !header.response && header.function == MSCPD_DLM_REMOVE_DIR) {
         mscpd_dlm_directory_record record;
         status = mscpd_dlm_decode_remove_dir(input, &record);

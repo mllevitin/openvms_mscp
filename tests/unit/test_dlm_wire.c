@@ -8,6 +8,41 @@
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; } } while (0)
 
+static int test_deadlock_found(void)
+{
+    uint8_t bytes[MSCPD_DLM_P27_SIZE + 2U] = {0};
+    struct mscpd_span input = {bytes + 1U, MSCPD_DLM_P27_SIZE};
+    struct mscpd_mut_span out = {bytes + 1U, input.size};
+    struct mscpd_dlm_deadlock_found notice = {0};
+    out.data[8] = MSCPD_CLUSTER_LOCK_MANAGER;
+    out.data[9] = MSCPD_DLM_DEADLOCK_FOUND;
+    out.data[12] = 4U;
+    out.data[14] = 17U;
+    out.data[18] = 2U;
+    (void)mscpd_wire_write_le32(out, 44U, UINT32_C(0x70001029));
+    (void)mscpd_wire_write_le32(out, 48U, UINT32_C(0x00030041));
+    memset(out.data + 32, 0xab, 12); /* Expiration and priority are unused. */
+    for (size_t size = 0; size < input.size; ++size)
+        CHECK(mscpd_dlm_decode_deadlock_found((struct mscpd_span){input.data, size}, &notice) != MSCPD_WIRE_OK);
+    CHECK(mscpd_dlm_decode_deadlock_found(input, &notice) == MSCPD_WIRE_OK);
+    CHECK(!notice.origin_csid && !notice.origin_lock && notice.victim_lock == UINT32_C(0x70001029));
+    CHECK(notice.victim_csid == UINT32_C(0x00030041) && notice.rebuild_sequence == 4U
+        && notice.directory_sequence == 17U && notice.lifetime == 2U);
+    out.data[28] = 5U;
+    CHECK(mscpd_dlm_decode_deadlock_found(input, &notice) == MSCPD_WIRE_INVALID);
+    CHECK(notice.origin_csid == 0U);
+    (void)mscpd_wire_write_le32(out, 24U, UINT32_C(0xa10028));
+    CHECK(mscpd_dlm_decode_deadlock_found(input, &notice) == MSCPD_WIRE_OK);
+    CHECK(notice.origin_csid == 5U && notice.origin_lock == UINT32_C(0xa10028));
+    out.data[4] = 1U;
+    CHECK(mscpd_dlm_decode_deadlock_found(input, &notice) == MSCPD_WIRE_INVALID);
+    out.data[4] = 0U;
+    (void)mscpd_wire_write_le32(out, 44U, 0U);
+    CHECK(mscpd_dlm_decode_deadlock_found(input, &notice) == MSCPD_WIRE_INVALID);
+    CHECK(notice.victim_lock == UINT32_C(0x70001029));
+    return 0;
+}
+
 static int test_deadlock_search(void)
 {
     uint8_t storage[MSCPD_DLM_P27_SIZE + 2U] = {0};
@@ -494,6 +529,7 @@ int main(void)
     CHECK(test_remaster_messages() == 0);
     CHECK(test_rebuilt_process_lock() == 0);
     CHECK(test_deadlock_search() == 0);
+    CHECK(test_deadlock_found() == 0);
     CHECK(test_root_request() == 0);
     CHECK(test_grant() == 0);
     CHECK(test_process_lock() == 0);

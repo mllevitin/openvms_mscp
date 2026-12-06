@@ -30,6 +30,7 @@ enum mscpd_dlm_function {
     MSCPD_DLM_REBLDLOCK = 8,
     MSCPD_DLM_TIMESTAMP_REQUEST = 9,
     MSCPD_DLM_SEARCH_DEADLOCK = 10,
+    MSCPD_DLM_DEADLOCK_FOUND = 11,
     MSCPD_DLM_REDO_SEARCH = 12,
     MSCPD_DLM_ENTER_DIR = 13,
     MSCPD_DLM_RM_REQ = 14,
@@ -52,6 +53,17 @@ struct mscpd_dlm_search {
     uint32_t victim_priority, victim_lock, victim_csid;
     uint32_t next_lock, task_pid;
 };
+
+/* The victim LKID is local to the process member. If origin_csid is zero,
+ * the detecting master started a local search and needs no remote retry. */
+struct mscpd_dlm_deadlock_found {
+    uint16_t rebuild_sequence, directory_sequence;
+    uint8_t lifetime;
+    uint32_t origin_lock, origin_csid;
+    uint32_t victim_lock, victim_csid;
+};
+enum mscpd_wire_status mscpd_dlm_decode_deadlock_found(struct mscpd_span input,
+    struct mscpd_dlm_deadlock_found *notice);
 
 enum mscpd_wire_status mscpd_dlm_decode_search(struct mscpd_span input, struct mscpd_dlm_search *search);
 enum mscpd_wire_status mscpd_dlm_decode_timestamp_request(struct mscpd_span input, struct mscpd_dlm_search *search);

@@ -346,6 +346,27 @@ static enum mscpd_wire_status standard_header(struct mscpd_span input, uint8_t f
     return status == MSCPD_WIRE_OK ? check_standard_message(input, header, function, response, one_way) : status;
 }
 
+enum mscpd_wire_status mscpd_dlm_decode_deadlock_found(struct mscpd_span input,
+    struct mscpd_dlm_deadlock_found *notice)
+{
+    struct mscpd_cluster_header header;
+    struct mscpd_dlm_deadlock_found decoded = {0};
+    if (!notice) return MSCPD_WIRE_INVALID;
+    enum mscpd_wire_status status = standard_header(input, MSCPD_DLM_DEADLOCK_FOUND, false, true, &header);
+    if (status != MSCPD_WIRE_OK) return status;
+    (void)mscpd_wire_read_le16(input, 12U, &decoded.rebuild_sequence);
+    (void)mscpd_wire_read_le16(input, 14U, &decoded.directory_sequence);
+    decoded.lifetime = input.data[18];
+    (void)mscpd_wire_read_le32(input, 28U, &decoded.origin_csid);
+    if (decoded.origin_csid) (void)mscpd_wire_read_le32(input, 24U, &decoded.origin_lock);
+    (void)mscpd_wire_read_le32(input, 44U, &decoded.victim_lock);
+    (void)mscpd_wire_read_le32(input, 48U, &decoded.victim_csid);
+    if (!decoded.victim_lock || !decoded.victim_csid || (decoded.origin_csid && !decoded.origin_lock))
+        return MSCPD_WIRE_INVALID;
+    *notice = decoded;
+    return MSCPD_WIRE_OK;
+}
+
 enum mscpd_wire_status mscpd_dlm_decode_lock_reply(struct mscpd_span input,
     struct mscpd_dlm_lock_reply *reply)
 {
