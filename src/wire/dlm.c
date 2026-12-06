@@ -647,3 +647,15 @@ enum mscpd_wire_status mscpd_dlm_encode_remaster_complete(uint16_t sequence, uin
     return encode_root_message(MSCPD_DLM_RM_COMPLETE, sequence, ack, response_id, rebuild, partial,
         group, access_mode, name, output);
 }
+
+enum mscpd_wire_status mscpd_dlm_encode_remaster_done(uint16_t sequence, uint16_t ack, uint16_t rebuild,
+    uint16_t partial, uint16_t expected_done, uint16_t group, uint8_t access_mode, struct mscpd_span name,
+    struct mscpd_mut_span output)
+{
+    enum mscpd_wire_status status = encode_root_message(MSCPD_DLM_RM_RBLD_DONE, sequence, ack, 0U, rebuild,
+        partial, group, access_mode, name, output);
+    if (status == MSCPD_WIRE_OK) {
+        (void)mscpd_wire_write_le16(output, 28U, expected_done);
+    }
+    return status;
+}

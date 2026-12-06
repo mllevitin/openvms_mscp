@@ -234,8 +234,20 @@ decoder accepts both P27 `ENTER_DIR` requests and responses.
 In two reference joins, OpenVMS registered directory entries after step 4
 and before step 5. Linux x86-64 and NetBSD amd64 replayed the registrations
 from a VAX rejoin, compared each generated response with the OpenVMS result
-and verified the stored resource master. The Unix admission diagnostic still
-stops before membership commitment.
+and verified the stored resource master. Those two reference runs exercised the registration codec. Subsequent
+Linux and NetBSD runs completed admission and served lookups after commitment.
+
+### Moving a resource between two remote masters
+
+During an elective move, a Unix member that holds the directory entry tracks
+the transfer with that entry. On `RM_SHUTDOWN` it records the proposed master
+and the original rebuild generations. Until `RM_RBLD_START`, a lookup from the
+proposed master receives `RETRY`. Requests from other members are redirected
+to the proposed master. On START the directory changes the recorded CSID and
+sends `RM_RBLD_DONE` to the new master with a zero expected count. The new
+master's `RM_COMPLETE` releases the entry for removal. The old master cannot
+remove the entry during the transfer. A Unix process that owns a lock on the
+moving tree also needs to rebuild its process copy.
 
 ### Root lookup and directory removal
 

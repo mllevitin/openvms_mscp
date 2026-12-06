@@ -53,4 +53,15 @@ enum mscpd_directory_removal { MSCPD_DIRECTORY_REMOVED, MSCPD_DIRECTORY_STALE, M
 enum mscpd_directory_removal mscpd_directory_remove(struct mscpd_directory_store *store,
     uint32_t sender, const mscpd_dlm_directory_record *request);
 
+/* A participant holding only the directory entry changes the CSID without
+ * creating a local lock. A nonzero done_to selects the one-way RBLD_DONE. */
+struct mscpd_directory_remaster_action {
+    enum mscpd_dlm_remaster_result reply;
+    uint32_t done_to;
+    uint16_t rebuild, partial;
+};
+bool mscpd_directory_moving(const struct mscpd_directory_store *store);
+bool mscpd_directory_remaster(struct mscpd_directory_store *store, uint32_t sender,
+    const struct mscpd_dlm_remaster *request, struct mscpd_directory_remaster_action *action);
+
 #endif

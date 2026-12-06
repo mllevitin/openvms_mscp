@@ -222,6 +222,10 @@ enum mscpd_wire_status mscpd_dlm_decode_remaster_value(struct mscpd_span input, 
 enum mscpd_wire_status mscpd_dlm_decode_remaster_reply(struct mscpd_span input, struct mscpd_dlm_remaster_reply *reply);
 enum mscpd_wire_status mscpd_dlm_encode_remaster_reply(uint16_t sequence, uint16_t ack, uint32_t response_id,
     uint16_t rebuild, uint16_t partial, enum mscpd_dlm_remaster_result result, struct mscpd_mut_span output);
+/* A participant other than the old master supplies zero for expected_done. */
+enum mscpd_wire_status mscpd_dlm_encode_remaster_done(uint16_t sequence, uint16_t ack, uint16_t rebuild,
+    uint16_t partial, uint16_t expected_done, uint16_t group, uint8_t access_mode, struct mscpd_span name,
+    struct mscpd_mut_span output);
 enum mscpd_wire_status mscpd_dlm_encode_remaster_complete(uint16_t sequence, uint16_t ack, uint32_t response_id,
     uint16_t rebuild, uint16_t partial, uint16_t group, uint8_t access_mode, struct mscpd_span name,
     struct mscpd_mut_span output);

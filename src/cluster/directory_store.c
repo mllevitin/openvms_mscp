@@ -8,7 +8,8 @@
 
 struct directory_entry {
     struct directory_entry *next;
-    uint32_t master;
+    uint32_t master, new_master;
+    uint16_t original_rebuild, original_partial;
     uint16_t group;
     uint8_t access_mode, length, name[31];
 };
@@ -16,8 +17,8 @@ struct directory_entry {
 struct mscpd_directory_store {
     struct mscpd_dlm_directory directory;
     uint32_t local, members[MSCPD_CLUSTER_SLOTS];
-    uint16_t directory_sequence;
-    size_t size, capacity;
+    uint16_t rebuild_sequence, directory_sequence, partial_sequence;
+    size_t size, capacity, moving;
     struct directory_entry *buckets[];
 };
 
@@ -50,7 +51,9 @@ struct mscpd_directory_store *mscpd_directory_store_create(const struct mscpd_jo
         return NULL;
     }
     store->capacity = capacity;
+    store->rebuild_sequence = view->rebuild_sequence;
     store->directory_sequence = view->directory_sequence;
+    store->partial_sequence = view->partial_sequence;
     return store;
 }
 
@@ -96,27 +99,38 @@ uint32_t mscpd_directory_owner(const struct mscpd_directory_store *store, uint32
     return store == NULL ? 0U : mscpd_directory_lookup(&store->directory, (uint16_t)(root_hash >> 16U));
 }
 
+static struct directory_entry *find_entry(const struct mscpd_directory_store *store, uint16_t group,
+    uint8_t access_mode, struct mscpd_span name)
+{
+    for (struct directory_entry *e = store->buckets[bucket(store, group, access_mode, name)];
+            e != NULL; e = e->next) {
+        if (matches(e, group, access_mode, name)) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
 uint32_t mscpd_directory_master(const struct mscpd_directory_store *store, uint16_t group,
     uint8_t access_mode, struct mscpd_span name)
 {
     if (store == NULL || name.data == NULL || name.size == 0U || name.size > 31U) {
         return 0U;
     }
-    for (const struct directory_entry *e = store->buckets[bucket(store, group, access_mode, name)];
-            e != NULL; e = e->next) {
-        if (matches(e, group, access_mode, name)) {
-            return e->master;
-        }
-    }
-    return 0U;
+    const struct directory_entry *e = find_entry(store, group, access_mode, name);
+    return e ? e->master : 0U;
+}
+
+static bool remote_member(const struct mscpd_directory_store *store, uint32_t csid)
+{
+    size_t slot = csid & UINT16_MAX;
+    return csid && csid != store->local && slot < MSCPD_CLUSTER_SLOTS && store->members[slot] == csid;
 }
 
 static bool valid_sender(const struct mscpd_directory_store *store, uint32_t sender,
     const mscpd_dlm_directory_record *entry)
 {
-    size_t index = sender & UINT16_MAX;
-    return store != NULL && sender != 0U && sender != store->local && index < MSCPD_CLUSTER_SLOTS
-        && store->members[index] == sender && entry != NULL && entry->name.data != NULL
+    return store != NULL && remote_member(store, sender) && entry != NULL && entry->name.data != NULL
         && entry->name.size != 0U && entry->name.size <= 31U;
 }
 
@@ -132,6 +146,7 @@ static bool insert(struct mscpd_directory_store *store, uint32_t sender, const m
     size_t slot = bucket(store, entry->group, entry->access_mode, entry->name);
     e->next = store->buckets[slot];
     e->master = sender;
+    e->new_master = 0U;
     e->group = entry->group;
     e->access_mode = entry->access_mode;
     e->length = (uint8_t)entry->name.size;
@@ -173,7 +188,17 @@ bool mscpd_directory_route_root(struct mscpd_directory_store *store, uint32_t se
     }
     uint32_t owner = mscpd_directory_owner(store, request->hash);
     if (owner == store->local) {
-        owner = mscpd_directory_master(store, request->group, request->access_mode, request->name);
+        const struct directory_entry *entry = find_entry(store, request->group, request->access_mode, request->name);
+        if (entry && entry->new_master && entry->master != entry->new_master) {
+            /* A directory lookup during SHUTDOWN is redirected to the
+             * future master. That master retries its own lookup. */
+            if (entry->new_master != sender) {
+                route->kind = MSCPD_ROUTE_RESEND;
+                route->destination = entry->new_master;
+            }
+            return true;
+        }
+        owner = entry ? entry->master : 0U;
         if (owner == 0U) {
             if (!insert(store, sender, request)) {
                 return false;
@@ -207,7 +232,7 @@ enum mscpd_directory_removal mscpd_directory_remove(struct mscpd_directory_store
     while (*link != NULL) {
         struct directory_entry *e = *link;
         if (matches(e, request->group, request->access_mode, request->name)) {
-            if (e->master != sender) {
+            if (e->master != sender || e->new_master) {
                 return MSCPD_DIRECTORY_INCONSISTENT;
             }
             *link = e->next;
@@ -218,4 +243,76 @@ enum mscpd_directory_removal mscpd_directory_remove(struct mscpd_directory_store
         link = &e->next;
     }
     return MSCPD_DIRECTORY_INCONSISTENT;
+}
+
+bool mscpd_directory_moving(const struct mscpd_directory_store *store)
+{
+    return store && store->moving != 0U;
+}
+
+bool mscpd_directory_remaster(struct mscpd_directory_store *store, uint32_t sender,
+    const struct mscpd_dlm_remaster *request, struct mscpd_directory_remaster_action *action)
+{
+    if (!store || !request || !action || !remote_member(store, sender)
+        || request->rebuild_sequence != store->rebuild_sequence) {
+        return false;
+    }
+    uint32_t hash;
+    if (mscpd_dlm_root_hash(request->group, request->access_mode, request->name, &hash) != MSCPD_WIRE_OK
+        || request->hash != hash) {
+        return false;
+    }
+    struct directory_entry *entry = find_entry(store, request->group, request->access_mode, request->name);
+    *action = (struct mscpd_directory_remaster_action){.reply = MSCPD_RM_ACK};
+    switch (request->header.function) {
+    case MSCPD_DLM_RM_REQ:
+    case MSCPD_DLM_RM_SHUTDOWN:
+        if (request->partial_sequence != store->partial_sequence) {
+            action->reply = MSCPD_RM_RETRY;
+            return true;
+        }
+        /* A directory-only participant has no local process or master
+         * copies. A request to become the master needs the owner path. */
+        if (!entry) {
+            if (request->header.function == MSCPD_DLM_RM_SHUTDOWN && request->new_master == store->local)
+                return false;
+            action->reply = MSCPD_RM_NAK;
+            return true;
+        }
+        if (request->header.function != MSCPD_DLM_RM_SHUTDOWN || sender != entry->master
+            || entry->new_master || sender == request->new_master || !remote_member(store, request->new_master)) {
+            return false;
+        }
+        entry->new_master = request->new_master;
+        entry->original_rebuild = request->original_rebuild;
+        entry->original_partial = request->original_partial;
+        ++store->moving;
+        return true;
+    case MSCPD_DLM_RM_RBLD_START:
+        /* SHUTDOWN inhibits partial rebuilds until START. The full
+         * generation was checked at dispatch, and DONE echoes SHUTDOWN. */
+        if (!entry || !entry->new_master || sender != entry->master || entry->master == entry->new_master) {
+            return false;
+        }
+        /* INIT_TREE replaces the directory CSID. A directory-only node
+         * has zero process locks to rebuild and sends DONE immediately. */
+        entry->master = entry->new_master;
+        action->done_to = entry->master;
+        action->rebuild = entry->original_rebuild;
+        action->partial = entry->original_partial;
+        return true;
+    case MSCPD_DLM_RM_COMPLETE:
+        if (request->partial_sequence != store->partial_sequence) {
+            action->reply = MSCPD_RM_RETRY;
+            return true;
+        }
+        if (!entry || sender != entry->new_master || sender != entry->master) {
+            return false;
+        }
+        entry->new_master = 0U;
+        --store->moving;
+        return true;
+    default:
+        return false;
+    }
 }

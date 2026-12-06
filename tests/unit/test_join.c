@@ -644,6 +644,58 @@ static int test_add_member(void)
     return 0;
 }
 
+static int test_directory_remaster(void)
+{
+    const uint32_t here = 0x10001U, old = 0x10002U, next = 0x20003U;
+    const uint8_t name[] = {0U, 0xffU, 'Z'};
+    struct mscpd_join view = {.phase = MSCPD_JOIN_REBUILD, .released_step = 12U,
+        .rebuild_sequence = 8U, .directory_sequence = 10U, .partial_sequence = 16U};
+    view.local.incarnation = 21U;
+    view.members[1].identity = view.local;
+    view.members[1].csid = here;
+    view.members[2].csid = old;
+    view.members[3].csid = next;
+    uint16_t weights[MSCPD_CLUSTER_SLOTS] = {0};
+    weights[1] = 1U;
+    struct mscpd_directory_store *store = mscpd_directory_store_create(&view, weights, 16U);
+    CHECK(store);
+    struct mscpd_dlm_remaster req = {.header = {.function = MSCPD_DLM_RM_SHUTDOWN},
+        .rebuild_sequence = 8U, .partial_sequence = 16U, .access_mode = 3U, .new_master = next,
+        .original_rebuild = 8U, .original_partial = 12U, .name = {name, sizeof(name)}};
+    CHECK(mscpd_dlm_root_hash(req.group, req.access_mode, req.name, &req.hash) == MSCPD_WIRE_OK);
+    struct mscpd_directory_remaster_action action;
+    mscpd_dlm_directory_record key = {.directory_sequence = 10U, .group = req.group, .access_mode = req.access_mode,
+        .hash = req.hash, .name = req.name};
+    struct mscpd_directory_route route;
+    CHECK(mscpd_directory_remaster(store, old, &req, &action) && action.reply == MSCPD_RM_NAK);
+    CHECK(mscpd_directory_route_root(store, old, &key, &route) && route.kind == MSCPD_ROUTE_DO_LOCAL);
+    req.partial_sequence = 15U;
+    CHECK(mscpd_directory_remaster(store, old, &req, &action) && action.reply == MSCPD_RM_RETRY && !mscpd_directory_moving(store));
+    req.partial_sequence = 16U;
+    req.new_master += 0x10000U;
+    CHECK(!mscpd_directory_remaster(store, old, &req, &action) && !mscpd_directory_moving(store));
+    req.new_master = next;
+    CHECK(mscpd_directory_remaster(store, old, &req, &action) && action.reply == MSCPD_RM_ACK && !action.done_to);
+    CHECK(mscpd_directory_moving(store));
+    CHECK(mscpd_directory_master(store, req.group, req.access_mode, req.name) == old);
+    CHECK(mscpd_directory_route_root(store, next, &key, &route) && route.kind == MSCPD_ROUTE_RETRY);
+    CHECK(mscpd_directory_route_root(store, old, &key, &route) && route.kind == MSCPD_ROUTE_RESEND && route.destination == next);
+    CHECK(mscpd_directory_remove(store, old, &key) == MSCPD_DIRECTORY_INCONSISTENT);
+    req.header.function = MSCPD_DLM_RM_RBLD_START;
+    req.partial_sequence = 11U; /* START does not consult the partial generation. */
+    CHECK(!mscpd_directory_remaster(store, next, &req, &action));
+    CHECK(mscpd_directory_remaster(store, old, &req, &action) && action.done_to == next && action.partial == 12U);
+    CHECK(!mscpd_directory_remaster(store, old, &req, &action));
+    CHECK(mscpd_directory_master(store, req.group, req.access_mode, req.name) == next);
+    req.header.function = MSCPD_DLM_RM_COMPLETE;
+    req.partial_sequence = 16U;
+    CHECK(!mscpd_directory_remaster(store, old, &req, &action));
+    CHECK(mscpd_directory_remaster(store, next, &req, &action) && !action.done_to && action.reply == MSCPD_RM_ACK);
+    CHECK(!mscpd_directory_moving(store) && mscpd_directory_remove(store, next, &key) == MSCPD_DIRECTORY_REMOVED);
+    mscpd_directory_store_destroy(store);
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_partition_merit() == 0);
@@ -655,6 +707,7 @@ int main(void)
     CHECK(test_admission() == 0);
     CHECK(test_replay() == 0);
     CHECK(test_directory() == 0);
+    CHECK(test_directory_remaster() == 0);
     CHECK(test_directory_store() == 0);
     CHECK(test_directory_routing() == 0);
     CHECK(test_initial_connect() == 0);
