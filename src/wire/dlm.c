@@ -367,7 +367,7 @@ enum mscpd_wire_status mscpd_dlm_decode_deadlock_found(struct mscpd_span input,
     return MSCPD_WIRE_OK;
 }
 
-enum mscpd_wire_status mscpd_dlm_decode_lock_reply(struct mscpd_span input,
+static enum mscpd_wire_status decode_process_reply(struct mscpd_span input, uint8_t function,
     struct mscpd_dlm_lock_reply *reply)
 {
     struct mscpd_cluster_header header;
@@ -375,7 +375,7 @@ enum mscpd_wire_status mscpd_dlm_decode_lock_reply(struct mscpd_span input,
     if (reply == NULL) {
         return MSCPD_WIRE_INVALID;
     }
-    enum mscpd_wire_status status = standard_header(input, MSCPD_DLM_NEW_LOCK, true, false, &header);
+    enum mscpd_wire_status status = standard_header(input, function, true, false, &header);
     if (status != MSCPD_WIRE_OK) {
         return status;
     }
@@ -387,16 +387,67 @@ enum mscpd_wire_status mscpd_dlm_decode_lock_reply(struct mscpd_span input,
     (void)mscpd_wire_read_le16(input, 14U, &decoded.directory_sequence);
     (void)mscpd_wire_read_le32(input, 20U, &decoded.master_lock);
     (void)mscpd_wire_read_le32(input, 24U, &decoded.process_lock);
-    (void)mscpd_wire_read_le16(input, 86U, &decoded.lock_status_high);
     if (decoded.master_lock == 0U || decoded.process_lock == 0U) {
         return MSCPD_WIRE_INVALID;
     }
     if (decoded.result == MSCPD_DLM_REPLY_GRANTED) {
+        (void)mscpd_wire_read_le16(input, 86U, &decoded.lock_status_high);
         (void)mscpd_wire_read_le32(input, 52U, &decoded.value_sequence);
         decoded.value_invalid = (input.data[30] & GRANT_VALUE_INVALID) != 0U;
         memcpy(decoded.value, input.data + 36U, sizeof(decoded.value));
+    } else {
+        (void)mscpd_wire_read_le16(input, 52U, &decoded.request_sequence);
     }
     *reply = decoded;
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_dlm_decode_lock_reply(struct mscpd_span input, struct mscpd_dlm_lock_reply *reply)
+{
+    return decode_process_reply(input, MSCPD_DLM_NEW_LOCK, reply);
+}
+
+enum mscpd_wire_status mscpd_dlm_decode_conversion_reply(struct mscpd_span input, struct mscpd_dlm_lock_reply *reply)
+{
+    return decode_process_reply(input, MSCPD_DLM_CONVERT_REQUEST, reply);
+}
+
+enum mscpd_wire_status mscpd_dlm_encode_conversion(uint16_t sequence, uint16_t acknowledged, uint32_t response_id,
+    const struct mscpd_dlm_root_request *request, const struct mscpd_dlm_grant *held,
+    struct mscpd_span value, struct mscpd_mut_span out)
+{
+    if (!sequence || !response_id || !request || !held || !held->master_lock || !held->process_lock
+        || request->process_lock != held->process_lock || !(request->flags & MSCPD_DLM_ENQ_CONVERT)
+        || request->requested_mode > 5U || held->granted_mode > 5U
+        || value.size != ((request->flags & MSCPD_DLM_ENQ_VALBLK) ? sizeof(held->value) : 0U)
+        || (value.size && !value.data)
+        || request->requested_start > request->requested_end || held->granted_start > held->granted_end
+        || (!out.data && out.size)) return MSCPD_WIRE_INVALID;
+    if (out.size < MSCPD_DLM_P27_SIZE) return MSCPD_WIRE_NO_SPACE;
+    memset(out.data, 0, MSCPD_DLM_P27_SIZE);
+    (void)mscpd_wire_write_le16(out, 0, sequence);
+    (void)mscpd_wire_write_le16(out, 2, acknowledged);
+    (void)mscpd_wire_write_le32(out, 4, response_id);
+    out.data[8] = MSCPD_CLUSTER_LOCK_MANAGER;
+    out.data[9] = MSCPD_DLM_CONVERT_REQUEST;
+    (void)mscpd_wire_write_le16(out, 12, request->rebuild_sequence);
+    (void)mscpd_wire_write_le16(out, 14, request->directory_sequence);
+    (void)mscpd_wire_write_le16(out, 16, request->activity);
+    (void)mscpd_wire_write_le16(out, 18, request->priority);
+    (void)mscpd_wire_write_le32(out, 20, held->master_lock);
+    (void)mscpd_wire_write_le32(out, 24, held->process_lock);
+    (void)mscpd_wire_write_le16(out, 28, request->flags);
+    out.data[30] = request->requested_mode;
+    (void)mscpd_wire_write_le32(out, 32, request->task_pid);
+    if (value.size) memcpy(out.data + 36U, value.data, value.size);
+    (void)mscpd_wire_write_le32(out, 52, request->process_id);
+    (void)mscpd_wire_write_le32(out, 56, request->deadlock_priority);
+    (void)mscpd_wire_write_le16(out, 86, held->lock_status_high);
+    out.data[111] = request->blocking_ast ? 1U : 0U;
+    (void)mscpd_wire_write_le32(out, 112, held->granted_start);
+    (void)mscpd_wire_write_le32(out, 116, held->granted_end);
+    (void)mscpd_wire_write_le32(out, 120, request->requested_start);
+    (void)mscpd_wire_write_le32(out, 124, request->requested_end);
     return MSCPD_WIRE_OK;
 }
 
@@ -424,6 +475,14 @@ enum mscpd_wire_status mscpd_dlm_encode_dequeue(uint16_t sequence, uint16_t ackn
     (void)mscpd_wire_write_le32(output, 112U, lock->granted_start);
     (void)mscpd_wire_write_le32(output, 116U, lock->granted_end);
     return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_dlm_encode_cancel_conversion(uint16_t sequence, uint16_t acknowledged,
+    const struct mscpd_dlm_grant *held, struct mscpd_mut_span output)
+{
+    enum mscpd_wire_status status = mscpd_dlm_encode_dequeue(sequence, acknowledged, held, output);
+    if (status == MSCPD_WIRE_OK) (void)mscpd_wire_write_le16(output, 28U, MSCPD_DLM_DEQ_CANCEL);
+    return status;
 }
 
 static enum mscpd_wire_status decode_directory_record(struct mscpd_span input, uint8_t function,

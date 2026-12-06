@@ -114,6 +114,73 @@ static int test_return_directory_entry(void)
     return 0;
 }
 
+static int test_conversion(void)
+{
+    uint8_t bytes[MSCPD_DLM_P27_SIZE + 2U];
+    const struct mscpd_mut_span out = {bytes + 1U, MSCPD_DLM_P27_SIZE};
+    const struct mscpd_span in = {out.data, out.size};
+    const uint8_t value[16] = {0xce, [15] = 0xfe};
+    const struct mscpd_span new_value = {value, sizeof(value)};
+    const struct mscpd_span none = {0};
+    struct mscpd_dlm_grant held = {
+        .master_lock = 0x40302010U, .process_lock = 0x87654321U, .granted_mode = 3,
+        .lock_status_high = 0x6593U, .granted_start = 8U, .granted_end = 257U
+    };
+    struct mscpd_dlm_root_request request = {
+        .rebuild_sequence = 0x1122U, .directory_sequence = 0x3344U, .activity = 0x5213U, .priority = 0xab07U,
+        .process_lock = held.process_lock, .requested_mode = 5, .requested_start = 4, .requested_end = UINT32_MAX,
+        .process_id = 0xa17325d1U, .task_pid = 0x10015U, .deadlock_priority = 0x76543210U, .blocking_ast = true,
+        .flags = MSCPD_DLM_ENQ_CONVERT | MSCPD_DLM_ENQ_VALBLK
+    };
+    const uint8_t expected[MSCPD_DLM_P27_SIZE] = {
+        [0]=7,0,9,0,8,7,6,5,2,7, [12]=0x22,0x11,0x44,0x33,0x13,0x52,7,0xab,
+        0x10,0x20,0x30,0x40,0x21,0x43,0x65,0x87,3,0,5,0,0x15,0,1,0,0xce,
+        [51]=0xfe,0xd1,0x25,0x73,0xa1,0x10,0x32,0x54,0x76,
+        [86]=0x93,0x65, [111]=1,8,0,0,0,1,1,0,0,4,0,0,0,255,255,255,255
+    };
+    memset(bytes, 0x47, sizeof(bytes));
+    for (size_t size = 0; size < out.size; ++size) {
+        struct mscpd_mut_span short_out = {out.data, size};
+        CHECK(mscpd_dlm_encode_conversion(1, 0, 1, &request, &held, new_value, short_out) == MSCPD_WIRE_NO_SPACE);
+        CHECK(mscpd_dlm_encode_cancel_conversion(1, 0, &held, short_out) == MSCPD_WIRE_NO_SPACE);
+        CHECK(bytes[1] == 0x47);
+    }
+    CHECK(mscpd_dlm_encode_conversion(7, 9, 0x05060708U, &request, &held, new_value, out) == MSCPD_WIRE_OK);
+    CHECK(!memcmp(out.data, expected, out.size) && bytes[0] == 0x47 && bytes[sizeof(bytes)-1U] == 0x47);
+    CHECK(mscpd_dlm_encode_conversion(1, 0, 1, &request, &held, none, out) == MSCPD_WIRE_INVALID);
+    request.flags = MSCPD_DLM_ENQ_CONVERT;
+    CHECK(mscpd_dlm_encode_conversion(1, 0, 1, &request, &held, new_value, out) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_dlm_encode_conversion(1, 0, 1, &request, &held, none, out) == MSCPD_WIRE_OK);
+    CHECK(out.data[36] == 0 && out.data[51] == 0);
+    request.process_lock++;
+    CHECK(mscpd_dlm_encode_conversion(1, 0, 1, &request, &held, none, out) == MSCPD_WIRE_INVALID);
+    struct mscpd_dlm_lock_reply reply = {0};
+    out.data[8] |= 0x80U;
+    out.data[34] = MSCPD_DLM_REPLY_QUEUED;
+    memset(out.data + 36U, 0x56, 20);
+    for (size_t size = 0; size < in.size; ++size)
+        CHECK(mscpd_dlm_decode_conversion_reply((struct mscpd_span){in.data,size}, &reply) == MSCPD_WIRE_TRUNCATED);
+    CHECK(mscpd_dlm_decode_conversion_reply(in, &reply) == MSCPD_WIRE_OK && reply.result == MSCPD_DLM_REPLY_QUEUED);
+    CHECK(reply.request_sequence == 0x5656U && !reply.value_sequence && !reply.lock_status_high && !reply.value[0] && reply.master_lock == held.master_lock);
+    CHECK(mscpd_dlm_decode_lock_reply(in, &reply) == MSCPD_WIRE_UNSUPPORTED);
+    out.data[34] = MSCPD_DLM_REPLY_GRANTED;
+    CHECK(mscpd_dlm_decode_conversion_reply(in, &reply) == MSCPD_WIRE_OK && reply.process_lock == held.process_lock);
+    CHECK(!reply.request_sequence && reply.value_sequence == 0x56565656U && reply.lock_status_high == held.lock_status_high && reply.value[0] == 0x56);
+    out.data[34] = 0xfc;
+    CHECK(mscpd_dlm_decode_conversion_reply(in, &reply) == MSCPD_WIRE_UNSUPPORTED);
+    out.data[34] = MSCPD_DLM_REPLY_GRANTED;
+    memset(out.data + 20U, 0, 4);
+    CHECK(mscpd_dlm_decode_conversion_reply(in, &reply) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_dlm_encode_cancel_conversion(1, 2, &held, out) == MSCPD_WIRE_OK);
+    uint8_t cancel[MSCPD_DLM_P27_SIZE];
+    memcpy(cancel, out.data, out.size);
+    CHECK(mscpd_dlm_encode_dequeue(1, 2, &held, out) == MSCPD_WIRE_OK);
+    CHECK(cancel[28] == MSCPD_DLM_DEQ_CANCEL && cancel[31] == held.granted_mode && cancel[112] == 8);
+    cancel[28] = 0;
+    CHECK(!memcmp(cancel, out.data, out.size));
+    return 0;
+}
+
 static int test_process_lock(void)
 {
     uint8_t storage[MSCPD_DLM_P27_SIZE + 2U];
@@ -532,6 +599,7 @@ int main(void)
     CHECK(test_deadlock_found() == 0);
     CHECK(test_root_request() == 0);
     CHECK(test_grant() == 0);
+    CHECK(test_conversion() == 0);
     CHECK(test_process_lock() == 0);
     CHECK(test_return_directory_entry() == 0);
     CHECK(test_enter_dir() == 0);

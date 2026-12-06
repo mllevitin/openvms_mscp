@@ -150,12 +150,28 @@ enum mscpd_dlm_lock_result { MSCPD_DLM_REPLY_GRANTED = 0xfa, MSCPD_DLM_REPLY_QUE
 struct mscpd_dlm_lock_reply {
     enum mscpd_dlm_lock_result result;
     uint16_t rebuild_sequence, directory_sequence, lock_status_high;
+    uint16_t request_sequence; /* Relative queue order, valid for a queued reply. */
     uint32_t master_lock, process_lock, value_sequence;
     bool value_invalid;
     uint8_t value[16];
 };
 enum mscpd_wire_status mscpd_dlm_decode_lock_reply(struct mscpd_span input,
     struct mscpd_dlm_lock_reply *reply);
+
+#define MSCPD_DLM_ENQ_VALBLK UINT16_C(0x0001)
+#define MSCPD_DLM_ENQ_CONVERT UINT16_C(0x0002)
+#define MSCPD_DLM_DEQ_CANCEL UINT16_C(0x0002)
+
+/* A conversion of an existing lock that needs a master response (CVTLCKR).
+ * request contains the conversion flags, new mode, range and process identity.
+ * held supplies the master LKID and old range. The caller supplies exactly
+ * 16 new value bytes when VALBLK is set and an empty span otherwise. */
+enum mscpd_wire_status mscpd_dlm_encode_conversion(uint16_t sequence, uint16_t acknowledged, uint32_t response_id,
+    const struct mscpd_dlm_root_request *request, const struct mscpd_dlm_grant *held,
+    struct mscpd_span value, struct mscpd_mut_span output);
+enum mscpd_wire_status mscpd_dlm_decode_conversion_reply(struct mscpd_span input, struct mscpd_dlm_lock_reply *reply);
+enum mscpd_wire_status mscpd_dlm_encode_cancel_conversion(uint16_t sequence, uint16_t acknowledged,
+    const struct mscpd_dlm_grant *held, struct mscpd_mut_span output);
 
 /* Release a granted remote lock without updating or invalidating its value. */
 enum mscpd_wire_status mscpd_dlm_encode_dequeue(uint16_t sequence, uint16_t acknowledged,
