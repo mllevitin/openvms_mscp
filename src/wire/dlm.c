@@ -245,34 +245,85 @@ enum mscpd_wire_status mscpd_dlm_encode_blocking(uint16_t sequence, uint16_t ack
     return MSCPD_WIRE_OK;
 }
 
-enum mscpd_wire_status mscpd_dlm_decode_search(struct mscpd_span input, struct mscpd_dlm_search *search)
+static enum mscpd_wire_status decode_search(struct mscpd_span input, uint8_t function,
+    struct mscpd_dlm_search *search)
 {
     struct mscpd_cluster_header header;
-    struct mscpd_dlm_search decoded;
-    if (search == NULL) {
-        return MSCPD_WIRE_INVALID;
-    }
+    struct mscpd_dlm_search decoded = {0};
+    if (search == NULL) return MSCPD_WIRE_INVALID;
     enum mscpd_wire_status status = mscpd_cluster_decode_header(input, &header);
-    if (status != MSCPD_WIRE_OK) {
-        return status;
-    }
-    if (header.facility != MSCPD_CLUSTER_LOCK_MANAGER || header.function != MSCPD_DLM_SEARCH_DEADLOCK
-        || header.response || input.size > MSCPD_DLM_P27_SIZE) {
-        return MSCPD_WIRE_UNSUPPORTED;
-    }
-    if (input.size < MSCPD_DLM_P27_SIZE) {
-        return MSCPD_WIRE_TRUNCATED;
-    }
+    if (status != MSCPD_WIRE_OK) return status;
+    if (header.facility != MSCPD_CLUSTER_LOCK_MANAGER || header.function != function
+        || header.response || input.size > MSCPD_DLM_P27_SIZE) return MSCPD_WIRE_UNSUPPORTED;
+    if (input.size < MSCPD_DLM_P27_SIZE) return MSCPD_WIRE_TRUNCATED;
+    if (header.response_id) return MSCPD_WIRE_INVALID;
+
     (void)mscpd_wire_read_le16(input, 12U, &decoded.rebuild_sequence);
     (void)mscpd_wire_read_le16(input, 14U, &decoded.directory_sequence);
+    decoded.lifetime = input.data[18];
+    (void)mscpd_wire_read_le32(input, 20U, &decoded.origin_pid);
     (void)mscpd_wire_read_le32(input, 24U, &decoded.origin_lock);
     (void)mscpd_wire_read_le32(input, 28U, &decoded.origin_csid);
+    if (function == MSCPD_DLM_SEARCH_DEADLOCK)
+        (void)mscpd_wire_read_le64(input, 32U, &decoded.expiration);
+    (void)mscpd_wire_read_le32(input, 40U, &decoded.victim_priority);
+    (void)mscpd_wire_read_le32(input, 44U, &decoded.victim_lock);
+    (void)mscpd_wire_read_le32(input, 48U, &decoded.victim_csid);
     (void)mscpd_wire_read_le32(input, 52U, &decoded.next_lock);
-    if (header.response_id != 0U || !decoded.origin_csid || !decoded.origin_lock || !decoded.next_lock) {
-        return MSCPD_WIRE_INVALID;
-    }
+    (void)mscpd_wire_read_le32(input, 56U, &decoded.task_pid);
+    if (!decoded.origin_csid || !decoded.origin_lock || !decoded.next_lock) return MSCPD_WIRE_INVALID;
     *search = decoded;
     return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_dlm_decode_search(struct mscpd_span input, struct mscpd_dlm_search *search)
+{
+    return decode_search(input, MSCPD_DLM_SEARCH_DEADLOCK, search);
+}
+
+enum mscpd_wire_status mscpd_dlm_decode_timestamp_request(struct mscpd_span input, struct mscpd_dlm_search *search)
+{
+    return decode_search(input, MSCPD_DLM_TIMESTAMP_REQUEST, search);
+}
+
+static enum mscpd_wire_status encode_search_header(uint16_t sequence, uint16_t acknowledged,
+    const struct mscpd_dlm_search *search, uint8_t function, struct mscpd_mut_span output)
+{
+    if (!sequence || !search || !output.data || !search->origin_lock) return MSCPD_WIRE_INVALID;
+    if (output.size < MSCPD_DLM_P27_SIZE) return MSCPD_WIRE_NO_SPACE;
+    memset(output.data, 0, MSCPD_DLM_P27_SIZE);
+    (void)mscpd_wire_write_le16(output, 0U, sequence);
+    (void)mscpd_wire_write_le16(output, 2U, acknowledged);
+    output.data[8] = MSCPD_CLUSTER_LOCK_MANAGER;
+    output.data[9] = function;
+    (void)mscpd_wire_write_le16(output, 12U, search->rebuild_sequence);
+    (void)mscpd_wire_write_le16(output, 14U, search->directory_sequence);
+    output.data[18] = search->lifetime;
+    (void)mscpd_wire_write_le32(output, 24U, search->origin_lock);
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_dlm_encode_search(uint16_t sequence, uint16_t acknowledged,
+    const struct mscpd_dlm_search *search, struct mscpd_mut_span output)
+{
+    if (!search || !search->next_lock || !search->origin_csid || !search->expiration) return MSCPD_WIRE_INVALID;
+    enum mscpd_wire_status status = encode_search_header(sequence, acknowledged, search, MSCPD_DLM_SEARCH_DEADLOCK, output);
+    if (status != MSCPD_WIRE_OK) return status;
+    (void)mscpd_wire_write_le32(output, 20U, search->origin_pid);
+    (void)mscpd_wire_write_le32(output, 28U, search->origin_csid);
+    (void)mscpd_wire_write_le64(output, 32U, search->expiration);
+    (void)mscpd_wire_write_le32(output, 40U, search->victim_priority);
+    (void)mscpd_wire_write_le32(output, 44U, search->victim_lock);
+    (void)mscpd_wire_write_le32(output, 48U, search->victim_csid);
+    (void)mscpd_wire_write_le32(output, 52U, search->next_lock);
+    (void)mscpd_wire_write_le32(output, 56U, search->task_pid);
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_dlm_encode_redo_search(uint16_t sequence, uint16_t acknowledged,
+    const struct mscpd_dlm_search *search, struct mscpd_mut_span output)
+{
+    return encode_search_header(sequence, acknowledged, search, MSCPD_DLM_REDO_SEARCH, output);
 }
 
 static enum mscpd_wire_status check_standard_message(struct mscpd_span input,

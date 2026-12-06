@@ -46,10 +46,19 @@ enum mscpd_dlm_function {
 /* A one-way search follows a dependency to a lock on the receiving member. */
 struct mscpd_dlm_search {
     uint16_t rebuild_sequence, directory_sequence;
-    uint32_t origin_csid, origin_lock, next_lock;
+    uint8_t lifetime;
+    uint64_t expiration;
+    uint32_t origin_pid, origin_lock, origin_csid;
+    uint32_t victim_priority, victim_lock, victim_csid;
+    uint32_t next_lock, task_pid;
 };
 
 enum mscpd_wire_status mscpd_dlm_decode_search(struct mscpd_span input, struct mscpd_dlm_search *search);
+enum mscpd_wire_status mscpd_dlm_decode_timestamp_request(struct mscpd_span input, struct mscpd_dlm_search *search);
+enum mscpd_wire_status mscpd_dlm_encode_search(uint16_t sequence, uint16_t acknowledged,
+    const struct mscpd_dlm_search *search, struct mscpd_mut_span output);
+enum mscpd_wire_status mscpd_dlm_encode_redo_search(uint16_t sequence, uint16_t acknowledged,
+    const struct mscpd_dlm_search *search, struct mscpd_mut_span output);
 
 struct mscpd_dlm_new_lock {
     uint32_t process_id;

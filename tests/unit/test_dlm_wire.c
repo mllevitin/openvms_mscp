@@ -20,9 +20,28 @@ static int test_deadlock_search(void)
     for (size_t size = 0U; size < input.size; ++size) {
         CHECK(mscpd_dlm_decode_search((struct mscpd_span){p, size}, &search) == MSCPD_WIRE_TRUNCATED);
     }
+    p[18] = 3; p[20] = 0x54; p[23] = 0x25; p[32] = 0xb7; p[39] = 0xda;
+    p[40] = 0x31; p[43] = 0xe9; p[44] = 0x06; p[47] = 0x37;
+    p[48] = 0x53; p[51] = 0xe1; p[56] = 0x23; p[59] = 0x43;
     CHECK(mscpd_dlm_decode_search(input, &search) == MSCPD_WIRE_OK);
     CHECK(search.rebuild_sequence == 0x0201 && search.directory_sequence == 0x0403);
     CHECK(search.origin_lock == 0x06000005 && search.origin_csid == 0x08000007 && search.next_lock == 0x0a000009);
+    CHECK(search.lifetime == 3 && search.expiration == UINT64_C(0xda000000000000b7));
+    CHECK(search.origin_pid == 0x25000054U && search.task_pid == 0x43000023U);
+    CHECK(search.victim_priority == 0xe9000031U && search.victim_lock == 0x37000006U && search.victim_csid == 0xe1000053U);
+    uint8_t bytes[MSCPD_DLM_P27_SIZE + 2U];
+    memset(bytes, 0x6a, sizeof(bytes));
+    struct mscpd_mut_span output = {bytes + 1U, input.size};
+    for (size_t size = 0; size < input.size; ++size)
+        CHECK(mscpd_dlm_encode_search(8, 7, &search, (struct mscpd_mut_span){output.data, size}) == MSCPD_WIRE_NO_SPACE);
+    CHECK(output.data[0] == 0x6a);
+    CHECK(mscpd_dlm_encode_search(8, 7, &search, output) == MSCPD_WIRE_OK);
+    CHECK(output.data[0] == 8 && output.data[2] == 7 && !memcmp(p + 4, output.data + 4, input.size - 4U));
+    CHECK(bytes[0] == 0x6a && bytes[sizeof(bytes)-1U] == 0x6a);
+    p[9] = MSCPD_DLM_TIMESTAMP_REQUEST;
+    CHECK(mscpd_dlm_decode_timestamp_request(input, &search) == MSCPD_WIRE_OK && !search.expiration);
+    CHECK(search.victim_priority == 0xe9000031U && search.task_pid == 0x43000023U);
+    p[9] = MSCPD_DLM_SEARCH_DEADLOCK;
     CHECK(mscpd_dlm_decode_search((struct mscpd_span){p, input.size + 1U}, &search) == MSCPD_WIRE_UNSUPPORTED);
     p[8] |= 0x80;
     CHECK(mscpd_dlm_decode_search(input, &search) == MSCPD_WIRE_UNSUPPORTED);
