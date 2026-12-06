@@ -4366,6 +4366,29 @@ static bool send_cm_message(struct active_peer *peer, const uint8_t bytes[MSCPD_
     return mscpd_cm_send(&peer->cm_stream, message, transmit_cm_message, peer);
 }
 
+static bool preferred_join_coordinator(const struct active_peer *peer, const struct active_peer *current)
+{
+    if (current == NULL) {
+        return true;
+    }
+    if (peer->cm_offer.version != current->cm_offer.version) {
+        return peer->cm_offer.version > current->cm_offer.version;
+    }
+    if (peer->cm_offer.eco != current->cm_offer.eco) {
+        return peer->cm_offer.eco > current->cm_offer.eco;
+    }
+    /* The native CSB list is ordered by signed bytes, starting at offset zero.
+     * The last member at equal version and ECO wins. */
+    for (size_t i = 0; i < sizeof(peer->remote_scs_system_id); ++i) {
+        uint8_t candidate_byte = peer->remote_scs_system_id[i];
+        uint8_t current_byte = current->remote_scs_system_id[i];
+        if (candidate_byte != current_byte) {
+            return (candidate_byte ^ 0x80U) > (current_byte ^ 0x80U);
+        }
+    }
+    return false;
+}
+
 /* Every configured path must have exchanged status before the candidate can
  * describe its connectivity. Protocol version precedes ECO in the ranking. */
 static bool request_admission(struct active_runtime *runtime)
@@ -4392,8 +4415,7 @@ static bool request_admission(struct active_runtime *runtime)
         if (announced_members < p->cm_status.members) {
             announced_members = p->cm_status.members;
         }
-        if (selected == NULL || p->cm_offer.version > selected->cm_offer.version
-            || (p->cm_offer.version == selected->cm_offer.version && p->cm_offer.eco >= selected->cm_offer.eco)) {
+        if (preferred_join_coordinator(p, selected)) {
             selected = p;
         }
     }

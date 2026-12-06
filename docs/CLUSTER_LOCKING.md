@@ -355,6 +355,11 @@ STATUS was sent before it joined. The reply starts no block transfer.
 Integration tests exercise both membership sources. The offline decoder reports the client,
 server and descriptor size in requests, or the completion code in replies.
 
+For admission, the candidate prefers the highest CM protocol version, then
+the highest ECO. A tie goes to the member with the greatest SCS system ID
+under a signed byte-by-byte comparison, starting at the first wire byte.
+The choice is independent of the order in which the Ethernet peers appeared.
+
 ### Live recovery for a fresh Unix node
 
 With the same connections and identity settings as `--cluster-prepare`,

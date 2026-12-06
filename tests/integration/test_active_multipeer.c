@@ -3247,12 +3247,13 @@ static void check_candidate_csp_reply(struct active_peer *peer, uint32_t local, 
     CHECK(replies == 1U && !peer->runtime->failed && !peer->outbound_closed);
 }
 
-enum cluster_probe_test { PROBE_ACCEPT, PROBE_RECEIVE_STATUS, PROBE_INCOMPLETE_STATUS, PROBE_PREPARE, PROBE_MIXED_FORMATION };
+enum cluster_probe_test { PROBE_ACCEPT, PROBE_RECEIVE_STATUS, PROBE_INCOMPLETE_STATUS, PROBE_PREPARE, PROBE_TIE_FIRST, PROBE_TIE_SECOND, PROBE_MIXED_FORMATION };
 
 static void test_cluster_connect(enum cluster_probe_test scenario)
 {
     bool wait_status = scenario != PROBE_ACCEPT;
-    bool prepare = scenario == PROBE_PREPARE || scenario == PROBE_MIXED_FORMATION;
+    bool tie = scenario == PROBE_TIE_FIRST || scenario == PROBE_TIE_SECOND;
+    bool prepare = tie || scenario == PROBE_PREPARE || scenario == PROBE_MIXED_FORMATION;
     struct mscpd_join join = {0};
     enum cluster_probe_mode mode = prepare ? CLUSTER_PREPARE : (wait_status ? CLUSTER_STATUS : CLUSTER_CONNECT);
     struct active_runtime runtime;
@@ -3317,10 +3318,15 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
         uint32_t local, remote = (uint32_t)i + 100U;
         size_t size;
         bool found = false;
+        if (tie) {
+            uint8_t id = (i == 0U) == (scenario == PROBE_TIE_FIRST) ? 0x7f : 0x80;
+            peer->remote_scs_system_id[0] = id;
+            runtime.options.remote_scs_system_id[i][0] = id;
+        }
         mscpd_scs_session_destroy(peer->scs);
         CHECK(mscpd_scs_session_create(&config, &peer->scs) == MSCPD_SCS_SESSION_OK);
         captured_count = 0U;
-        open_nisca(peer, 10U);
+        open_nisca(peer, runtime.now_ms + 10U);
         receive_ppd(peer, MSCPD_PPD_START);
         receive_ppd(peer, MSCPD_PPD_STACK);
         receive_ppd(peer, MSCPD_PPD_ACK);
@@ -3344,7 +3350,7 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
         local = request.common.source_connection;
         size = encode_control(bytes, MSCPD_SCS_CON_RSP, 0U, MSCPD_SCS_STNORMAL, local, 0U);
         receive_scs(peer, bytes, size);
-        offer.version = i == 0U ? 27U : 30U;
+        offer.version = tie || i == 0U ? 27U : 30U;
         offer.members = 2U;
         CHECK(mscpd_cluster_encode_connect(&offer, (struct mscpd_mut_span){request.connection_data, 16U})
             == MSCPD_WIRE_OK);
@@ -3385,6 +3391,16 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
             if (prepare) {
                 CHECK(peer->cm_has_status && peer->cm_stream.received == 1U);
                 CHECK(!peer->outbound_verified && !peer->outbound_closed);
+                if (tie) {
+                    struct active_peer *winner = &runtime.peers[scenario == PROBE_TIE_FIRST ? 0U : 1U];
+                    CHECK(runtime.admission_coordinator == (i == 0U ? NULL : winner));
+                    if (i == 1U) {
+                        CHECK(runtime.peers[0].cm_stream.sent == (winner == &runtime.peers[0] ? 2U : 1U));
+                        CHECK(runtime.peers[1].cm_stream.sent == (winner == &runtime.peers[1] ? 2U : 1U));
+                    }
+                    CHECK(!runtime.failed);
+                    continue;
+                }
                 bool selected = scenario == PROBE_PREPARE && i == 1U;
                 CHECK(runtime.admission_coordinator == (selected ? peer : NULL));
                 CHECK(peer->cm_stream.sent == (selected ? 2U : 1U));
@@ -3676,6 +3692,39 @@ static void test_advertised_identity(void)
     destroy_peer_protocols(&runtime);
 }
 
+static void test_join_coordinator_order(void)
+{
+    struct active_peer first = {0}, second = {0};
+    first.cm_offer.version = 27U;
+    second.cm_offer.version = 30U;
+    first.cm_offer.eco = 255U;
+    CHECK(preferred_join_coordinator(&first, NULL));
+    CHECK(preferred_join_coordinator(&second, &first));
+    CHECK(!preferred_join_coordinator(&first, &second));
+    second.cm_offer.version = first.cm_offer.version;
+    CHECK(preferred_join_coordinator(&first, &second));
+    CHECK(!preferred_join_coordinator(&second, &first));
+    second.cm_offer.eco = first.cm_offer.eco;
+    CHECK(!preferred_join_coordinator(&first, &second));
+    first.remote_scs_system_id[0] = 0xffU;
+    second.remote_scs_system_id[0] = 0x80U;
+    CHECK(preferred_join_coordinator(&first, &second));
+    first.remote_scs_system_id[0] = 0x00U;
+    second.remote_scs_system_id[0] = 0x7fU;
+    CHECK(preferred_join_coordinator(&second, &first));
+    /* Unequal suffixes cannot outweigh the first different byte. */
+    for (size_t i = 0; i < sizeof(first.remote_scs_system_id); ++i) {
+        memset(first.remote_scs_system_id, 0x7f, sizeof(first.remote_scs_system_id));
+        memset(second.remote_scs_system_id, 0x7f, sizeof(second.remote_scs_system_id));
+        first.remote_scs_system_id[i] = 0x80;
+        if (i + 1U < sizeof(second.remote_scs_system_id)) {
+            second.remote_scs_system_id[i + 1U] = 0x80;
+        }
+        CHECK(preferred_join_coordinator(&second, &first));
+        CHECK(!preferred_join_coordinator(&first, &second));
+    }
+}
+
 static void test_incoming_member_reconnect(void)
 {
     struct active_runtime *runtime = calloc(1U, sizeof(*runtime));
@@ -3786,6 +3835,7 @@ int main(void)
     test_runtime_file_preflight();
     test_multiunit_runtime_initialization();
     test_advertised_identity();
+    test_join_coordinator_order();
     test_incoming_member_reconnect();
     test_grant_after_conversion_cancel();
     test_remote_process_lock();
@@ -3794,6 +3844,8 @@ int main(void)
     test_cluster_connect(PROBE_RECEIVE_STATUS);
     test_cluster_connect(PROBE_INCOMPLETE_STATUS);
     test_cluster_connect(PROBE_PREPARE);
+    test_cluster_connect(PROBE_TIE_FIRST);
+    test_cluster_connect(PROBE_TIE_SECOND);
     test_cluster_connect(PROBE_MIXED_FORMATION);
     test_dynamic_peer_discovery();
     test_tmscp_only_accepts_scs_sequence();
