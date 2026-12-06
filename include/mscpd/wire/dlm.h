@@ -27,12 +27,14 @@ enum mscpd_dlm_function {
     MSCPD_DLM_BLOCKING = 5,
     MSCPD_DLM_CONVERT = 6,
     MSCPD_DLM_CONVERT_REQUEST = 7,
+    MSCPD_DLM_REBLDLOCK = 8,
     MSCPD_DLM_SEARCH_DEADLOCK = 10,
     MSCPD_DLM_ENTER_DIR = 13,
     MSCPD_DLM_RM_REQ = 14,
     MSCPD_DLM_RM_SHUTDOWN = 15,
     MSCPD_DLM_RM_PREPARE = 16,
     MSCPD_DLM_RM_RBLD_START = 17,
+    MSCPD_DLM_RM_RBLD_LOCK = 18,
     MSCPD_DLM_RM_RBLD_DONE = 19,
     MSCPD_DLM_RM_COMPLETE = 20,
     MSCPD_DLM_RM_RESP = 21,
@@ -186,6 +188,31 @@ enum mscpd_wire_status mscpd_dlm_decode_root_reply(struct mscpd_span input, stru
 enum mscpd_wire_status mscpd_dlm_encode_root_reply(uint16_t sequence, uint16_t acknowledged, uint32_t response_id,
     uint16_t rebuild_sequence, uint16_t directory_sequence, const struct mscpd_directory_route *route,
     struct mscpd_mut_span output);
+
+/* A process copy rebuilt at a different master. Rebuild progress and wire
+ * queue states have different numbering from the local scheduler states. */
+enum mscpd_rebuilt_state {
+    MSCPD_REBUILT_CONVERTING = 0, MSCPD_REBUILT_GRANTED = 1, MSCPD_REBUILT_WAITING = 0xff
+};
+struct mscpd_dlm_rebuild_lock {
+    struct mscpd_dlm_root_request request; /* common request fields, including the name */
+    uint16_t partial_sequence, request_sequence;
+    uint32_t parent_process_lock, parent_master_lock, hash;
+    uint32_t granted_start, granted_end, value_sequence;
+    uint8_t granted_mode, lock_status, resource_status, value[16];
+    uint8_t rebuild_flags; /* Full wire flags byte, including the blocking AST flag. */
+    enum mscpd_rebuilt_state state;
+};
+enum mscpd_wire_status mscpd_dlm_decode_remaster_lock(struct mscpd_span input, struct mscpd_dlm_rebuild_lock *lock);
+enum mscpd_wire_status mscpd_dlm_encode_remaster_lock(uint16_t sequence, uint16_t ack, uint32_t response_id,
+    const struct mscpd_dlm_rebuild_lock *lock, struct mscpd_mut_span output);
+
+struct mscpd_dlm_rebuild_reply {
+    uint16_t rebuild_sequence, partial_sequence;
+    uint32_t response_id, master_lock, process_lock;
+};
+enum mscpd_wire_status mscpd_dlm_decode_rebuilt_grant(struct mscpd_span input, uint32_t response_id,
+    uint32_t process_lock, struct mscpd_dlm_rebuild_reply *reply);
 
 /* A conflicting lookup waits on this move's original rebuild generations. */
 enum mscpd_wire_status mscpd_dlm_encode_remaster_wait(uint16_t sequence, uint16_t ack, uint32_t response_id,

@@ -262,6 +262,16 @@ granted lock during transfer. Rebuilding additional remote process copies
 already on the tree and recovering it after the old master's departure require
 separate protocol paths.
 
+A process that retains a lock while two other members exchange the master
+role must rebuild its copy at the new master. In two native reference runs,
+the old master kept an NL lock while the other OpenVMS system held PR.
+Both processes retained their LKIDs and read the same 16 bytes after the move.
+The peer sent `RM_RBLD_LOCK` (function 18). The reply from VAX 7.3 used
+`NEW_LOCK` (1). The reply from Alpha 8.3 used `REBLDLOCK` (8). Both supplied
+the original response ID, the existing process LKID and a newly allocated
+master LKID. The codec verifies the response ID and process LKID against the
+outstanding rebuild. Both recorded exchanges were replayed on Linux and NetBSD.
+
 ### Root lookup and directory removal
 
 When a root NEWLOCK reaches the directory for a resource with no recorded

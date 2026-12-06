@@ -299,6 +299,59 @@ static int test_root_request(void)
     return 0;
 }
 
+static int test_rebuilt_process_lock(void)
+{
+    uint8_t bytes[MSCPD_DLM_P27_SIZE + 2U] = {0x42U};
+    uint8_t *p = bytes + 1;
+    bytes[sizeof(bytes)-1U] = 0x64U;
+    struct mscpd_span input = {p, MSCPD_DLM_P27_SIZE};
+    struct mscpd_mut_span output = {p, MSCPD_DLM_P27_SIZE};
+    const uint8_t name[] = {'T', 0, 'A'};
+    struct mscpd_dlm_rebuild_lock lock = {.request = {.name = {name, sizeof(name)}, .rebuild_sequence = 0xa153U,
+        .access_mode = 3U, .process_id = 0x123456U, .process_lock = 0x83U, .task_pid = 0x1a2bU,
+        .flags = 3U, .requested_mode = 5U, .priority = 17U, .requested_end = UINT32_MAX},
+        .partial_sequence = 0x789aU, .request_sequence = 0x8345U, .value_sequence = UINT32_MAX,
+        .granted_mode = 0, .granted_end = UINT32_MAX, .rebuild_flags = 4U, .resource_status = 2U};
+    CHECK(mscpd_dlm_root_hash(0, 3, lock.request.name, &lock.hash) == MSCPD_WIRE_OK);
+    memset(lock.value, 0xe1, sizeof(lock.value));
+    const enum mscpd_rebuilt_state states[] = {MSCPD_REBUILT_GRANTED, MSCPD_REBUILT_WAITING, MSCPD_REBUILT_CONVERTING};
+    struct mscpd_dlm_rebuild_lock decoded;
+    for (size_t i = 0; i < sizeof(states)/sizeof(states[0]); ++i) {
+        lock.state = states[i];
+        CHECK(mscpd_dlm_encode_remaster_lock(75U, 1U, 17U, &lock, output) == MSCPD_WIRE_OK);
+        CHECK(p[9] == 18U && p[14] == 0x9aU && p[15] == 0x78U && p[30] == 5U && p[31] == 0U);
+        CHECK(p[84] == 0x45U && p[85] == 0x83U && p[110] == (uint8_t)states[i]);
+        CHECK(mscpd_dlm_decode_remaster_lock(input, &decoded) == MSCPD_WIRE_OK);
+        CHECK(decoded.request.process_lock == 0x83U && decoded.partial_sequence == lock.partial_sequence);
+        CHECK(decoded.request.priority == 17U && decoded.request.task_pid == 0x1a2bU);
+        CHECK(decoded.state == states[i] && decoded.value_sequence == UINT32_MAX && decoded.hash == lock.hash);
+        CHECK(!memcmp(decoded.value, lock.value, 16U) && !memcmp(decoded.request.name.data, name, sizeof(name)));
+        CHECK(mscpd_dlm_encode_remaster_lock(75U, 1U, 17U, &decoded, output) == MSCPD_WIRE_OK);
+        CHECK(!memcmp(p + 48U, name, sizeof(name)));
+    }
+    for (size_t n = 0; n < input.size; ++n) {
+        CHECK(mscpd_dlm_decode_remaster_lock((struct mscpd_span){p, n}, &decoded) == MSCPD_WIRE_TRUNCATED);
+        CHECK(mscpd_dlm_encode_remaster_lock(75U, 1U, 17U, &lock, (struct mscpd_mut_span){p, n}) == MSCPD_WIRE_NO_SPACE);
+    }
+    p[110] = 0xf1U;
+    CHECK(mscpd_dlm_decode_remaster_lock(input, &decoded) == MSCPD_WIRE_INVALID);
+    p[8] = 0x82U; p[34] = 0xfaU;
+    struct mscpd_dlm_rebuild_reply reply;
+    const uint8_t functions[] = {1U, 8U};
+    for (size_t i = 0; i < sizeof(functions); ++i) {
+        p[9] = functions[i];
+        CHECK(mscpd_dlm_decode_rebuilt_grant(input, 17U, 0x83U, &reply) == MSCPD_WIRE_OK);
+        CHECK(reply.master_lock == lock.request.process_id && reply.process_lock == lock.request.process_lock);
+        CHECK(reply.rebuild_sequence == lock.request.rebuild_sequence && reply.partial_sequence == lock.partial_sequence);
+        CHECK(mscpd_dlm_decode_rebuilt_grant(input, 9U, 0x83U, &reply) == MSCPD_WIRE_INVALID);
+        CHECK(mscpd_dlm_decode_rebuilt_grant(input, 17U, 0x84U, &reply) == MSCPD_WIRE_INVALID);
+    }
+    p[9] = 21U;
+    CHECK(mscpd_dlm_decode_rebuilt_grant(input, 17U, 0x83U, &reply) == MSCPD_WIRE_UNSUPPORTED);
+    CHECK(bytes[0] == 0x42U && bytes[sizeof(bytes)-1U] == 0x64U);
+    return 0;
+}
+
 static int test_remaster_messages(void)
 {
     uint8_t storage[MSCPD_DLM_P27_SIZE + 2U];
@@ -420,6 +473,7 @@ int main(void)
     input.data = NULL;
     CHECK(mscpd_dlm_decode_new_lock(input, &lock) == MSCPD_WIRE_INVALID);
     CHECK(test_remaster_messages() == 0);
+    CHECK(test_rebuilt_process_lock() == 0);
     CHECK(test_deadlock_search() == 0);
     CHECK(test_root_request() == 0);
     CHECK(test_grant() == 0);

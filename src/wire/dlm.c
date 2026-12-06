@@ -25,29 +25,16 @@ enum mscpd_wire_status mscpd_cluster_decode_header(
     return MSCPD_WIRE_OK;
 }
 
-enum mscpd_wire_status mscpd_dlm_decode_new_lock(
-    struct mscpd_span message, struct mscpd_dlm_new_lock *result)
+static enum mscpd_wire_status decode_new_lock_fields(struct mscpd_span message, struct mscpd_dlm_new_lock *result)
 {
-    struct mscpd_cluster_header header;
     struct mscpd_dlm_new_lock lock = {0};
-    enum mscpd_wire_status status;
-    if (result == NULL) {
-        return MSCPD_WIRE_INVALID;
-    }
-    status = mscpd_cluster_decode_header(message, &header);
-    if (status != MSCPD_WIRE_OK) {
-        return status;
-    }
-    if (header.facility != MSCPD_CLUSTER_LOCK_MANAGER || header.function != MSCPD_DLM_NEW_LOCK || header.response) {
-        return MSCPD_WIRE_UNSUPPORTED;
-    }
     if (message.size < 48U) {
         return MSCPD_WIRE_TRUNCATED;
     }
     if (message.data[47] == 0U || message.data[47] > 31U || message.data[30] > 5U) {
         return MSCPD_WIRE_INVALID;
     }
-    status = mscpd_span_slice(message, 48U, message.data[47], &lock.name);
+    enum mscpd_wire_status status = mscpd_span_slice(message, 48U, message.data[47], &lock.name);
     if (status != MSCPD_WIRE_OK) {
         return status;
     }
@@ -61,6 +48,24 @@ enum mscpd_wire_status mscpd_dlm_decode_new_lock(
     lock.access_mode = message.data[46];
     *result = lock;
     return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_dlm_decode_new_lock(
+    struct mscpd_span message, struct mscpd_dlm_new_lock *result)
+{
+    struct mscpd_cluster_header header;
+    enum mscpd_wire_status status;
+    if (result == NULL) {
+        return MSCPD_WIRE_INVALID;
+    }
+    status = mscpd_cluster_decode_header(message, &header);
+    if (status != MSCPD_WIRE_OK) {
+        return status;
+    }
+    if (header.facility != MSCPD_CLUSTER_LOCK_MANAGER || header.function != MSCPD_DLM_NEW_LOCK || header.response) {
+        return MSCPD_WIRE_UNSUPPORTED;
+    }
+    return decode_new_lock_fields(message, result);
 }
 
 static uint32_t rotate_left_nine(uint32_t value)
@@ -528,6 +533,109 @@ enum mscpd_wire_status mscpd_dlm_encode_root_reply(uint16_t sequence, uint16_t a
         (void)mscpd_wire_write_le32(output, 28U, route->destination);
     }
     return status;
+}
+
+static bool valid_rebuilt_state(enum mscpd_rebuilt_state state)
+{
+    return state == MSCPD_REBUILT_GRANTED || state == MSCPD_REBUILT_CONVERTING || state == MSCPD_REBUILT_WAITING;
+}
+
+enum mscpd_wire_status mscpd_dlm_decode_remaster_lock(struct mscpd_span input, struct mscpd_dlm_rebuild_lock *lock)
+{
+    if (!lock) return MSCPD_WIRE_INVALID;
+    struct mscpd_cluster_header header;
+    enum mscpd_wire_status status = standard_header(input, MSCPD_DLM_RM_RBLD_LOCK, false, false, &header);
+    if (status != MSCPD_WIRE_OK) return status;
+    struct mscpd_dlm_rebuild_lock decoded = {0};
+    struct mscpd_dlm_root_request *request = &decoded.request;
+    struct mscpd_dlm_new_lock common;
+    status = decode_new_lock_fields(input, &common);
+    if (status != MSCPD_WIRE_OK) return status;
+    request->process_id = common.process_id;
+    request->process_lock = common.process_lock;
+    request->flags = common.flags;
+    request->requested_mode = common.mode;
+    request->access_mode = common.access_mode;
+    request->group = common.group;
+    request->name = common.name;
+    decoded.parent_process_lock = common.parent_process_lock;
+    decoded.parent_master_lock = common.parent_master_lock;
+    decoded.granted_mode = input.data[31];
+    decoded.state = (enum mscpd_rebuilt_state)input.data[110];
+    if (!request->process_lock || !valid_rebuilt_state(decoded.state)
+        || (decoded.state != MSCPD_REBUILT_WAITING && decoded.granted_mode > 5U)) return MSCPD_WIRE_INVALID;
+    (void)mscpd_wire_read_le16(input, 12U, &request->rebuild_sequence);
+    (void)mscpd_wire_read_le16(input, 14U, &decoded.partial_sequence);
+    (void)mscpd_wire_read_le16(input, 16U, &request->activity);
+    (void)mscpd_wire_read_le16(input, 18U, &request->priority);
+    (void)mscpd_wire_read_le32(input, 32U, &request->task_pid);
+    (void)mscpd_wire_read_le32(input, 80U, &request->deadlock_priority);
+    (void)mscpd_wire_read_le16(input, 84U, &decoded.request_sequence);
+    (void)mscpd_wire_read_le16(input, 86U, &request->lock_status_high);
+    memcpy(decoded.value, input.data + 88U, sizeof(decoded.value));
+    (void)mscpd_wire_read_le32(input, 104U, &decoded.value_sequence);
+    decoded.lock_status = input.data[108];
+    decoded.resource_status = input.data[109];
+    decoded.rebuild_flags = input.data[111];
+    request->blocking_ast = (decoded.rebuild_flags & 1U) != 0U;
+    (void)mscpd_wire_read_le32(input, 112U, &decoded.granted_start);
+    (void)mscpd_wire_read_le32(input, 116U, &decoded.granted_end);
+    (void)mscpd_wire_read_le32(input, 120U, &request->requested_start);
+    (void)mscpd_wire_read_le32(input, 124U, &request->requested_end);
+    (void)mscpd_wire_read_le32(input, 128U, &decoded.hash);
+    *lock = decoded;
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_dlm_encode_remaster_lock(uint16_t sequence, uint16_t ack, uint32_t response_id,
+    const struct mscpd_dlm_rebuild_lock *lock, struct mscpd_mut_span output)
+{
+    if (!sequence || !lock || !valid_rebuilt_state(lock->state) ||
+        (lock->state != MSCPD_REBUILT_WAITING && lock->granted_mode > 5U)) return MSCPD_WIRE_INVALID;
+    struct mscpd_dlm_root_request common = lock->request;
+    common.directory_sequence = lock->partial_sequence;
+    enum mscpd_wire_status status = mscpd_dlm_encode_root_request(sequence, ack, response_id, &common, output);
+    if (status != MSCPD_WIRE_OK) return status;
+    output.data[9] = MSCPD_DLM_RM_RBLD_LOCK;
+    output.data[31] = lock->granted_mode;
+    (void)mscpd_wire_write_le32(output, 36U, lock->parent_process_lock);
+    (void)mscpd_wire_write_le32(output, 40U, lock->parent_master_lock);
+    (void)mscpd_wire_write_le16(output, 84U, lock->request_sequence);
+    memcpy(output.data + 88U, lock->value, sizeof(lock->value));
+    (void)mscpd_wire_write_le32(output, 104U, lock->value_sequence);
+    output.data[108] = lock->lock_status;
+    output.data[109] = lock->resource_status;
+    output.data[110] = (uint8_t)lock->state;
+    output.data[111] = lock->rebuild_flags;
+    (void)mscpd_wire_write_le32(output, 112U, lock->granted_start);
+    (void)mscpd_wire_write_le32(output, 116U, lock->granted_end);
+    (void)mscpd_wire_write_le32(output, 128U, lock->hash);
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_dlm_decode_rebuilt_grant(struct mscpd_span input, uint32_t response_id,
+    uint32_t process_lock, struct mscpd_dlm_rebuild_reply *reply)
+{
+    if (!reply) return MSCPD_WIRE_INVALID;
+    struct mscpd_cluster_header header;
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(input, &header);
+    if (status != MSCPD_WIRE_OK) return status;
+    /* Both function codes occurred on correlated, successful replies to
+     * RM_RBLD_LOCK. The outstanding request identifies the operation. */
+    if (header.function != MSCPD_DLM_NEW_LOCK && header.function != MSCPD_DLM_REBLDLOCK)
+        return MSCPD_WIRE_UNSUPPORTED;
+    status = check_standard_message(input, &header, header.function, true, false);
+    if (status != MSCPD_WIRE_OK) return status;
+    if (!response_id || !process_lock || header.response_id != response_id) return MSCPD_WIRE_INVALID;
+    if (input.data[34] != MSCPD_DLM_REPLY_GRANTED) return MSCPD_WIRE_UNSUPPORTED;
+    struct mscpd_dlm_rebuild_reply decoded = {.response_id = header.response_id};
+    (void)mscpd_wire_read_le16(input, 12U, &decoded.rebuild_sequence);
+    (void)mscpd_wire_read_le16(input, 14U, &decoded.partial_sequence);
+    (void)mscpd_wire_read_le32(input, 20U, &decoded.master_lock);
+    (void)mscpd_wire_read_le32(input, 24U, &decoded.process_lock);
+    if (!decoded.master_lock || decoded.process_lock != process_lock) return MSCPD_WIRE_INVALID;
+    *reply = decoded;
+    return MSCPD_WIRE_OK;
 }
 
 enum mscpd_wire_status mscpd_dlm_encode_remaster_wait(uint16_t sequence, uint16_t ack, uint32_t response_id,
