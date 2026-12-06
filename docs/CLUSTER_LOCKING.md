@@ -534,6 +534,29 @@ membership view. Recovery of live Unix process and master copies across
 membership changes and general-purpose application access remain separate
 from these application-level checks on OpenVMS.
 
+### A cycle across two resource masters
+
+Build `tests/openvms/dlm_cycle.c` with `CC DLM_CYCLE.C` and
+`LINK DLM_CYCLE.OBJ` on each OpenVMS node. Define a foreign command for
+the resulting image in each terminal. Use accounts with SYSLCK privilege
+and two fresh system resource names of at most 31 bytes each.
+
+1. Run `DLM_CYCLE cycle_a cycle_b` on the first member and
+   `DLM_CYCLE cycle_b cycle_a` on the second. Each process takes EX on
+   its first resource and prints the lock ID and the resource master's CSID.
+   For a distributed search, verify that the two master CSIDs differ.
+2. After both terminals show `HELD`, enter `ARM` in each terminal. Each
+   process keeps its first EX and requests EX on the other's resource.
+3. Exactly one process must report `VICTIM` with lock completion
+   `SS$_DEADLOCK` (0E0A). It releases its first EX. The other process
+   must then report `GRANTED` with `SS$_NORMAL` (0001). Both print
+   `PASS cycle` after releasing their remaining locks. Either process
+   can be selected. A timeout fails the test.
+
+This test exercises applications on two native OpenVMS members. Verifying a
+Unix member as an application lock owner in the cycle requires running an
+owner on that member.
+
 ### A long wait on a remote process lock
 
 The member in the first slot of the committed lock directory issues timestamps
