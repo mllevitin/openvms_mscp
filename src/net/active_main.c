@@ -328,6 +328,7 @@ struct active_runtime {
     uint16_t release_sequence;
     bool conversion_submitted, initial_lock_deadlocked;
     uint32_t admission_highest;
+    uint64_t admission_retry_at_ms;
     uint64_t admission_start_ms, admission_reference_time, search_expiration;
     bool proposal_seen, admission_released;
     uint16_t directory_weights[MSCPD_CLUSTER_SLOTS];
@@ -3872,7 +3873,8 @@ static bool open_remote_service(struct active_peer *peer)
     const struct active_options *options = &peer->runtime->options;
     struct mscpd_scs_open_request open = { .credit = 3U, .minimum_credit = 1U };
     bool reconnect = peer->reconnect_deadline_ms != 0U;
-    if (!reconnect && options->cluster_probe >= CLUSTER_PREPARE && peer->runtime->admission_coordinator != NULL
+    if (!reconnect && options->cluster_probe >= CLUSTER_PREPARE && peer->runtime->admission != NULL
+        && peer->runtime->admission->phase != MSCPD_JOIN_IDLE
         && !(peer->runtime->admission->released_step == 12U && !member_csid(peer))) {
         /* A reopened SCS path cannot certify descriptions from the old transaction. */
         return false;
@@ -4389,6 +4391,18 @@ static bool preferred_join_coordinator(const struct active_peer *peer, const str
     return false;
 }
 
+/* Draw the long JOIN timeout from 2,000 through 19,999 milliseconds. */
+static bool schedule_join_retry(struct active_runtime *runtime)
+{
+    uint32_t sample;
+    if (!random_bytes((uint8_t *)&sample, sizeof(sample))) {
+        return false;
+    }
+    uint32_t interval_ms = 2000U + (sample >> 8U) % 18000U;
+    runtime->admission_retry_at_ms = deadline_after_ms(runtime->now_ms, interval_ms);
+    return true;
+}
+
 /* Every configured path must have exchanged status before the candidate can
  * describe its connectivity. Protocol version precedes ECO in the ranking. */
 static bool request_admission(struct active_runtime *runtime)
@@ -4396,8 +4410,13 @@ static bool request_admission(struct active_runtime *runtime)
     struct active_peer *selected = NULL;
     uint64_t formation = 0U;
     unsigned int known_members = 0U, announced_members = 0U;
-    if (runtime->admission_coordinator != NULL) {
+    if (runtime->shutting_down || runtime->admission_released || runtime->admission->phase != MSCPD_JOIN_IDLE
+        || runtime->now_ms < runtime->admission_retry_at_ms) {
         return true;
+    }
+    /* A timer-driven scan must also back off if the current view has no candidate. */
+    if (runtime->admission_retry_at_ms && !schedule_join_retry(runtime)) {
+        return false;
     }
     for (size_t i = 0U; i < runtime->peer_count; ++i) {
         struct active_peer *p = &runtime->peers[i];
@@ -4419,11 +4438,13 @@ static bool request_admission(struct active_runtime *runtime)
             selected = p;
         }
     }
-    if (selected == NULL || selected->cm_status.shutting_down || known_members < announced_members) {
+    if (selected == NULL || selected->cm_status.shutting_down || known_members < announced_members
+        || (runtime->admission_retry_at_ms && selected->cm_stream.replay_remaining)) {
         return true;
     }
     uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
-    if (mscpd_cm_first_enter(&selected->cm_stream, (struct mscpd_mut_span){bytes, sizeof(bytes)}) != MSCPD_WIRE_OK
+    if ((!runtime->admission_retry_at_ms && !schedule_join_retry(runtime))
+        || mscpd_cm_first_enter(&selected->cm_stream, (struct mscpd_mut_span){bytes, sizeof(bytes)}) != MSCPD_WIRE_OK
         || !send_cm_message(selected, bytes)) {
         return false;
     }
@@ -4642,7 +4663,15 @@ static bool stage_admission_request(struct active_peer *peer, struct mscpd_span 
         return mscpd_cm_join_response(&change->staged, &peer->cm_stream, header, accepted,
             (struct mscpd_mut_span){reply, sizeof(reply)}) == MSCPD_WIRE_OK && send_cm_message(peer, reply);
     }
-    if (peer != runtime->admission_coordinator || header->response) {
+    if (header->response) {
+        return false;
+    }
+    /* ENTER nominates a member. The member whose JOIN LOCK is accepted owns
+     * the transaction, including when its reply crosses a later nomination. */
+    if (peer != runtime->admission_coordinator
+        && !(header->function == 3U && runtime->admission_coordinator && peer->cm_has_status
+            && peer->cm_status.member && peer->cm_status.formation_time
+            && peer->cm_status.formation_time == runtime->admission_coordinator->cm_status.formation_time)) {
         return false;
     }
     switch (header->function) {
@@ -4654,6 +4683,10 @@ static bool stage_admission_request(struct active_peer *peer, struct mscpd_span 
         }
         status = mscpd_join_receive_lock(join, &runtime->admission_highest, true,
             &local, &endpoint, input, &accepted);
+        if (accepted) {
+            runtime->admission_coordinator = peer;
+            runtime->admission_retry_at_ms = 0U;
+        }
         break;
     }
     case 5U: /* Node description, acknowledged individually */
@@ -7797,6 +7830,10 @@ int main(int argc, char **argv)
             if (runtime.failed || !service_peer_channel_close(active_peer)) {
                 break;
             }
+        }
+        if (!runtime.failed && runtime.admission_retry_at_ms && runtime.now_ms >= runtime.admission_retry_at_ms
+            && !request_admission(&runtime)) {
+            runtime.failed = true;
         }
         if (!runtime.failed && runtime.options.mscp_enabled
             && mscpd_mscp_target_outstanding(runtime.mscp) != 0U

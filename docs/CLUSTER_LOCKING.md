@@ -359,6 +359,11 @@ For admission, the candidate prefers the highest CM protocol version, then
 the highest ECO. A tie goes to the member with the greatest SCS system ID
 under a signed byte-by-byte comparison, starting at the first wire byte.
 The choice is independent of the order in which the Ethernet peers appeared.
+If no coordination LOCK arrives, the candidate rescans after a random delay of
+2,000 to 19,999 ms, even without another STATUS. Each retry uses the current
+membership view. Accepting a JOIN LOCK cancels the timer and binds the transaction
+to its sender. A second member cannot take over an active transaction by
+sending a newer LOCK.
 
 ### Live recovery for a fresh Unix node
 

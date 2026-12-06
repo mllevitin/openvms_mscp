@@ -3249,6 +3249,59 @@ static void check_candidate_csp_reply(struct active_peer *peer, uint32_t local, 
 
 enum cluster_probe_test { PROBE_ACCEPT, PROBE_RECEIVE_STATUS, PROBE_INCOMPLETE_STATUS, PROBE_PREPARE, PROBE_TIE_FIRST, PROBE_TIE_SECOND, PROBE_MIXED_FORMATION };
 
+static void check_unanswered_join(struct active_runtime *runtime)
+{
+    struct active_peer *earlier = &runtime->peers[1], *later = &runtime->peers[0];
+    CHECK(runtime->admission_coordinator == earlier);
+    uint64_t deadline = runtime->admission_retry_at_ms;
+    CHECK(deadline >= runtime->now_ms + 2000U && deadline < runtime->now_ms + 20000U);
+    runtime->now_ms = deadline - 1U;
+    CHECK(request_admission(runtime) && earlier->cm_stream.sent == 2U);
+    ++runtime->now_ms;
+    CHECK(request_admission(runtime) && earlier->cm_stream.sent == 3U);
+    CHECK(request_admission(runtime) && earlier->cm_stream.sent == 3U);
+    later->cm_offer.eco++;
+    runtime->now_ms = runtime->admission_retry_at_ms;
+    CHECK(request_admission(runtime) && later->cm_stream.sent == 2U);
+    CHECK(runtime->admission_coordinator == later);
+
+    /* A delayed coordination LOCK arrives from the first nominee. */
+    uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE] = {0};
+    struct mscpd_span input = {bytes, sizeof(bytes)};
+    bytes[4] = 9U;
+    bytes[8] = 1U;
+    bytes[9] = 3U;
+    bytes[12] = 1U;
+    bytes[16] = 0x20U;
+    bytes[17] = 2U;
+    bytes[20] = 1U;
+    struct mscpd_cluster_header lock;
+    CHECK(mscpd_cluster_decode_header(input, &lock) == MSCPD_WIRE_OK);
+    runtime->ppd_incarnation = 1U;
+    earlier->remote_ppd_incarnation = 2U;
+    later->remote_ppd_incarnation = 3U;
+    CHECK(stage_admission_request(earlier, input, &lock));
+    CHECK(runtime->admission_coordinator == earlier && !runtime->admission_retry_at_ms);
+    CHECK(runtime->admission->phase == MSCPD_JOIN_COLLECTING && runtime->admission->transaction == 1U);
+    /* A competing, newer transaction gets a negative response while busy. */
+    bytes[12] = 2U;
+    uint16_t sent = later->cm_stream.sent;
+    CHECK(stage_admission_request(later, input, &lock) && later->cm_stream.sent == mscpd_cm_next(sent));
+    CHECK(runtime->admission_coordinator == earlier && runtime->admission->transaction == 1U);
+    CHECK(runtime->admission_highest == 2U);
+    const struct mscpd_cm_stream *stream = &later->cm_stream;
+    if (stream->count) {
+        size_t last = (stream->head + stream->count - 1U) % stream->capacity;
+        CHECK(stream->saved[last][8] == 0x81U && stream->saved[last][9] == 3U
+            && stream->saved[last][18] == 0U);
+    } else {
+        CHECK(false);
+    }
+    sent = earlier->cm_stream.sent;
+    runtime->now_ms += 20000U;
+    CHECK(request_admission(runtime) && earlier->cm_stream.sent == sent && !runtime->admission_retry_at_ms);
+}
+
 static void test_cluster_connect(enum cluster_probe_test scenario)
 {
     bool wait_status = scenario != PROBE_ACCEPT;
@@ -3429,6 +3482,9 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
             (struct mscpd_span){bytes, size}, runtime.now_ms, process_scs_action, peer) == MSCPD_SCS_SESSION_OK);
         CHECK(runtime.failed == (scenario == PROBE_INCOMPLETE_STATUS));
         CHECK(peer->outbound_closed == (scenario != PROBE_INCOMPLETE_STATUS) && !peer->cluster_link.connected);
+    }
+    if (scenario == PROBE_TIE_SECOND) {
+        check_unanswered_join(&runtime);
     }
     if (scenario == PROBE_PREPARE) {
         struct active_peer *peer = runtime.admission_coordinator;
