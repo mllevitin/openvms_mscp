@@ -581,6 +581,23 @@ operating-system interface will be decided in that work. Native cluster
 membership, lock messages, recovery and internal interoperability tests
 continue independently of this decision.
 
+One candidate application test for that backlog is concurrent updates to one
+indexed RMS file from VAX, Alpha, Linux and NetBSD. A writer reads a counter
+by key while holding it for update, increments it, and commits the update.
+A competing writer must wait or receive a record-lock conflict. After a
+successful retry it must see the previous writer's value. With no injected
+failures the final counter must equal the initial value plus the total number
+of successful updates. Check a second key independently and reopen the file
+from every participant to verify the results.
+
+The existing two-OpenVMS test above supplies the reference. Extending it to
+native Unix writers requires an RMS-compatible record-access implementation
+and a shared-file access design, including index and cache coordination.
+Serving the backing disk over MSCP exercises storage. Sending record requests
+to an OpenVMS process exercises remote record access. Record which member
+owns the lock when claiming native participation by a Unix writer. The choice
+of a Unix RMS implementation remains open.
+
 ### A long wait on a remote process lock
 
 The member in the first slot of the committed lock directory issues timestamps
