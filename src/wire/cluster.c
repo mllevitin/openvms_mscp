@@ -142,6 +142,7 @@ enum mscpd_wire_status mscpd_cluster_decode_p27_status(
     (void)mscpd_wire_read_le16(input, 22U, &report.node_votes);
     (void)mscpd_wire_read_le16(input, 26U, &report.lock_directory_weight);
     (void)mscpd_wire_read_le64(input, 28U, &report.formation_time);
+    (void)mscpd_wire_read_le32(input, 72U, &report.max_vc_timeout_seconds);
     (void)mscpd_wire_read_le16(input, 76U, &report.expected_votes);
     memcpy(report.software_version, input.data + 88U, sizeof(report.software_version));
     *result = report;

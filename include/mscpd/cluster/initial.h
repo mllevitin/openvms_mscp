@@ -28,6 +28,10 @@ uint16_t mscpd_cluster_initial_accept(void *context,
     const uint8_t remote_process[16], const uint8_t remote_data[16],
     uint8_t local_data[16]);
 
+/* Verify the offered protocol on a confirmed incoming or outgoing initial path. */
+bool mscpd_cluster_initial_peer(const struct mscpd_cluster_initial *link, struct mscpd_span data,
+    bool inbound, struct mscpd_cluster_connect *peer);
+
 /* Validate the peer data received by a successful outbound CONNECT. */
 bool mscpd_cluster_initial_confirm(const struct mscpd_cluster_initial *link,
     struct mscpd_span peer_data, struct mscpd_cluster_connect *peer);

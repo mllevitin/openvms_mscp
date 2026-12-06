@@ -211,6 +211,15 @@ static int test_replay(void)
     CHECK(send_numbered(&stream, 123U) && stream.sent == 6U);
     mscpd_cm_stream_clear(&stream);
     CHECK(stream.saved == NULL && stream.sent == 0U && stream.count == 0U);
+    CHECK(mscpd_cm_ack(&stream, output) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cm_queue(&stream, input));
+    CHECK(!mscpd_cm_can_resume(&stream, 1U) && !mscpd_cm_resume(&stream, 1U));
+    CHECK(mscpd_cm_can_resume(&stream, 0U) && mscpd_cm_resume(&stream, 0U));
+    CHECK(mscpd_cm_replay_one(&stream, accept_message, NULL));
+    CHECK(!mscpd_cm_replay_one(&stream, accept_message, NULL));
+    CHECK(mscpd_cm_can_resume(&stream, 1U) && mscpd_cm_resume(&stream, 1U));
+    CHECK(stream.count == 0U);
+    mscpd_cm_stream_clear(&stream);
     /* Signed word comparisons must remain unambiguous across zero. */
     stream.sent = stream.peer_ack = 65534U;
     for (uint32_t i = 0U; i < INT16_MAX - 1U; ++i) {

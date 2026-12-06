@@ -21,10 +21,15 @@ uint16_t mscpd_cm_next(uint16_t sequence);
 void mscpd_cm_stream_clear(struct mscpd_cm_stream *stream);
 bool mscpd_cm_send(struct mscpd_cm_stream *stream, struct mscpd_span message,
     mscpd_cm_emit emit, void *context);
+/* While waiting for the same peer, sequence new work behind previous sends.
+ * The peer cannot acknowledge a queued message before SCS has taken it. */
+bool mscpd_cm_queue(struct mscpd_cm_stream *stream, struct mscpd_span message);
+bool mscpd_cm_can_resume(const struct mscpd_cm_stream *stream, uint16_t last_received);
 /* Call only after a short reconnect to the same committed member incarnation.
  * This cumulative ACK retires transport copies, independent of DLM replies. */
 bool mscpd_cm_resume(struct mscpd_cm_stream *stream, uint16_t last_received);
 /* Retry from the first unsent copy if the transport stops accepting data. */
+bool mscpd_cm_replay_one(struct mscpd_cm_stream *stream, mscpd_cm_emit emit, void *context);
 bool mscpd_cm_replay(struct mscpd_cm_stream *stream, mscpd_cm_emit emit, void *context);
 bool mscpd_cm_received(struct mscpd_cm_stream *stream, const struct mscpd_cluster_header *header);
 /* Whether an accepted cumulative ACK newly covers this sequence. */

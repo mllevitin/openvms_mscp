@@ -68,6 +68,7 @@ static int test_p27_status(void)
     p[27] = 0x01U;
     p[28] = 0xefU;
     p[35] = 0xabU;
+    p[72] = 0x04U; p[73] = 0x03U; p[74] = 0x02U; p[75] = 0x01U;
     p[76] = 0x34U;
     p[77] = 0x12U;
     memcpy(p + 88U, "V7.3    ", 8U);
@@ -78,6 +79,7 @@ static int test_p27_status(void)
     CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_OK);
     CHECK(report.header.sequence == 2U && report.member && report.members == 3U);
     CHECK(report.node_quorum == 0x123U && report.node_votes == 2U && report.expected_votes == 0x1234U);
+    CHECK(report.max_vc_timeout_seconds == UINT32_C(0x01020304));
     CHECK(report.lock_directory_weight == 0x142U && report.formation_time == UINT64_C(0xab000000000000ef));
     CHECK(memcmp(report.software_version, "V7.3    ", 8U) == 0);
     p[12] = 0x20U;

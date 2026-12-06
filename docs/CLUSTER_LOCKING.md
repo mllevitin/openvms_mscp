@@ -566,6 +566,38 @@ accepting data, replay retains the first unsent entry. Another reconnect
 uses the peer's newly confirmed position. A fresh CM incarnation starts
 with an empty stream.
 
-The stream tests cover these replay rules. Recovery of a running Unix lock
-holder across a path break also requires reconnect negotiation in the
-membership runtime.
+### Short reconnect in the member runtime
+
+A committed P27 member keeps its lock state, membership view and message
+queues while a path is down. On reconnect, the peers identify the same
+software incarnations, exchange type-2 connection data and resume from
+each other's cumulative CM acknowledgement. Incoming and outgoing SCS
+connections use the same receive stream. When outgoing attempts cross,
+the lower SCS system ID has precedence. Each replay uses available SCS
+send credit. Lock traffic that still has a destination in the committed
+view can wait for that member's path.
+
+The reconnect offer reports the committed member count, votes and quorum.
+For the local process, dynamic quorum counts the votes on open member
+connections. A requested local lock release waits while those votes are
+below quorum. The nonvoting Unix member takes no disk votes. The
+`--cluster-join` option accepts `--reconnect-seconds N` (1 through 65535,
+default 20). The short-break interval starts when the connection breaks
+and uses the larger of that setting and the peer's advertised maximum VC
+timeout, in seconds.
+
+On Linux x86-64 and NetBSD amd64, a virtual link outage closed both
+connections to OpenVMS. Tests held an EX lock across the outage, lost a
+DEQUEUE in transit, and requested release after both voting connections
+closed. VAX and Alpha acted as resource masters. The held lock kept its
+CSID association and lock ID. In the lost-DEQUEUE case the master reported
+the preceding sequence on reconnect and accepted the retransmitted
+DEQUEUE. In each case the waiting VMS client acquired EX once and verified
+all 16 bytes of the value block. A second Linux run delayed the local dial
+in the test build. Both OpenVMS peers then initiated reconnects and the
+running Linux member accepted them with the same held lock.
+
+These results cover a fixed committed membership. Expiration of the
+short-break interval reports `long_break_recovery_required`. A changed
+peer incarnation, membership replacement and voting quorum disks require
+their respective recovery paths.

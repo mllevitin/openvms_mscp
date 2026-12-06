@@ -46,34 +46,54 @@ static bool reserve_message(struct mscpd_cm_stream *stream)
     return true;
 }
 
-bool mscpd_cm_send(struct mscpd_cm_stream *stream, struct mscpd_span message,
+static bool submit(struct mscpd_cm_stream *stream, struct mscpd_span message,
     mscpd_cm_emit emit, void *context)
 {
     uint16_t sequence, ack;
-    if (stream == NULL || emit == NULL || message.size != MSCPD_CLUSTER_P27_MESSAGE_SIZE
+    if (stream == NULL || message.size != MSCPD_CLUSTER_P27_MESSAGE_SIZE
         || mscpd_wire_read_le16(message, 0U, &sequence) != MSCPD_WIRE_OK
         || mscpd_wire_read_le16(message, 2U, &ack) != MSCPD_WIRE_OK
         || sequence != mscpd_cm_next(stream->sent) || ack != stream->received
         || (uint16_t)(sequence - stream->peer_ack) > INT16_MAX
-        || stream->replay_remaining != 0U || !reserve_message(stream)) {
+        || (emit && stream->replay_remaining != 0U) || !reserve_message(stream)) {
         return false;
     }
     size_t slot = (stream->head + stream->count) % stream->capacity;
     memcpy(stream->saved[slot], message.data, message.size);
-    if (!emit(context, message)) {
-        return false;
+    if (emit) {
+        if (!emit(context, message)) {
+            return false;
+        }
+        stream->last_ack_sent = ack;
+    } else {
+        ++stream->replay_remaining;
     }
     ++stream->count;
     stream->sent = sequence;
-    stream->last_ack_sent = ack;
     return true;
+}
+
+bool mscpd_cm_queue(struct mscpd_cm_stream *stream, struct mscpd_span message)
+{
+    return submit(stream, message, NULL, NULL);
+}
+
+bool mscpd_cm_send(struct mscpd_cm_stream *stream, struct mscpd_span message,
+    mscpd_cm_emit emit, void *context)
+{
+    return emit != NULL && submit(stream, message, emit, context);
+}
+
+bool mscpd_cm_can_resume(const struct mscpd_cm_stream *stream, uint16_t last_received)
+{
+    return stream != NULL && (last_received != 0U || stream->peer_ack == 0U)
+        && distance(stream->peer_ack, last_received) <= stream->count - stream->replay_remaining;
 }
 
 static bool acknowledge(struct mscpd_cm_stream *stream, uint16_t ack)
 {
     size_t advance = distance(stream->peer_ack, ack);
-    if ((ack == 0U && stream->peer_ack != 0U)
-        || advance > stream->count - stream->replay_remaining) {
+    if (!mscpd_cm_can_resume(stream, ack)) {
         return false;
     }
     if (advance != 0U) {
@@ -93,20 +113,31 @@ bool mscpd_cm_resume(struct mscpd_cm_stream *stream, uint16_t last_received)
     return true;
 }
 
+bool mscpd_cm_replay_one(struct mscpd_cm_stream *stream, mscpd_cm_emit emit, void *context)
+{
+    if (stream == NULL || emit == NULL || stream->replay_remaining == 0U) {
+        return false;
+    }
+    size_t slot = (stream->head + stream->count - stream->replay_remaining) % stream->capacity;
+    struct mscpd_mut_span message = {stream->saved[slot], sizeof(stream->saved[slot])};
+    (void)mscpd_wire_write_le16(message, 2U, stream->received);
+    if (!emit(context, (struct mscpd_span){message.data, message.size})) {
+        return false;
+    }
+    stream->last_ack_sent = stream->received;
+    --stream->replay_remaining;
+    return true;
+}
+
 bool mscpd_cm_replay(struct mscpd_cm_stream *stream, mscpd_cm_emit emit, void *context)
 {
     if (stream == NULL || emit == NULL) {
         return false;
     }
     while (stream->replay_remaining != 0U) {
-        size_t slot = (stream->head + stream->count - stream->replay_remaining) % stream->capacity;
-        struct mscpd_mut_span message = {stream->saved[slot], sizeof(stream->saved[slot])};
-        (void)mscpd_wire_write_le16(message, 2U, stream->received);
-        if (!emit(context, (struct mscpd_span){message.data, message.size})) {
+        if (!mscpd_cm_replay_one(stream, emit, context)) {
             return false;
         }
-        stream->last_ack_sent = stream->received;
-        --stream->replay_remaining;
     }
     return true;
 }

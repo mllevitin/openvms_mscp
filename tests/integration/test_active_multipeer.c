@@ -3544,6 +3544,70 @@ static void test_advertised_identity(void)
     destroy_peer_protocols(&runtime);
 }
 
+static void test_incoming_member_reconnect(void)
+{
+    struct active_runtime *runtime = calloc(1U, sizeof(*runtime));
+    struct mscpd_join view = {.phase = MSCPD_JOIN_REBUILD, .released_step = 12U};
+    CHECK(runtime != NULL);
+    if (runtime == NULL) {
+        return;
+    }
+    struct active_peer *p = &runtime->peers[0];
+    runtime->options.cluster_probe = CLUSTER_JOIN;
+    runtime->options.local_scs_system_id[0] = 2U;
+    runtime->options.local_scs_system_id[1] = 1U;
+    runtime->options.reconnect_seconds = 3U;
+    runtime->peer_count = 1U;
+    runtime->now_ms = 1000U;
+    runtime->admission = &view;
+    view.proposal.quorum = 1U;
+    view.members[1].csid = UINT32_C(0x00010001);
+    view.members[1].identity.incarnation = 27U;
+    view.members[1].identity.system_id[0] = 1U;
+    p->runtime = runtime;
+    p->ppd_opened = true;
+    p->cm_has_status = true;
+    p->cm_status.node_votes = 1U;
+    p->cm_status.max_vc_timeout_seconds = 7U;
+    p->remote_scs_system_id[0] = 1U;
+    p->cluster_link.open_incarnation = p->remote_ppd_incarnation = 27U;
+    p->cm_offer = (struct mscpd_cluster_connect){.version = 30U, .eco = 0U};
+    p->cm_stream.received = 32U;
+    wait_for_member(p);
+    CHECK(p->reconnect_deadline_ms == 8000U && can_send_to_member(p));
+    CHECK(destination_member(runtime, view.members[1].csid) == p);
+    struct mscpd_cluster_connect offer = {.version = 30U, .kind = MSCPD_CM_RECONNECT,
+        .cluster_flags = MSCPD_CM_CLUSTER_MEMBER, .connection_flags = MSCPD_CM_PEER_MEMBER};
+    uint8_t bytes[16], reply[16];
+    static const uint8_t process[16] = "VMS$VAXcluster  ";
+    CHECK(mscpd_cluster_encode_connect(&offer, (struct mscpd_mut_span){bytes, sizeof(bytes)}) == MSCPD_WIRE_OK);
+    p->cluster_link.outbound_pending = true;
+    runtime->options.local_scs_system_id[0] = 0U;
+    CHECK(accept_member_connect(p, process, bytes, reply) != 0U && !p->incoming_pending);
+    runtime->options.local_scs_system_id[0] = 2U;
+    CHECK(accept_member_connect(p, process, bytes, reply) == 0U && p->incoming_pending);
+    struct mscpd_cluster_connect local;
+    CHECK(mscpd_cluster_decode_connect((struct mscpd_span){reply, sizeof(reply)}, &local) == MSCPD_WIRE_OK);
+    CHECK(local.members == 2U && local.quorum == 1U && local.votes == 1U && local.last_received == 32U);
+    CHECK(local.kind == MSCPD_CM_RECONNECT && local.connection_flags == MSCPD_CM_PEER_MEMBER);
+    CHECK(accept_member_connect(p, process, bytes, reply) != 0U);
+    p->incoming_pending = false;
+    ++p->remote_ppd_incarnation;
+    CHECK(accept_member_connect(p, process, bytes, reply) != 0U && !p->incoming_pending);
+    CHECK(!can_send_to_member(p));
+    --p->remote_ppd_incarnation;
+    bytes[12] = 1U;
+    CHECK(accept_member_connect(p, process, bytes, reply) != 0U && !p->incoming_pending);
+    bytes[12] = 0U;
+    bytes[11] |= MSCPD_CM_LONG_BREAK;
+    CHECK(accept_member_connect(p, process, bytes, reply) != 0U && !p->incoming_pending);
+    bytes[11] = MSCPD_CM_PEER_MEMBER;
+    runtime->now_ms = p->reconnect_deadline_ms;
+    CHECK(!can_send_to_member(p));
+    CHECK(accept_member_connect(p, process, bytes, reply) != 0U);
+    free(runtime);
+}
+
 int main(void)
 {
     test_cluster_password_file();
@@ -3552,6 +3616,7 @@ int main(void)
     test_runtime_file_preflight();
     test_multiunit_runtime_initialization();
     test_advertised_identity();
+    test_incoming_member_reconnect();
     test_remote_process_lock();
     test_cluster_connect(PROBE_ACCEPT);
     test_cluster_connect(PROBE_RECEIVE_STATUS);

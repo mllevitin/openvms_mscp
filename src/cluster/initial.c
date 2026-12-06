@@ -7,7 +7,6 @@
 
 /* A nonfatal SYSAP refusal lets the other endpoint finish its own attempt. */
 #define CLUSTER_PROTOCOL_REFUSAL UINT16_C(0x8004)
-#define CLUSTER_INITIAL_CONNECT 1U
 #define CLUSTER_P27 27U
 #define CLUSTER_P30 30U
 
@@ -27,7 +26,7 @@ static bool valid_endpoints(const struct mscpd_cluster_initial *link)
         && memcmp(link->local_system, link->remote_system, sizeof(zero)) != 0
         && link->local_max_message >= MSCPD_CLUSTER_P27_MESSAGE_SIZE
         && link->remote_max_message >= MSCPD_CLUSTER_P27_MESSAGE_SIZE
-        && link->local.kind == CLUSTER_INITIAL_CONNECT
+        && link->local.kind == MSCPD_CM_INITIAL
         && link->local.version == CLUSTER_P27;
 }
 
@@ -36,9 +35,22 @@ static bool compatible_offer(const struct mscpd_cluster_initial *link,
 {
     /* The supported mixed-version profile uses a P27 initiating endpoint.
      * Each side retains the other's advertised protocol and ECO. */
-    return peer->kind == CLUSTER_INITIAL_CONNECT
+    return peer->kind == MSCPD_CM_INITIAL
         && (peer->version == CLUSTER_P27 || peer->version == CLUSTER_P30)
         && (unsigned int)link->local.cluster_version <= (unsigned int)peer->cluster_version + 1U;
+}
+
+bool mscpd_cluster_initial_peer(const struct mscpd_cluster_initial *link, struct mscpd_span data,
+    bool inbound, struct mscpd_cluster_connect *peer)
+{
+    struct mscpd_cluster_connect offer;
+    if (!valid_endpoints(link) || peer == NULL
+        || mscpd_cluster_decode_connect(data, &offer) != MSCPD_WIRE_OK
+        || !compatible_offer(link, &offer) || (inbound && offer.version > link->local.version)) {
+        return false;
+    }
+    *peer = offer;
+    return true;
 }
 
 uint16_t mscpd_cluster_initial_accept(void *context,
@@ -50,8 +62,7 @@ uint16_t mscpd_cluster_initial_accept(void *context,
     if (!valid_endpoints(link) || remote_process == NULL || local_data == NULL
         || memcmp(process, remote_process, sizeof(process)) != 0
         || (link->outbound_pending && memcmp(link->remote_system, link->local_system, 6U) >= 0)
-        || mscpd_cluster_decode_connect((struct mscpd_span){remote_data, 16U}, &peer) != MSCPD_WIRE_OK
-        || !compatible_offer(link, &peer) || peer.version > link->local.version) {
+        || !mscpd_cluster_initial_peer(link, (struct mscpd_span){remote_data, 16U}, true, &peer)) {
         return CLUSTER_PROTOCOL_REFUSAL;
     }
     return mscpd_cluster_encode_connect(&link->local, (struct mscpd_mut_span){local_data, 16U})
@@ -61,12 +72,5 @@ uint16_t mscpd_cluster_initial_accept(void *context,
 bool mscpd_cluster_initial_confirm(const struct mscpd_cluster_initial *link,
     struct mscpd_span peer_data, struct mscpd_cluster_connect *peer)
 {
-    struct mscpd_cluster_connect offer;
-    if (!valid_endpoints(link) || !link->outbound_pending || peer == NULL
-        || mscpd_cluster_decode_connect(peer_data, &offer) != MSCPD_WIRE_OK
-        || !compatible_offer(link, &offer)) {
-        return false;
-    }
-    *peer = offer;
-    return true;
+    return link != NULL && link->outbound_pending && mscpd_cluster_initial_peer(link, peer_data, false, peer);
 }

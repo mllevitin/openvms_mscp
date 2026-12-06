@@ -43,6 +43,12 @@ enum mscpd_wire_status mscpd_cluster_encode_ready(uint32_t transaction, uint32_t
     uint16_t sequence, uint16_t acknowledged, uint32_t response_id, struct mscpd_mut_span output);
 
 /* The two SCS endpoints each advertise their own version and connection data. */
+enum mscpd_cm_connect_kind { MSCPD_CM_INITIAL = 1U, MSCPD_CM_RECONNECT = 2U };
+#define MSCPD_CM_CLUSTER_MEMBER 0x01U /* cluster_flags */
+#define MSCPD_CM_LONG_BREAK 0x01U     /* connection_flags */
+#define MSCPD_CM_PEER_MEMBER 0x02U
+#define MSCPD_CM_REMOVED 0x04U
+
 struct mscpd_cluster_connect {
     uint8_t eco, version, kind, ack_limit;
     uint16_t quorum, votes, members;
@@ -54,7 +60,7 @@ struct mscpd_cluster_connect {
 struct mscpd_cluster_status {
     struct mscpd_cluster_header header;
     bool member, shutting_down;
-    uint32_t highest_transaction;
+    uint32_t highest_transaction, max_vc_timeout_seconds;
     uint16_t members, node_quorum, node_votes, expected_votes, lock_directory_weight;
     uint64_t formation_time;
     uint8_t software_version[8];
