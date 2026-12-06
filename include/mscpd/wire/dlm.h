@@ -28,7 +28,15 @@ enum mscpd_dlm_function {
     MSCPD_DLM_CONVERT = 6,
     MSCPD_DLM_CONVERT_REQUEST = 7,
     MSCPD_DLM_SEARCH_DEADLOCK = 10,
-    MSCPD_DLM_ENTER_DIR = 13
+    MSCPD_DLM_ENTER_DIR = 13,
+    MSCPD_DLM_RM_REQ = 14,
+    MSCPD_DLM_RM_SHUTDOWN = 15,
+    MSCPD_DLM_RM_PREPARE = 16,
+    MSCPD_DLM_RM_RBLD_START = 17,
+    MSCPD_DLM_RM_RBLD_DONE = 19,
+    MSCPD_DLM_RM_COMPLETE = 20,
+    MSCPD_DLM_RM_RESP = 21,
+    MSCPD_DLM_RM_WRTVALBLK = 26
 };
 
 /* A one-way search follows a dependency to a lock on the receiving member. */
@@ -177,6 +185,45 @@ struct mscpd_dlm_root_reply {
 enum mscpd_wire_status mscpd_dlm_decode_root_reply(struct mscpd_span input, struct mscpd_dlm_root_reply *reply);
 enum mscpd_wire_status mscpd_dlm_encode_root_reply(uint16_t sequence, uint16_t acknowledged, uint32_t response_id,
     uint16_t rebuild_sequence, uint16_t directory_sequence, const struct mscpd_directory_route *route,
+    struct mscpd_mut_span output);
+
+/* Normal P27 resource remastering uses the partial rebuild generation.
+ * The resource name is binary and borrowed from the input message. */
+struct mscpd_dlm_remaster {
+    struct mscpd_cluster_header header;
+    uint16_t rebuild_sequence, partial_sequence, group;
+    uint8_t access_mode;
+    struct mscpd_span name;
+    uint32_t hash;
+    uint32_t new_master;                /* SHUTDOWN */
+    uint16_t original_rebuild, original_partial; /* SHUTDOWN */
+    uint16_t expected_done;             /* RBLD_DONE */
+};
+
+struct mscpd_dlm_remaster_value {
+    uint16_t rebuild_sequence, partial_sequence;
+    uint32_t master_lock, process_lock, value_sequence;
+    uint8_t value[16];
+    bool invalid;
+};
+
+enum mscpd_dlm_remaster_result {
+    MSCPD_RM_ACK = 0xfa, MSCPD_RM_NAK = 0xfb, MSCPD_RM_RETRY = 0xfe, MSCPD_RM_FATAL = 0xf5
+};
+
+struct mscpd_dlm_remaster_reply {
+    struct mscpd_cluster_header header;
+    uint16_t rebuild_sequence, partial_sequence;
+    enum mscpd_dlm_remaster_result result;
+};
+
+enum mscpd_wire_status mscpd_dlm_decode_remaster(struct mscpd_span input, struct mscpd_dlm_remaster *event);
+enum mscpd_wire_status mscpd_dlm_decode_remaster_value(struct mscpd_span input, struct mscpd_dlm_remaster_value *value);
+enum mscpd_wire_status mscpd_dlm_decode_remaster_reply(struct mscpd_span input, struct mscpd_dlm_remaster_reply *reply);
+enum mscpd_wire_status mscpd_dlm_encode_remaster_reply(uint16_t sequence, uint16_t ack, uint32_t response_id,
+    uint16_t rebuild, uint16_t partial, enum mscpd_dlm_remaster_result result, struct mscpd_mut_span output);
+enum mscpd_wire_status mscpd_dlm_encode_remaster_complete(uint16_t sequence, uint16_t ack, uint32_t response_id,
+    uint16_t rebuild, uint16_t partial, uint16_t group, uint8_t access_mode, struct mscpd_span name,
     struct mscpd_mut_span output);
 
 #endif

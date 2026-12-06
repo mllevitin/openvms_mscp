@@ -297,6 +297,73 @@ static int test_root_request(void)
     return 0;
 }
 
+static int test_remaster_messages(void)
+{
+    uint8_t storage[MSCPD_DLM_P27_SIZE + 2U];
+    uint8_t *p = storage + 1U;
+    struct mscpd_span input = {p, MSCPD_DLM_P27_SIZE};
+    struct mscpd_mut_span out = {p, MSCPD_DLM_P27_SIZE};
+    struct mscpd_dlm_remaster event;
+    struct mscpd_dlm_remaster_value value;
+    struct mscpd_dlm_remaster_reply reply;
+    static const uint8_t functions[] = {14, 15, 16, 17, 19, 20};
+    static const uint8_t states[] = {0xfa, 0xfb, 0xfe, 0xf5};
+    memset(storage, 0xe7, sizeof(storage));
+    p[8] = 2U; p[46] = 3U; p[47] = 3U;
+    p[48] = 0U; p[49] = 0xffU; p[50] = 7U;
+    for (size_t i = 0; i < sizeof(functions); ++i) {
+        p[9] = functions[i];
+        bool one_way = p[9] == 17U || p[9] == 19U;
+        (void)mscpd_wire_write_le32(out, 4U, one_way ? 0U : 0x01ffaabbU);
+        (void)mscpd_wire_write_le32(out, 28U, 0x12345678U);
+        (void)mscpd_wire_write_le32(out, 32U, 0xabcdefffU);
+        (void)mscpd_wire_write_le32(out, 12U, 0xbad01234U);
+        for (size_t n = 0; n < input.size; ++n)
+            CHECK(mscpd_dlm_decode_remaster((struct mscpd_span){p, n}, &event) == MSCPD_WIRE_TRUNCATED);
+        CHECK(mscpd_dlm_decode_remaster((struct mscpd_span){p, input.size+1U}, &event) == MSCPD_WIRE_UNSUPPORTED);
+        CHECK(mscpd_dlm_decode_remaster(input, &event) == MSCPD_WIRE_OK);
+        CHECK(event.header.function == p[9] && event.rebuild_sequence == 0x1234U && event.partial_sequence == 0xbad0U);
+        CHECK(event.group == 0xe7e7U && event.access_mode == 3U && event.name.size == 3U && event.name.data[1] == 0xffU);
+        CHECK(event.new_master == (p[9] == 15U ? 0x12345678U : 0U));
+        CHECK(event.original_rebuild == (p[9] == 15U ? 0xefffU : 0U));
+        CHECK(event.original_partial == (p[9] == 15U ? 0xabcdU : 0U));
+        CHECK(event.expected_done == (p[9] == 19U ? 0x5678U : 0U));
+        (void)mscpd_wire_write_le32(out, 4U, one_way ? 1U : 0U);
+        CHECK(mscpd_dlm_decode_remaster(input, &event) == MSCPD_WIRE_INVALID);
+    }
+    /* The name may come directly from a received message reused for output. */
+    (void)mscpd_wire_write_le32(out, 4U, 1U);
+    p[47] = 31U;
+    CHECK(mscpd_dlm_encode_remaster_complete(0xfffeU, 0x10U, 0x10203040U, 2U, 0xabU,
+        0xe7e7U, 3U, (struct mscpd_span){p+48U, 31U}, out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_dlm_decode_remaster(input, &event) == MSCPD_WIRE_OK);
+    CHECK(event.header.function == 20U && event.header.sequence == 0xfffeU && event.header.response_id == 0x10203040U);
+    CHECK(event.name.size == 31U && event.name.data[0] == 0U && event.name.data[1] == 0xffU && event.name.data[30] == 0xe7U);
+    uint32_t hash;
+    CHECK(mscpd_dlm_root_hash(event.group, event.access_mode, event.name, &hash) == MSCPD_WIRE_OK && event.hash == hash);
+    p[47] = 32U; CHECK(mscpd_dlm_decode_remaster(input, &event) == MSCPD_WIRE_INVALID);
+    for (size_t i = 0; i < sizeof(states); ++i) {
+        CHECK(mscpd_dlm_encode_remaster_reply(15U, 2U, 13U, 0x1fU, 0xabcU,
+            (enum mscpd_dlm_remaster_result)states[i], out) == MSCPD_WIRE_OK);
+        CHECK(p[8] == 0x82U && p[9] == 21U && p[34] == states[i]);
+        CHECK(mscpd_dlm_decode_remaster_reply(input, &reply) == MSCPD_WIRE_OK);
+        CHECK(reply.result == states[i] && reply.header.response_id == 13U && reply.partial_sequence == 0xabcU);
+    }
+    p[34] = 0U; CHECK(mscpd_dlm_decode_remaster_reply(input, &reply) == MSCPD_WIRE_UNSUPPORTED);
+    p[8] = 2U; p[9] = 26U; memset(p+4U, 0, 4U);
+    (void)mscpd_wire_write_le32(out, 20U, 0x80000001U);
+    (void)mscpd_wire_write_le32(out, 24U, 0xf0000023U);
+    (void)mscpd_wire_write_le32(out, 52U, 0xeeeeffffU);
+    memset(p+36U, 0xdf, 16U); p[30] = 2U;
+    CHECK(mscpd_dlm_decode_remaster_value(input, &value) == MSCPD_WIRE_OK);
+    CHECK(value.invalid && value.value[15] == 0xdfU && value.value_sequence == 0xeeeeffffU);
+    CHECK(value.process_lock == 0xf0000023U && value.master_lock == 0x80000001U);
+    p[30] = 0U; CHECK(mscpd_dlm_decode_remaster_value(input, &value) == MSCPD_WIRE_OK && !value.invalid);
+    memset(p+24U, 0, 4U); CHECK(mscpd_dlm_decode_remaster_value(input, &value) == MSCPD_WIRE_INVALID);
+    CHECK(storage[0] == 0xe7U && storage[sizeof(storage)-1U] == 0xe7U);
+    return 0;
+}
+
 int main(void)
 {
     /* Byte zero precedes the message to exercise an unaligned buffer. */
@@ -342,6 +409,7 @@ int main(void)
     CHECK(lock.name.size == 31);
     input.data = NULL;
     CHECK(mscpd_dlm_decode_new_lock(input, &lock) == MSCPD_WIRE_INVALID);
+    CHECK(test_remaster_messages() == 0);
     CHECK(test_deadlock_search() == 0);
     CHECK(test_root_request() == 0);
     CHECK(test_grant() == 0);
