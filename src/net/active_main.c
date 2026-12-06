@@ -5775,7 +5775,10 @@ static bool receive_candidate_message(struct active_peer *peer, struct mscpd_spa
             && mscpd_cm_cwlnm_inactive_reply(&peer->cm_stream, &header,
                 (struct mscpd_mut_span){reply, sizeof(reply)}) == MSCPD_WIRE_OK
             && send_cm_message(peer, reply);
-    } else if (header.facility == MSCPD_CLUSTER_CSP && peer->cm_has_status && peer->cm_status.member) {
+    } else if (header.facility == MSCPD_CLUSTER_CSP && peer->cm_has_status
+        && (runtime->admission->phase == MSCPD_JOIN_REBUILD
+            ? member_csid(peer) != 0U : peer->cm_status.member)) {
+        /* After phase two, STATUS from before the peer joined is stale. */
         uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
         ok = mscpd_cluster_no_csp(input, mscpd_cm_next(peer->cm_stream.sent), peer->cm_stream.received,
                  (struct mscpd_mut_span){bytes, sizeof(bytes)}) == MSCPD_WIRE_OK

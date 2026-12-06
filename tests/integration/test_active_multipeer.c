@@ -3390,6 +3390,15 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
                 CHECK(peer->cm_stream.sent == (selected ? 2U : 1U));
                 CHECK(runtime.failed == (scenario == PROBE_MIXED_FORMATION && i == 1U));
                 if (scenario == PROBE_PREPARE) {
+                    if (selected) {
+                        /* The new peer's last STATUS predates the committed JOIN. */
+                        struct mscpd_cluster_member *member = &join.members[1];
+                        join.phase = MSCPD_JOIN_REBUILD;
+                        member->csid = UINT32_C(0x00010001);
+                        memcpy(member->identity.system_id, peer->remote_scs_system_id, 6U);
+                        member->identity.incarnation = peer->remote_ppd_incarnation;
+                        peer->cm_status.member = false;
+                    }
                     check_candidate_csp_reply(peer, local, remote);
                 }
                 continue;
