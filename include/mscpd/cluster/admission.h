@@ -50,6 +50,10 @@ struct mscpd_candidate_status {
     uint16_t node_votes, expected_votes; /* Zero-initialized callers use EXPECTED_VOTES=1. */
 };
 
+/* A member without a clusterwide logical name database acknowledges ACTIVE
+ * with its own inactive capability and uninitialized database sequence. */
+enum mscpd_wire_status mscpd_cm_cwlnm_inactive_reply(const struct mscpd_cm_stream *stream,
+    const struct mscpd_cluster_header *request, struct mscpd_mut_span output);
 enum mscpd_wire_status mscpd_cm_candidate_status(const struct mscpd_candidate_status *node,
     const struct mscpd_cm_stream *stream, struct mscpd_mut_span output);
 /* A first-time candidate has no previous cluster incarnation on disk. */

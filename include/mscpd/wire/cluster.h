@@ -12,6 +12,10 @@
 
 #define MSCPD_CLUSTER_CSP 6U
 #define MSCPD_CSP_NO_SERVER 3U
+
+#define MSCPD_CLUSTER_CWLNM 11U
+#define MSCPD_CWLNM_ACTIVE 1U
+
 struct mscpd_cluster_csp {
     struct mscpd_cluster_header header;
     uint8_t client, server;      /* Request only. */

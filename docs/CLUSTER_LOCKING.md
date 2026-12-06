@@ -785,6 +785,24 @@ copy is consumed without waking another waiter. The command-line lock client
 currently holds one root. The in-process tests register multiple outstanding
 copies and give two masters the same numeric master LKID.
 
+### Clusterwide logical names during an OpenVMS boot
+
+When OpenVMS announces that its clusterwide logical name service is active,
+a Unix member acknowledges the announcement on the CM connection. The reply
+carries the original response ID and the Unix member's local status and
+database sequence, both zero. Linux and NetBSD do not host the logical name
+database. OpenVMS members continue to replicate their logical names among
+themselves.
+
+In the VAX 7.3 and Alpha 8.3 interoperability test, Alpha first joined the
+cluster. Its normal startup procedure then ran with Linux x86-64 and NetBSD
+amd64 each holding a separate EX lock. Both Unix members answered Alpha's
+ACTIVE request, and the two OpenVMS nodes could create, change and remove
+a clusterwide logical name. Each OpenVMS waiter was granted EX once after
+its Unix owner released the lock and verified the original 16-byte value.
+This test exercised the Unix members as recipients of the announcement.
+Coordination of an incoming member's ENTER request is a separate role.
+
 ### Unix as a quorum disk watcher
 
 The target includes Linux x86-64 and NetBSD amd64 as quorum disk watchers.

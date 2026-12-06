@@ -222,6 +222,18 @@ enum mscpd_wire_status mscpd_cm_candidate_status(const struct mscpd_candidate_st
     return MSCPD_WIRE_OK;
 }
 
+enum mscpd_wire_status mscpd_cm_cwlnm_inactive_reply(const struct mscpd_cm_stream *stream,
+    const struct mscpd_cluster_header *request, struct mscpd_mut_span output)
+{
+    if (!request || request->facility != MSCPD_CLUSTER_CWLNM || request->function != MSCPD_CWLNM_ACTIVE
+        || request->response || !request->response_id) {
+        return MSCPD_WIRE_INVALID;
+    }
+    /* begin_message clears the body, including the local database sequence
+     * at byte 24 and the local capability status at byte 36. */
+    return begin_message(stream, 0x80U | MSCPD_CLUSTER_CWLNM, MSCPD_CWLNM_ACTIVE, request->response_id, output);
+}
+
 enum mscpd_wire_status mscpd_cm_quorum_reply(const struct mscpd_cm_stream *stream,
     const struct mscpd_cluster_header *request, uint16_t membership_sequence,
     bool trusted, struct mscpd_mut_span output)

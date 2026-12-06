@@ -5769,6 +5769,12 @@ static bool receive_candidate_message(struct active_peer *peer, struct mscpd_spa
     } else if (header.facility == 4U) {
         /* An explicit ACK has no function-specific payload. */
         ok = !header.response && header.response_id == 0U;
+    } else if (header.facility == MSCPD_CLUSTER_CWLNM && member_csid(peer)) {
+        uint8_t reply[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
+        ok = input.size == sizeof(reply)
+            && mscpd_cm_cwlnm_inactive_reply(&peer->cm_stream, &header,
+                (struct mscpd_mut_span){reply, sizeof(reply)}) == MSCPD_WIRE_OK
+            && send_cm_message(peer, reply);
     } else if (header.facility == MSCPD_CLUSTER_CSP && peer->cm_has_status && peer->cm_status.member) {
         uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
         ok = mscpd_cluster_no_csp(input, mscpd_cm_next(peer->cm_stream.sent), peer->cm_stream.received,

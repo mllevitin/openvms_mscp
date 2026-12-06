@@ -714,6 +714,40 @@ static int test_directory_remaster(void)
     return 0;
 }
 
+static int test_cwlnm_inactive_reply(void)
+{
+    const struct mscpd_cm_stream stream = {.sent = 6U, .received = 0x1234U};
+    struct mscpd_cluster_header request = {.facility = MSCPD_CLUSTER_CWLNM,
+        .function = MSCPD_CWLNM_ACTIVE, .response_id = UINT32_C(0x44332211)};
+    const uint8_t expected[MSCPD_CLUSTER_P27_MESSAGE_SIZE] = {
+        7, 0, 0x34, 0x12, 0x11, 0x22, 0x33, 0x44, 0x8b, 1
+    };
+    uint8_t buffer[sizeof(expected) + 2U];
+    struct mscpd_mut_span out = {buffer + 1U, sizeof(expected)};
+    memset(buffer, 0xa5, sizeof(buffer));
+    for (size_t size = 0; size < out.size; ++size) {
+        CHECK(mscpd_cm_cwlnm_inactive_reply(&stream, &request,
+            (struct mscpd_mut_span){out.data, size}) == MSCPD_WIRE_NO_SPACE);
+    }
+    CHECK(mscpd_cm_cwlnm_inactive_reply(&stream, &request, out) == MSCPD_WIRE_OK);
+    CHECK(!memcmp(out.data, expected, sizeof(expected)));
+    CHECK(buffer[0] == 0xa5 && buffer[sizeof(buffer) - 1U] == 0xa5);
+    CHECK(mscpd_cm_cwlnm_inactive_reply(NULL, &request, out) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_cm_cwlnm_inactive_reply(&stream, NULL, out) == MSCPD_WIRE_INVALID);
+    request.facility = MSCPD_CLUSTER_CSP;
+    CHECK(mscpd_cm_cwlnm_inactive_reply(&stream, &request, out) == MSCPD_WIRE_INVALID);
+    request.facility = MSCPD_CLUSTER_CWLNM;
+    request.response = true;
+    CHECK(mscpd_cm_cwlnm_inactive_reply(&stream, &request, out) == MSCPD_WIRE_INVALID);
+    request.response = false;
+    request.function = 2U;
+    CHECK(mscpd_cm_cwlnm_inactive_reply(&stream, &request, out) == MSCPD_WIRE_INVALID);
+    request.function = MSCPD_CWLNM_ACTIVE;
+    request.response_id = 0U;
+    CHECK(mscpd_cm_cwlnm_inactive_reply(&stream, &request, out) == MSCPD_WIRE_INVALID);
+    return 0;
+}
+
 static int test_quorum_messages(void)
 {
     struct mscpd_cm_stream stream = {.sent = 6, .received = 8};
@@ -837,6 +871,7 @@ static int test_disk_owner(void)
 int main(void)
 {
     CHECK(test_quorum_transition() == 0);
+    CHECK(test_cwlnm_inactive_reply() == 0);
     CHECK(test_quorum_messages() == 0);
     CHECK(test_disk_owner() == 0);
     CHECK(test_partition_merit() == 0);
