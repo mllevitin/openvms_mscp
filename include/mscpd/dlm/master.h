@@ -17,6 +17,7 @@ struct mscpd_dlm_master {
     struct mscpd_master_copy *copies;
     uint32_t next_id, value_sequence;
     uint16_t rebuild, directory, request_sequence;
+    bool pending_notifications;
 };
 
 bool mscpd_master_start(struct mscpd_dlm_master *master, uint16_t rebuild, uint16_t directory);
@@ -28,6 +29,10 @@ void mscpd_master_destroy(struct mscpd_dlm_master *master);
 bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, struct mscpd_span input,
     uint16_t sequence, uint16_t ack, struct mscpd_mut_span output, bool *reply);
 bool mscpd_master_next(struct mscpd_dlm_master *master, uint32_t *recipient, struct mscpd_dlm_grant *grant);
+
+/* Drain notifications after sending the immediate response and asynchronous grants. */
+typedef bool (*mscpd_master_notify_fn)(void *context, uint32_t member, const struct mscpd_dlm_blocking *notice);
+bool mscpd_master_notify(struct mscpd_dlm_master *master, mscpd_master_notify_fn send, void *context);
 
 /* Distributed GETLKI standard information, including queue counts and the master CSID. */
 bool mscpd_master_info(struct mscpd_dlm_master *master, uint32_t local, uint32_t sender,

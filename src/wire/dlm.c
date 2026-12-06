@@ -215,6 +215,31 @@ enum mscpd_wire_status mscpd_dlm_encode_grant(
     return MSCPD_WIRE_OK;
 }
 
+enum mscpd_wire_status mscpd_dlm_encode_blocking(uint16_t sequence, uint16_t acknowledged,
+    const struct mscpd_dlm_blocking *notice, struct mscpd_mut_span output)
+{
+    if (!notice || !notice->master_lock || !notice->process_lock || notice->granted_mode > 5U
+        || notice->granted_end < notice->granted_start || (!output.data && output.size)) {
+        return MSCPD_WIRE_INVALID;
+    }
+    if (output.size < MSCPD_DLM_P27_SIZE) {
+        return MSCPD_WIRE_NO_SPACE;
+    }
+    memset(output.data, 0, MSCPD_DLM_P27_SIZE);
+    (void)mscpd_wire_write_le16(output, 0, sequence);
+    (void)mscpd_wire_write_le16(output, 2, acknowledged);
+    output.data[8] = MSCPD_CLUSTER_LOCK_MANAGER;
+    output.data[9] = MSCPD_DLM_BLOCKING;
+    (void)mscpd_wire_write_le16(output, 12, notice->rebuild_sequence);
+    (void)mscpd_wire_write_le16(output, 14, notice->directory_sequence);
+    (void)mscpd_wire_write_le32(output, 20, notice->master_lock);
+    (void)mscpd_wire_write_le32(output, 24, notice->process_lock);
+    output.data[31] = notice->granted_mode;
+    (void)mscpd_wire_write_le32(output, 112, notice->granted_start);
+    (void)mscpd_wire_write_le32(output, 116, notice->granted_end);
+    return MSCPD_WIRE_OK;
+}
+
 static enum mscpd_wire_status directory_header(struct mscpd_span input, uint8_t function, bool response,
     struct mscpd_cluster_header *header)
 {

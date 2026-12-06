@@ -15,6 +15,7 @@ struct mscpd_master_copy {
     struct mscpd_dlm_lock lock; /* First member, also returned by the resource grant queue. */
     struct mscpd_master_copy *next;
     uint32_t member, process_lock, epid, id;
+    enum { AST_DISABLED, AST_ARMED, AST_PENDING, AST_DELIVERED } ast;
 };
 
 bool mscpd_master_start(struct mscpd_dlm_master *master, uint16_t rebuild, uint16_t directory)
@@ -54,11 +55,56 @@ static struct mscpd_master_copy **find_copy(struct mscpd_dlm_master *master, uin
     return link;
 }
 
+static void notify_blocker(struct mscpd_dlm_master *master, struct mscpd_master_copy *holder,
+    const struct mscpd_master_copy *waiter)
+{
+    if (holder->ast != AST_ARMED || holder->lock.state != MSCPD_LOCK_GRANTED
+        || mscpd_dlm_modes_compatible(holder->lock.held, waiter->lock.requested))
+        return;
+    /* The process node delivers conflicts between its own locks locally. */
+    if (holder->member == waiter->member) {
+        holder->ast = AST_DELIVERED;
+    } else {
+        holder->ast = AST_PENDING;
+        master->pending_notifications = true;
+    }
+}
+
+static void check_waiters(struct mscpd_dlm_master *master, struct mscpd_master_copy *holder)
+{
+    if (holder->ast != AST_ARMED)
+        return;
+    const struct mscpd_dlm_queue *queues[] = {&master->resource.converting, &master->resource.waiting};
+    for (size_t i = 0; i < 2; ++i) {
+        for (const struct mscpd_dlm_lock *lock = queues[i]->first; lock && holder->ast == AST_ARMED; lock = lock->next)
+            notify_blocker(master, holder, (const struct mscpd_master_copy *)lock);
+    }
+}
+
+bool mscpd_master_notify(struct mscpd_dlm_master *master, mscpd_master_notify_fn send, void *context)
+{
+    if (!master->pending_notifications)
+        return true;
+    for (struct mscpd_master_copy *copy = master->copies; copy; copy = copy->next) {
+        if (copy->ast != AST_PENDING)
+            continue;
+        struct mscpd_dlm_blocking notice = {.rebuild_sequence = master->rebuild, .directory_sequence = master->directory,
+            .master_lock = copy->id, .process_lock = copy->process_lock, .granted_mode = (uint8_t)copy->lock.held,
+            .granted_end = UINT32_MAX};
+        if (!send(context, copy->member, &notice))
+            return false;
+        copy->ast = AST_DELIVERED;
+    }
+    master->pending_notifications = false;
+    return true;
+}
+
 bool mscpd_master_next(struct mscpd_dlm_master *master, uint32_t *recipient, struct mscpd_dlm_grant *grant)
 {
     struct mscpd_master_copy *copy = (struct mscpd_master_copy *)mscpd_dlm_next_grant(&master->resource);
     if (!copy)
         return false;
+    check_waiters(master, copy);
     *recipient = copy->member;
     *grant = (struct mscpd_dlm_grant){
         .master_lock = copy->id, .process_lock = copy->process_lock, .lock_status = MASTER_COPY,
@@ -108,7 +154,9 @@ bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, stru
     (void)mscpd_wire_read_le32(input, 120, &start);
     (void)mscpd_wire_read_le32(input, 124, &end);
     const enum mscpd_lock_mode mode = (enum mscpd_lock_mode)input.data[30];
-    if (!h.response_id || mode > MSCPD_LOCK_EX || start || end != UINT32_MAX || input.data[111])
+    bool one_way = h.function == MSCPD_DLM_CONVERT;
+    if (one_way != (h.response_id == 0U) || mode > MSCPD_LOCK_EX || start || end != UINT32_MAX
+        || (input.data[111] & ~1U) != 0U)
         return false;
     bool noqueue = (flags & FLAG_NOQUEUE) != 0;
     enum mscpd_lock_result result;
@@ -137,14 +185,33 @@ bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, stru
             }
         }
     } else {
-        if (h.function != MSCPD_DLM_CONVERT_REQUEST || !copy || copy->id != id
+        if ((!one_way && h.function != MSCPD_DLM_CONVERT_REQUEST) || !copy || copy->id != id
             || !(flags & FLAG_CONVERT) || (flags & ~(FLAG_CONVERT | FLAG_NOQUEUE | FLAG_VALUE))
-            || copy->lock.state != MSCPD_LOCK_GRANTED || mode <= copy->lock.held)
+            || copy->lock.state != MSCPD_LOCK_GRANTED
+            || (one_way && !mscpd_dlm_is_down_conversion(copy->lock.held, mode)))
             return false;
-        result = mscpd_dlm_convert(&copy->lock, mode, noqueue, false);
+        bool publish = (flags & FLAG_VALUE) && copy->lock.held >= MSCPD_LOCK_PW && mode <= copy->lock.held;
+        if (publish)
+            memcpy(copy->lock.value, input.data + 36, sizeof(copy->lock.value));
+        result = mscpd_dlm_convert(&copy->lock, mode, noqueue, publish);
+        if (publish && result == MSCPD_LOCK_SUCCESS)
+            ++master->value_sequence;
     }
     if (result == MSCPD_LOCK_BAD_REQUEST)
         return false;
+    if (copy && result != MSCPD_LOCK_NOT_QUEUED) {
+        copy->ast = input.data[111] & 1U ? AST_ARMED : AST_DISABLED;
+        if (result == MSCPD_LOCK_PENDING) {
+            for (struct mscpd_master_copy *holder = master->copies; holder; holder = holder->next)
+                notify_blocker(master, holder, copy);
+        } else {
+            check_waiters(master, copy);
+        }
+    }
+    if (one_way) {
+        *reply = false;
+        return result == MSCPD_LOCK_SUCCESS;
+    }
     memset(output.data, 0, MSCPD_DLM_P27_SIZE);
     (void)mscpd_wire_write_le16(output, 0, sequence);
     (void)mscpd_wire_write_le16(output, 2, ack);

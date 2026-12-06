@@ -24,6 +24,8 @@ enum mscpd_dlm_function {
     MSCPD_DLM_GRANTED = 2,
     MSCPD_DLM_DEQUEUE = 3,
     MSCPD_DLM_REMOVE_DIR = 4,
+    MSCPD_DLM_BLOCKING = 5,
+    MSCPD_DLM_CONVERT = 6,
     MSCPD_DLM_CONVERT_REQUEST = 7,
     MSCPD_DLM_ENTER_DIR = 13
 };
@@ -89,6 +91,16 @@ enum mscpd_wire_status mscpd_dlm_decode_grant(
 enum mscpd_wire_status mscpd_dlm_encode_grant(
     uint16_t sequence, uint16_t acknowledged, uint32_t response_id,
     const struct mscpd_dlm_grant *grant, struct mscpd_mut_span output);
+
+/* One-way notification to the process copy that is blocking another lock. */
+struct mscpd_dlm_blocking {
+    uint16_t rebuild_sequence, directory_sequence;
+    uint32_t master_lock, process_lock;
+    uint8_t granted_mode;
+    uint32_t granted_start, granted_end;
+};
+enum mscpd_wire_status mscpd_dlm_encode_blocking(uint16_t sequence, uint16_t acknowledged,
+    const struct mscpd_dlm_blocking *notice, struct mscpd_mut_span output);
 
 /* A master's NEWLOCK reply identifies the remote copy even when queued.
  * Value bytes are defined only for an immediate grant. */

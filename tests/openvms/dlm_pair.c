@@ -64,7 +64,7 @@ static int lock_info(unsigned int id, unsigned int *master, unsigned int *conver
         && ml == 4 && cl == 4 && *master != 0;
 }
 
-static int holder(struct dsc$descriptor_s *name, int rundown)
+static int holder(struct dsc$descriptor_s *name, int rundown, unsigned int expected_master)
 {
     struct lock_status lock = {0};
     char input[80], expected[80];
@@ -74,6 +74,10 @@ static int holder(struct dsc$descriptor_s *name, int rundown)
     if (!success("ENQW EX", s) || !success("EX completion", lock.status)
         || !lock_info(lock.id, &master, &converting))
         return 0;
+    if (expected_master && master != expected_master) {
+        fprintf(stderr, "Wrong holder master=%08X expected=%08X\n", master, expected_master);
+        return 0;
+    }
     if (rundown) {
         memcpy(lock.value, payload, sizeof(payload));
         s = sys$enqw(0, LCK$K_EXMODE, &lock, LCK$M_CONVERT | LCK$M_VALBLK,
@@ -99,6 +103,16 @@ static int holder(struct dsc$descriptor_s *name, int rundown)
     if (rundown) {
         puts("EXIT_WITH_EX");
         return 1;
+    }
+    if (expected_master) {
+        unsigned int original = lock.id;
+        memcpy(lock.value, payload, sizeof(payload));
+        s = sys$enqw(0, LCK$K_NLMODE, &lock, LCK$M_CONVERT | LCK$M_VALBLK,
+                     0, 0, 0, 0, 0, 0, 0);
+        if (!success("downgrade EX to NL", s) || lock.status != SS$_NORMAL || lock.id != original)
+            return 0;
+        printf("DOWNGRADED EX->NL master=%08X lock=%08X\n", master, original);
+        return success("DEQ NL", sys$deq(lock.id, 0, 0, 0));
     }
     return success("DEQ EX with value", sys$deq(lock.id, (void *)payload, 0, 0));
 }
@@ -249,7 +263,8 @@ int main(int argc, char **argv)
     int ok, rundown = argc == 4 && strcmp(argv[3], "rundown") == 0;
     int departure = argc == 4 && strcmp(argv[3], "departure") == 0;
     int witness = argc == 4 && strcmp(argv[1], "witness") == 0;
-    int mixed = argc == 4 && (witness || strcmp(argv[1], "waiter") == 0);
+    int downgrade = argc == 4 && strcmp(argv[1], "downgrade") == 0;
+    int mixed = argc == 4 && (downgrade || witness || strcmp(argv[1], "waiter") == 0);
     unsigned int expected = 0;
     if (mixed) {
         char *end = 0;
@@ -261,7 +276,7 @@ int main(int argc, char **argv)
            || (strcmp(argv[1], "holder") && strcmp(argv[1], "contender"))))
         || !argv[2][0] || strlen(argv[2]) > 31) {
         fprintf(stderr, "Usage: DLM_PAIR holder|contender name [rundown|departure]\n");
-        fprintf(stderr, "       DLM_PAIR witness|waiter name master-csid-in-hex\n");
+        fprintf(stderr, "       DLM_PAIR witness|waiter|downgrade name master-csid-in-hex\n");
         return SS$_ABORT;
     }
     if (offsetof(struct lock_status, value) != 8 || sizeof(struct item) != 12) {
@@ -275,7 +290,7 @@ int main(int argc, char **argv)
     if (departure)
         ok = master_departure(&resource, strcmp(argv[1], "holder") == 0);
     else
-        ok = strcmp(argv[1], "holder") == 0 ? holder(&resource, rundown) : contender(&resource, rundown, expected, witness);
+        ok = (downgrade || strcmp(argv[1], "holder") == 0) ? holder(&resource, rundown, expected) : contender(&resource, rundown, expected, witness);
     alarm(0);
     if (!ok)
         return SS$_ABORT;

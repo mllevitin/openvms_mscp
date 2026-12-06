@@ -4438,18 +4438,29 @@ static bool handle_lock_route(struct active_peer *peer, struct mscpd_span input)
     return runtime->options.master_ex ? start_resource_master(runtime) : return_directory_entry(peer);
 }
 
+static struct active_peer *connected_member(struct active_runtime *runtime, uint32_t csid)
+{
+    for (size_t i = 0; i < runtime->peer_count; ++i) {
+        if (member_csid(&runtime->peers[i]) == csid && runtime->peers[i].cluster_link.connected)
+            return &runtime->peers[i];
+    }
+    return NULL;
+}
+
+static bool send_blocking(void *context, uint32_t csid, const struct mscpd_dlm_blocking *notice)
+{
+    struct active_peer *peer = connected_member(context, csid);
+    uint8_t bytes[MSCPD_DLM_P27_SIZE];
+    return peer && mscpd_dlm_encode_blocking(mscpd_cm_next(peer->cm_stream.sent), peer->cm_stream.received,
+        notice, (struct mscpd_mut_span){bytes, sizeof(bytes)}) == MSCPD_WIRE_OK && send_cm_message(peer, bytes);
+}
+
 static bool drain_master(struct active_runtime *runtime)
 {
     uint32_t csid;
     struct mscpd_dlm_grant grant;
     while (mscpd_master_next(&runtime->master, &csid, &grant)) {
-        struct active_peer *remote = NULL;
-        for (size_t i = 0; i < runtime->peer_count; ++i) {
-            if (member_csid(&runtime->peers[i]) == csid && runtime->peers[i].cluster_link.connected) {
-                remote = &runtime->peers[i];
-                break;
-            }
-        }
+        struct active_peer *remote = connected_member(runtime, csid);
         uint8_t bytes[MSCPD_DLM_P27_SIZE];
         if (!remote || mscpd_dlm_encode_grant(mscpd_cm_next(remote->cm_stream.sent), remote->cm_stream.received,
                 0, &grant, (struct mscpd_mut_span){bytes, sizeof(bytes)}) != MSCPD_WIRE_OK
@@ -4457,6 +4468,8 @@ static bool drain_master(struct active_runtime *runtime)
             return false;
         }
     }
+    if (!mscpd_master_notify(&runtime->master, send_blocking, runtime))
+        return false;
     if (runtime->lock_phase == LOCK_MASTER_DRAINING && !runtime->master.copies) {
         if (runtime->lock_master) {
             return return_directory_entry(runtime->lock_master);
@@ -4637,7 +4650,8 @@ static bool directory_message(struct active_peer *peer, struct mscpd_span input,
             && memcmp(record.name.data, key.data, key.size) == 0;
     }
     if (serving && ((header->function == MSCPD_DLM_NEW_LOCK && matching_key)
-        || header->function == MSCPD_DLM_CONVERT_REQUEST || header->function == MSCPD_DLM_DEQUEUE)) {
+        || header->function == MSCPD_DLM_CONVERT || header->function == MSCPD_DLM_CONVERT_REQUEST
+        || header->function == MSCPD_DLM_DEQUEUE)) {
         bool reply;
         return mscpd_master_receive(&runtime->master, sender, input, seq, ack, output, &reply)
             && (!reply || send_cm_message(peer, bytes)) && drain_master(runtime);

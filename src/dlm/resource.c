@@ -12,6 +12,16 @@ static bool valid_mode(enum mscpd_lock_mode mode)
     return (unsigned int)mode <= (unsigned int)MSCPD_LOCK_EX;
 }
 
+bool mscpd_dlm_modes_compatible(enum mscpd_lock_mode first, enum mscpd_lock_mode second)
+{
+    return valid_mode(first) && valid_mode(second) && (compatible_modes[first] & (1U << (unsigned int)second)) != 0;
+}
+
+bool mscpd_dlm_is_down_conversion(enum mscpd_lock_mode from, enum mscpd_lock_mode to)
+{
+    return valid_mode(from) && valid_mode(to) && (compatible_modes[from] & ~compatible_modes[to]) == 0;
+}
+
 static bool compatible(const struct mscpd_dlm_resource *resource, enum mscpd_lock_mode mode,
     const struct mscpd_dlm_lock *converting)
 {

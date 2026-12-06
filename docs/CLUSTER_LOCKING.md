@@ -400,8 +400,31 @@ release the witness, then enter BEFORE on the contender. Remove the Unix VM
 from the virtual cluster and wait for OpenVMS to complete reconfiguration.
 Enter AFTER on the contender and check the REMASTERED and PASS lines.
 
+### Blocking ASTs and down-conversion
+
+A process can register a blocking AST when it first requests a lock or when
+it converts. When a request must wait, the Unix master notifies each remote
+holder whose granted mode conflicts with it. It sends a single BLKING message
+to each eligible holder for that registration. The process node handles conflicts
+between two of its own locks. A failed NOQUEUE conversion preserves the current
+grant and its AST registration.
+
+A full-range down-conversion can arrive as a one-way CVTLCKM. The master
+changes the held mode and publishes any supplied EX/PW value before it grants
+eligible waiters. CW and PR have different compatible modes and cannot use
+this one-way path to switch between each other.
+
+To exercise both operations, start the Unix master with a release value that
+differs from the fixture's value. Run `DLM_PAIR downgrade name master-csid`
+on one OpenVMS node and release the Unix EX after the new EX request queues.
+When the holder prints HELD, run `DLM_PAIR waiter name master-csid` on the
+other node. Relay its QUEUED line to the holder. The holder checks that its
+AST ran and GETLKI reports a waiting conversion, then converts EX to NL with
+the fixture's value. The waiter must get EX and verify all 16 bytes. Both
+processes must exit successfully.
+
 The master currently serves ordinary full-range system root locks in one
-committed membership view. Remaining work includes blocking AST delivery,
-down-conversion and cancellation, child resources, and reconstruction of
-Unix master and process copies across membership changes. RMS on a shared
-disk exercises additional resources and operations beyond this diagnostic.
+committed membership view. Remaining work includes request cancellation,
+child resources and reconstruction of Unix master and process copies across
+membership changes. RMS on a shared disk exercises additional resources
+and operations beyond these tests.

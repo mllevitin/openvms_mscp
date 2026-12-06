@@ -45,6 +45,9 @@ struct mscpd_dlm_resource {
  * After releasing, canceling or converting, drain next_grant before processing
  * new work. It returns each newly granted request exactly once to its caller.
  * Neither membership decisions nor wire status values are part of this API. */
+bool mscpd_dlm_modes_compatible(enum mscpd_lock_mode first, enum mscpd_lock_mode second);
+/* A one-way conversion must preserve compatibility with every current holder. */
+bool mscpd_dlm_is_down_conversion(enum mscpd_lock_mode from, enum mscpd_lock_mode to);
 enum mscpd_lock_result mscpd_dlm_request(struct mscpd_dlm_resource *resource,
     struct mscpd_dlm_lock *lock, enum mscpd_lock_mode mode, bool no_queue, bool use_value);
 enum mscpd_lock_result mscpd_dlm_convert(struct mscpd_dlm_lock *lock,
