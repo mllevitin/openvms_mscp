@@ -523,6 +523,15 @@ from these application-level checks on OpenVMS.
 
 ### A long wait on a remote process lock
 
+The member in the first slot of the committed lock directory issues timestamps
+for distributed deadlock searches. An elected Unix issuer accepts a timestamp
+request from its originating member and sends SRCHDLCK to that member. The
+expiration is an OpenVMS absolute time. The interval is 50 ms multiplied by
+two to the power of the request's lifetime field. While that timestamp is in
+use the issuer sends REDO_SRCH for the original lock. A directory rebuild
+resets the issuer's expiration. Issuing the timestamp starts the search.
+Following dependencies and choosing a victim are separate operations.
+
 OpenVMS can start a distributed deadlock search while a conflicting request
 remains queued. When the master sends SRCHDLCK to the Unix process holding
 EX, the search identifies the process lock by its local lock ID. The

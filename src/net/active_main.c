@@ -3,6 +3,7 @@
  */
 
 #include "mscpd/dlm/master.h"
+#include "mscpd/dlm/search.h"
 #include "mscpd/net/packet.h"
 #include "mscpd/cluster/initial.h"
 #include "mscpd/cluster/admission.h"
@@ -319,7 +320,7 @@ struct active_runtime {
     struct mscpd_dlm_master master;
     uint16_t release_sequence;
     uint32_t admission_highest;
-    uint64_t admission_start_ms, admission_reference_time;
+    uint64_t admission_start_ms, admission_reference_time, search_expiration;
     bool proposal_seen, admission_released;
     uint16_t directory_weights[MSCPD_CLUSTER_SLOTS];
     uint32_t response_serial;
@@ -4966,6 +4967,7 @@ static bool recovery_message(struct active_peer *peer, struct mscpd_span input,
             }
             mscpd_directory_store_destroy(runtime->directory_store);
             runtime->directory_store = rebuilt;
+            runtime->search_expiration = 0U;
         }
         if (!header->response) {
             (void)printf("layer=cluster action=recovery_step transaction=%" PRIu32 " step=%" PRIu32 "\n",
@@ -4989,6 +4991,34 @@ static bool recovery_message(struct active_peer *peer, struct mscpd_span input,
     return mscpd_join_ready(join, join->transaction, join->released_step + 1U,
         mscpd_cm_next(peer->cm_stream.sent), peer->cm_stream.received, id,
         (struct mscpd_mut_span){bytes, sizeof(bytes)}) == MSCPD_WIRE_OK && send_cm_message(peer, bytes);
+}
+
+/* 100 ns units since 17 November 1858. */
+static bool absolute_vms_time(uint64_t *result)
+{
+    struct timespec wall;
+    if (clock_gettime(CLOCK_REALTIME, &wall) != 0 || wall.tv_sec < 0
+        || (uint64_t)wall.tv_sec > UINT64_MAX / UINT64_C(10000000) - UINT64_C(3506716801))
+        return false;
+    *result = ((uint64_t)wall.tv_sec + UINT64_C(3506716800)) * UINT64_C(10000000)
+        + (uint64_t)wall.tv_nsec / 100U;
+    return true;
+}
+
+static bool issue_search_timestamp(struct active_peer *peer, struct mscpd_span input)
+{
+    struct active_runtime *runtime = peer->runtime;
+    const struct mscpd_join *view = runtime->admission;
+    uint32_t local = mscpd_directory_local(runtime->directory_store);
+    uint64_t now;
+    uint8_t bytes[MSCPD_DLM_P27_SIZE];
+    if (!local || mscpd_directory_owner(runtime->directory_store, 0U) != local || !absolute_vms_time(&now)
+        || !mscpd_dlm_timestamp_request(&runtime->search_expiration, now, member_csid(peer),
+            view->rebuild_sequence, view->directory_sequence, input, mscpd_cm_next(peer->cm_stream.sent),
+            peer->cm_stream.received, (struct mscpd_mut_span){bytes, sizeof(bytes)})) return false;
+    (void)printf("layer=dlm action=timestamp peer=%s outcome=%s\n", peer->remote_node_name,
+        bytes[9] == MSCPD_DLM_SEARCH_DEADLOCK ? "issued" : "busy");
+    return send_cm_message(peer, bytes);
 }
 
 static bool remaster_answer(struct active_peer *peer, uint32_t response_id, enum mscpd_dlm_remaster_result result)
@@ -5423,7 +5453,10 @@ static bool receive_candidate_message(struct active_peer *peer, struct mscpd_spa
     /* The stream already validated monotonic ACK advancement inside its sent
      * window. Check whether that advancement crossed our release, including wrap. */
     bool ok;
-    if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && header.response && header.function == MSCPD_DLM_RM_RESP) {
+    if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && !header.response
+        && header.function == MSCPD_DLM_TIMESTAMP_REQUEST) {
+        ok = issue_search_timestamp(peer, input);
+    } else if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && header.response && header.function == MSCPD_DLM_RM_RESP) {
         ok = remaster_acknowledged(peer, input);
     } else if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && header.response
         && runtime->remaster.phase == RM_COPY_REQUESTED && header.response_id == runtime->remaster.copy_response_id) {
@@ -7149,15 +7182,10 @@ int main(int argc, char **argv)
     }
     runtime.now_ms = start_ms;
     if (runtime.options.cluster_probe >= CLUSTER_PREPARE) {
-        struct timespec wall;
-        /* OpenVMS absolute time counts 100 ns ticks since 17 November 1858. */
-        if (clock_gettime(CLOCK_REALTIME, &wall) != 0 || wall.tv_sec < 0
-            || (uint64_t)wall.tv_sec > UINT64_MAX / UINT64_C(10000000) - UINT64_C(3506716801)) {
+        if (!absolute_vms_time(&runtime.admission_reference_time)) {
             (void)fprintf(stderr, "Cannot timestamp cluster start\n");
             goto cleanup;
         }
-        runtime.admission_reference_time = ((uint64_t)wall.tv_sec + UINT64_C(3506716800)) * UINT64_C(10000000)
-            + (uint64_t)wall.tv_nsec / 100U;
         runtime.admission_start_ms = start_ms;
         runtime.admission = calloc(1U, sizeof(*runtime.admission));
         if (runtime.options.cluster_probe == CLUSTER_JOIN) {
