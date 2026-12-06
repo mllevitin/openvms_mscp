@@ -191,6 +191,26 @@ static int test_quorum_file(void)
         record.software_incarnation == UINT64_C(0x2f2e2d2c2b2a2928));
     CHECK(record.owner_csid == UINT32_C(0x33323130) && record.quorum == 0x3534U && record.votes == 0x3736U);
     CHECK(!memcmp(record.owner_system_id, p + 56U, 6U) && !memcmp(record.founder_system_id, p + 62U, 6U));
+    struct mscpd_quorum_record expected = record;
+    uint8_t updated[MSCPD_QUORUM_FILE_SIZE + 2U];
+    memset(updated, 0x5a, sizeof(updated));
+    struct mscpd_mut_span output = {updated + 1U, MSCPD_QUORUM_RECORD_SIZE};
+    for (size_t size = 0; size < MSCPD_QUORUM_RECORD_SIZE; ++size) {
+        CHECK(mscpd_quorum_build_owner(&expected, (struct mscpd_mut_span){output.data, size}) == MSCPD_WIRE_NO_SPACE);
+    }
+    for (size_t i = 0; i < sizeof(updated); ++i) CHECK(updated[i] == 0x5aU);
+    expected.ignore_owner = true;
+    CHECK(mscpd_quorum_build_owner(&expected, output) == MSCPD_WIRE_OK);
+    CHECK(!memcmp(output.data, p, 73U));
+    CHECK(output.data[512] == 0xf0 && !memcmp(output.data + 513U, p + 513U, 3U));
+    CHECK(updated[0] == 0x5aU);
+    for (size_t i = 73U; i < 512U; ++i) CHECK(output.data[i] == 0x5aU);
+    for (size_t i = 517U; i < sizeof(updated); ++i) CHECK(updated[i] == 0x5aU);
+    expected.activity = UINT32_MAX;
+    expected.flags = 0U;
+    CHECK(mscpd_quorum_build_owner(&expected, output) == MSCPD_WIRE_OK);
+    CHECK(mscpd_quorum_decode_record((struct mscpd_span){output.data, output.size}, &expected) == MSCPD_WIRE_OK);
+    CHECK(!expected.activity && !expected.flags && !expected.ignore_owner);
     for (size_t i = 0; i < 72U; ++i) {
         p[i] ^= 1U;
         CHECK(mscpd_quorum_decode_record(input, &record) == MSCPD_WIRE_INVALID);

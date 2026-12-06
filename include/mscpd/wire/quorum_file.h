@@ -22,4 +22,10 @@ struct mscpd_quorum_record {
 /* Structural validity does not establish current ownership or grant disk votes. */
 enum mscpd_wire_status mscpd_quorum_decode_record(struct mscpd_span input, struct mscpd_quorum_record *record);
 
+/* Update the two blocks read from the disk in place. The caller supplies
+ * the observed activity count and the current local ownership fields.
+ * A fresh owner clears the ignore flag and advances activity once. */
+enum mscpd_wire_status mscpd_quorum_build_owner(const struct mscpd_quorum_record *owner,
+    struct mscpd_mut_span image);
+
 #endif
