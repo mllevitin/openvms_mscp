@@ -385,6 +385,21 @@ Both OpenVMS members independently reported the Unix master CSID in each run.
 | NetBSD amd64 | Alpha | VAX | VAX |
 | NetBSD amd64 | VAX | Alpha | NetBSD |
 
+Two additional runs exercised loss of the Unix master with a surviving
+OpenVMS PR lock. Unix first released EX and published the expected value.
+The protected reader recorded its own lock ID and the Unix master CSID.
+Stopping the Linux VM left the Alpha reader in the cluster. Disconnecting
+the NetBSD guest's interface left the VAX reader in the cluster. Each reader
+reported its own CSID as the new master after reconfiguration, converted
+the same lock to EX, and verified its original lock ID and all 16 bytes.
+
+To repeat either case, start the NL witness as above and run
+`DLM_PAIR contender name departure` on the other OpenVMS member. Release
+Unix EX once the PR request is queued. After the contender reports RETAINED,
+release the witness, then enter BEFORE on the contender. Remove the Unix VM
+from the virtual cluster and wait for OpenVMS to complete reconfiguration.
+Enter AFTER on the contender and check the REMASTERED and PASS lines.
+
 The master currently serves ordinary full-range system root locks in one
 committed membership view. Remaining work includes blocking AST delivery,
 down-conversion and cancellation, child resources, and reconstruction of
