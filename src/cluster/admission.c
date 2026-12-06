@@ -191,7 +191,7 @@ enum mscpd_wire_status mscpd_cm_candidate_status(const struct mscpd_candidate_st
     if (status != MSCPD_WIRE_OK) {
         return status;
     }
-    /* This nonvoting Unix member has no quorum disk. */
+    const uint16_t expected = node->expected_votes ? node->expected_votes : 1U;
     output.data[12] = 0x10U; /* No access to a quorum file. */
     if (node->members) {
         output.data[12] |= 1U;
@@ -203,11 +203,12 @@ enum mscpd_wire_status mscpd_cm_candidate_status(const struct mscpd_candidate_st
         (void)mscpd_wire_write_le64(output, 36U, node->last_transition);
         (void)mscpd_wire_write_le32(output, 44U, node->highest_transaction);
     }
-    (void)mscpd_wire_write_le16(output, 20U, 1U);
+    (void)mscpd_wire_write_le16(output, 20U, (uint16_t)(expected / 2U + 1U));
+    (void)mscpd_wire_write_le16(output, 22U, node->node_votes);
     (void)mscpd_wire_write_le16(output, 26U, node->lock_directory_weight);
     (void)mscpd_wire_write_le64(output, 64U, node->reference_time);
     (void)mscpd_wire_write_le32(output, 72U, node->vc_timeout_seconds);
-    (void)mscpd_wire_write_le16(output, 76U, 1U);
+    (void)mscpd_wire_write_le16(output, 76U, expected);
     (void)mscpd_wire_write_le32(output, 84U, node->uptime_seconds);
     memcpy(output.data + 88U, node->software_version, sizeof(node->software_version));
     return MSCPD_WIRE_OK;

@@ -356,8 +356,8 @@ server and descriptor size in requests, or the completion code in replies.
 ### Live recovery for a fresh Unix node
 
 With the same connections and identity settings as `--cluster-prepare`,
-`--cluster-join` accepts a directory rebuild for a fresh nonvoting node.
-All proposed peers must be connected and their reported votes must cover
+`--cluster-join` accepts a directory rebuild for a fresh node.
+All proposed peers must be connected. Their votes and the local node votes must cover
 the proposed quorum. Accepting JOIN changes membership on the OpenVMS
 peers. Phase two advances the directory generation before registration.
 The candidate serves the directory while the coordinator releases the
@@ -735,9 +735,9 @@ send credit. Lock traffic that still has a destination in the committed
 view can wait for that member's path.
 
 The reconnect offer reports the committed member count, votes and quorum.
-For the local process, dynamic quorum counts the votes on open member
-connections. A requested local lock release waits while those votes are
-below quorum. The nonvoting Unix member takes no disk votes. The
+For the local process, dynamic quorum counts the local node votes and the
+votes on open member connections. A requested local lock release waits while those votes are
+below quorum. The Unix member currently counts node votes only. The
 `--cluster-join` option accepts `--reconnect-seconds N` (1 through 65535,
 default 20). The short-break interval starts when the connection breaks
 and uses the larger of that setting and the peer's advertised maximum VC
@@ -805,5 +805,18 @@ stable identification of the quorum file's allocated blocks, native acquisition,
 activity updates, withdrawal after I/O failure and reacquisition. Check the
 reported watcher and disk vote from both OpenVMS clients. Exercise loss of a
 member, a disk path and the storage service separately, including recovery
-with a surviving direct watcher. The current Unix member profile contributes
-zero node votes and has no active quorum-file I/O.
+with a surviving direct watcher. The Unix member currently performs no active
+quorum-file I/O.
+
+For a Unix member joining an existing cluster, `--cluster-join --node-votes N`
+sets its own vote contribution (0 through 127, default 0). `--expected-votes N`
+sets the total votes the node expects in the cluster (1 through 127, default 1).
+The node advertises a quorum of half its expected votes, rounded down, plus one.
+The cluster maintains its own committed quorum and expected vote count.
+The standalone HSC storage profile has no node vote settings.
+
+On OpenVMS, query `F$GETSYI("CLUSTER_VOTES")`, `F$GETSYI("CLUSTER_QUORUM")`
+and `F$GETSYI("CLUSTER_EVOTES")` on each surviving member. With two OpenVMS
+nodes contributing one vote each and a Unix member contributing one, the
+two remaining OpenVMS votes still meet a quorum of two after the Unix
+member leaves. The cluster's expected vote count can remain at three.

@@ -260,6 +260,16 @@ static int test_admission(void)
     CHECK(mscpd_cm_candidate_status(&node, &stream, out) == MSCPD_WIRE_OK);
     CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_OK);
     CHECK(!report.member && report.members == 0U && report.node_votes == 0U && report.lock_directory_weight == 0U);
+    for (uint16_t expected = 1U; expected <= 127U; ++expected) {
+        node.node_votes = (uint16_t)(128U - expected);
+        node.expected_votes = expected;
+        CHECK(mscpd_cm_candidate_status(&node, &stream, out) == MSCPD_WIRE_OK);
+        CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_OK);
+        CHECK(!report.member && report.node_votes == node.node_votes && report.expected_votes == expected);
+        CHECK(report.node_quorum == (uint16_t)(expected / 2U + 1U));
+    }
+    node.node_votes = 0;
+    node.expected_votes = 1;
     node.lock_directory_weight = UINT8_MAX;
     CHECK(mscpd_cm_candidate_status(&node, &stream, out) == MSCPD_WIRE_OK);
     CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_OK && report.lock_directory_weight == UINT8_MAX);
@@ -269,6 +279,8 @@ static int test_admission(void)
     uint64_t reference;
     CHECK(mscpd_wire_read_le64(input, 64U, &reference) == MSCPD_WIRE_OK && reference == node.reference_time);
     node.members = 3U;
+    node.node_votes = 2U;
+    node.expected_votes = 4U;
     node.formation_time = UINT64_C(0x198234989067124);
     node.last_transition = UINT64_C(0x19a987654321123);
     node.highest_transaction = 0x106deU;
@@ -277,7 +289,8 @@ static int test_admission(void)
         CHECK(mscpd_cm_candidate_status(&node, &stream, out) == MSCPD_WIRE_OK);
         CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_OK);
         CHECK(report.member && report.members == node.members && report.formation_time == node.formation_time);
-        CHECK(report.highest_transaction == node.highest_transaction && report.node_votes == 0U);
+        CHECK(report.highest_transaction == node.highest_transaction && report.node_votes == 2U);
+        CHECK(report.node_quorum == 3U && report.expected_votes == 4U);
         CHECK(report.lock_directory_weight == node.lock_directory_weight);
         CHECK(((input.data[12] & 0x20U) != 0U) == node.quorate);
         CHECK(mscpd_wire_read_le64(input, 36U, &reference) == MSCPD_WIRE_OK && reference == node.last_transition);

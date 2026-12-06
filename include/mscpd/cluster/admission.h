@@ -44,6 +44,7 @@ struct mscpd_candidate_status {
     bool quorate;
     uint32_t highest_transaction;
     uint32_t uptime_seconds, vc_timeout_seconds;
+    uint16_t node_votes, expected_votes; /* Zero-initialized callers use EXPECTED_VOTES=1. */
 };
 
 enum mscpd_wire_status mscpd_cm_candidate_status(const struct mscpd_candidate_status *node,

@@ -3036,6 +3036,35 @@ static void test_service_options(void)
     CHECK(options.unit_count == 1U && options.units[0].unit_number == 1U);
     CHECK(options.preflight_config && !options.validate_config_only);
     CHECK(options.preflight_wait_ms == 1000U);
+    CHECK(options.node_votes == 0U && options.expected_votes == 1U);
+    char *storage_votes[sizeof(valid) / sizeof(valid[0]) + 2U];
+    const int count = (int)(sizeof(valid) / sizeof(valid[0]));
+    memcpy(storage_votes, valid, sizeof(valid));
+    storage_votes[count] = "--node-votes";
+    storage_votes[count + 1] = "1";
+    CHECK(!parse_options(count + 2, storage_votes, &options));
+#if defined(__x86_64__) && (defined(__linux__) || defined(__NetBSD__))
+    char *join_votes[] = {"mscpd-nisca-active", "--interface", "eth0", "--group", "42",
+        "--accept-cluster-peers", "8", "--node-name", "MEM001",
+        "--cluster-password-file", "/etc/mscpd/cluster-password", "--node-profile", "unix-x86-64",
+        "--cluster-join", "--active-confirmed", "--run-forever",
+        "--node-votes", "127", "--expected-votes", "127", "--node-votes", "1"};
+    const int join_count = (int)(sizeof(join_votes) / sizeof(join_votes[0]));
+    CHECK(parse_options(join_count - 2, join_votes, &options));
+    CHECK(options.node_votes == 127U && options.expected_votes == 127U);
+    CHECK(!parse_options(join_count, join_votes, &options));
+    join_votes[join_count - 2] = "--expected-votes";
+    CHECK(!parse_options(join_count, join_votes, &options));
+    join_votes[join_count - 3] = "0";
+    CHECK(!parse_options(join_count - 2, join_votes, &options));
+    join_votes[join_count - 3] = "128";
+    CHECK(!parse_options(join_count - 2, join_votes, &options));
+    join_votes[join_count - 3] = "1";
+    join_votes[join_count - 5] = "128";
+    CHECK(!parse_options(join_count - 2, join_votes, &options));
+    join_votes[join_count - 5] = "0";
+    CHECK(parse_options(join_count - 2, join_votes, &options));
+#endif
     CHECK(!parse_options(
         (int)(sizeof(timed_and_service) / sizeof(timed_and_service[0])),
         timed_and_service, &options));
@@ -3684,6 +3713,15 @@ static void test_incoming_member_reconnect(void)
     CHECK(mscpd_cluster_decode_connect((struct mscpd_span){reply, sizeof(reply)}, &local) == MSCPD_WIRE_OK);
     CHECK(local.members == 2U && local.quorum == 1U && local.votes == 1U && local.last_received == 32U);
     CHECK(local.kind == MSCPD_CM_RECONNECT && local.connection_flags == MSCPD_CM_PEER_MEMBER);
+    uint16_t votes, members;
+    runtime->options.node_votes = 2U;
+    CHECK(!p->cluster_link.connected);
+    CHECK(member_votes(runtime, true, &votes, &members) && votes == 2U && members == 2U);
+    CHECK(member_votes(runtime, false, &votes, &members) && votes == 3U && members == 2U);
+    p->cluster_link.connected = true;
+    CHECK(member_votes(runtime, true, &votes, &members) && votes == 3U && members == 2U);
+    p->cluster_link.connected = false;
+    runtime->options.node_votes = 0U;
     CHECK(accept_member_connect(p, process, bytes, reply) != 0U);
     p->incoming_pending = false;
     ++p->remote_ppd_incarnation;
