@@ -4225,7 +4225,7 @@ static bool stage_admission_request(struct active_peer *peer, struct mscpd_span 
         accepted = runtime->proposal_seen && runtime->options.cluster_probe == CLUSTER_JOIN;
         break;
     }
-    case 4U: { /* Coordinator released the transition after our negative JOIN reply. */
+    case 4U: { /* Coordinator cancelled the transition before PH2. */
         uint32_t transaction;
         if (header->response_id != 0U || mscpd_wire_read_le32(input, 12U, &transaction) != MSCPD_WIRE_OK
             || transaction != join->transaction || input.data[16] != 0x50U || input.data[17] != 2U
@@ -5806,6 +5806,11 @@ static bool peer_acceptance_satisfied(
             && active_peer->scs_tape_connections != 0U
             && active_peer->tmscp_commands != 0U
             && mscpd_nisca_peer_tx_cached(active_peer->peer) == 0U;
+    }
+    if (runtime->options.cluster_probe == CLUSTER_JOIN
+        && (runtime->admission == NULL || runtime->admission->phase != MSCPD_JOIN_REBUILD
+            || runtime->admission->released_step != 12U)) {
+        return false;
     }
     if (opens_remote_service(&runtime->options)) {
         return active_peer->outbound_closed && mscpd_nisca_peer_tx_cached(active_peer->peer) == 0U;

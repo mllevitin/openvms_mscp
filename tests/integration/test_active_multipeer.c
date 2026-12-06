@@ -3380,6 +3380,28 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
             bytes[16] = 0x50U;
             CHECK(stage_admission_request(peer, input, &unlock) && runtime.admission_released);
             CHECK(!stage_admission_request(peer, input, &unlock));
+            /* Both diagnostics can close normally after an UNLOCK. Only the
+             * prepare probe has then reached its requested outcome. */
+            acknowledge_all_transmitted(peer);
+            peer->outbound_closed = true;
+            CHECK(peer_acceptance_satisfied(&runtime, peer));
+            runtime.options.cluster_probe = CLUSTER_JOIN;
+            CHECK(!peer_acceptance_satisfied(&runtime, peer));
+            /* Exercise the final DOSTEP of a separate, committed view. */
+            runtime.admission_released = false;
+            join.phase = MSCPD_JOIN_REBUILD;
+            join.barrier = MSCPD_JOIN_WAIT_DOSTEP;
+            join.released_step = 11U;
+            CHECK(!peer_acceptance_satisfied(&runtime, peer));
+            struct mscpd_cluster_header step = {.facility = 1U, .function = 12U};
+            bytes[8] = 1U;
+            bytes[9] = 12U;
+            bytes[16] = 12U;
+            bytes[17] = 0U;
+            CHECK(recovery_message(peer, input, &step));
+            CHECK(runtime.admission_released && peer_acceptance_satisfied(&runtime, peer));
+            peer->outbound_closed = false;
+            CHECK(!peer_acceptance_satisfied(&runtime, peer));
         }
     }
     captured_count = 0U;
