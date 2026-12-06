@@ -257,6 +257,54 @@ static int master_departure(struct dsc$descriptor_s *name, int seed)
     return success("release departure lock", sys$deq(lock.id, 0, 0, 0));
 }
 
+static int cancel_requests(struct dsc$descriptor_s *name, unsigned int expected)
+{
+    struct lock_status retained = {0}, fresh = {0};
+    unsigned int ef = 0, master = 0, converting = 0, original, s;
+    if (!success("allocate cancellation event flag", lib$get_ef(&ef)))
+        return 0;
+    s = sys$enqw(ef, LCK$K_NLMODE, &retained, LCK$M_SYSTEM, name, 0, 0, 0, 0, 0, 0);
+    if (!success("acquire NL", s) || retained.status != SS$_NORMAL
+        || !lock_info(retained.id, &master, &converting) || master != expected)
+        return 0;
+    original = retained.id;
+    retained.status = 0;
+    s = sys$enq(ef, LCK$K_EXMODE, &retained, LCK$M_CONVERT, 0, 0, 0, 0, 0, 0, 0);
+    if (!success("queue conversion", s) || retained.status)
+        return 0;
+    puts("PENDING CONVERSION"); fflush(stdout);
+    if (!departure_phase("CANCEL\n") || !success("cancel conversion", sys$deq(original, 0, 0, LCK$M_CANCEL))
+        || !success("wait for canceled conversion", sys$waitfr(ef)) || retained.status != SS$_CANCEL
+        || retained.id != original || !lock_info(original, &master, &converting) || master != expected || converting)
+        return 0;
+    printf("CANCELED CONVERSION status=%04X retained=%08X master=%08X\n", retained.status, original, master);
+    s = sys$enq(ef, LCK$K_EXMODE, &fresh, LCK$M_SYSTEM, name, 0, 0, 0, 0, 0, 0);
+    if (!success("queue fresh EX", s) || fresh.status)
+        return 0;
+    puts("PENDING NEW"); fflush(stdout);
+    if (!departure_phase("CANCEL\n") || !success("cancel initial request", sys$deq(fresh.id, 0, 0, LCK$M_CANCEL))
+        || !success("wait for withdrawn request", sys$waitfr(ef)))
+        return 0;
+    printf("WITHDRAWN NEW completion=%04X\n", fresh.status);
+    /* An initial request is dequeued outright. Canceling a conversion retains its lock. */
+    if (fresh.status != SS$_ABORT)
+        return 0;
+    s = sys$deq(fresh.id, 0, 0, 0);
+    if (s != SS$_IVLOCKID) {
+        fprintf(stderr, "Released canceled ID returned %08X\n", s);
+        return 0;
+    }
+    printf("CANCELED NEW status=%04X invalid_id=%08X\n", fresh.status, s);
+    puts("RETRY CONVERSION"); fflush(stdout);
+    s = sys$enqw(ef, LCK$K_EXMODE, &retained, LCK$M_CONVERT | LCK$M_VALBLK, 0, 0, 0, 0, 0, 0, 0);
+    if (!success("retry EX", s) || retained.status != SS$_NORMAL || retained.id != original
+        || memcmp(retained.value, payload, sizeof(payload)) || !lock_info(original, &master, &converting)
+        || master != expected)
+        return 0;
+    printf("RETRIED EX lock=%08X master=%08X value_bytes=16\n", original, master);
+    return success("release retried EX", sys$deq(original, 0, 0, 0)) && success("free event flag", lib$free_ef(&ef));
+}
+
 int main(int argc, char **argv)
 {
     struct dsc$descriptor_s resource = {0, DSC$K_DTYPE_T, DSC$K_CLASS_S, 0};
@@ -264,7 +312,8 @@ int main(int argc, char **argv)
     int departure = argc == 4 && strcmp(argv[3], "departure") == 0;
     int witness = argc == 4 && strcmp(argv[1], "witness") == 0;
     int downgrade = argc == 4 && strcmp(argv[1], "downgrade") == 0;
-    int mixed = argc == 4 && (downgrade || witness || strcmp(argv[1], "waiter") == 0);
+    int cancel = argc == 4 && strcmp(argv[1], "cancel") == 0;
+    int mixed = argc == 4 && (cancel || downgrade || witness || strcmp(argv[1], "waiter") == 0);
     unsigned int expected = 0;
     if (mixed) {
         char *end = 0;
@@ -276,7 +325,7 @@ int main(int argc, char **argv)
            || (strcmp(argv[1], "holder") && strcmp(argv[1], "contender"))))
         || !argv[2][0] || strlen(argv[2]) > 31) {
         fprintf(stderr, "Usage: DLM_PAIR holder|contender name [rundown|departure]\n");
-        fprintf(stderr, "       DLM_PAIR witness|waiter|downgrade name master-csid-in-hex\n");
+        fprintf(stderr, "       DLM_PAIR witness|waiter|downgrade|cancel name master-csid-in-hex\n");
         return SS$_ABORT;
     }
     if (offsetof(struct lock_status, value) != 8 || sizeof(struct item) != 12) {
@@ -287,7 +336,9 @@ int main(int argc, char **argv)
     resource.dsc$w_length = (unsigned short)strlen(argv[2]);
     /* A failed test exits the image, which runs down its process-owned locks. */
     alarm(departure ? 900 : 120);
-    if (departure)
+    if (cancel)
+        ok = cancel_requests(&resource, expected);
+    else if (departure)
         ok = master_departure(&resource, strcmp(argv[1], "holder") == 0);
     else
         ok = (downgrade || strcmp(argv[1], "holder") == 0) ? holder(&resource, rundown, expected) : contender(&resource, rundown, expected, witness);

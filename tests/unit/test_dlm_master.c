@@ -120,15 +120,42 @@ int main(void)
     CHECK(mscpd_master_receive(&master, a, input, 7, 6, output, &reply) && !reply);
     CHECK(mscpd_master_next(&master, &recipient, &grant) && recipient == b && grant.master_lock == bid
         && grant.granted_mode == MSCPD_LOCK_EX && grant.value_sequence == 2 && !memcmp(grant.value, input.data + 36, 16));
+    /* The process canceled its NL -> EX while our GRANTED was on the wire. */
+    CHECK(mscpd_dlm_encode_dequeue(8, 7, &grant, message) == MSCPD_WIRE_OK);
+    message.data[28] = 2;
+    message.data[31] = MSCPD_LOCK_PR;
+    CHECK(!mscpd_master_receive(&master, b, input, 8, 7, output, &reply));
+    message.data[31] = MSCPD_LOCK_NL;
+    CHECK(!mscpd_master_receive(&master, a, input, 8, 7, output, &reply));
+    CHECK(mscpd_master_receive(&master, b, input, 8, 7, output, &reply) && !reply);
+    CHECK(!mscpd_master_receive(&master, b, input, 8, 7, output, &reply));
+    CHECK(master.resource.held_count[MSCPD_LOCK_NL] == 2 && !master.resource.held_count[MSCPD_LOCK_EX]);
+    CHECK(master.value_sequence == 2 && master.resource.value[0] == 0xa5);
+    /* Cancel another conversion before it is granted. The holder keeps its ID. */
+    CHECK(mscpd_dlm_encode_root_request(9, 8, 333, &request, message) == MSCPD_WIRE_OK);
+    message.data[9] = MSCPD_DLM_CONVERT_REQUEST;
+    message.data[28] = 2;
+    message.data[30] = MSCPD_LOCK_EX;
+    (void)mscpd_wire_write_le32(message, 20, aid);
+    CHECK(mscpd_master_receive(&master, a, input, 9, 8, output, &reply) && reply && output.data[34] == 0xfa);
+    (void)mscpd_wire_write_le32(message, 20, bid);
+    CHECK(mscpd_master_receive(&master, b, input, 9, 8, output, &reply) && reply && output.data[34] == 0xfb);
+    CHECK(mscpd_dlm_encode_dequeue(10, 9, &grant, message) == MSCPD_WIRE_OK);
+    message.data[28] = 2;
+    message.data[31] = MSCPD_LOCK_NL;
+    CHECK(mscpd_master_receive(&master, b, input, 10, 9, output, &reply) && !reply);
+    CHECK(!master.resource.converting.first && master.resource.held_count[MSCPD_LOCK_NL] == 1);
     CHECK(!mscpd_dlm_is_down_conversion(MSCPD_LOCK_PR, MSCPD_LOCK_CW));
     CHECK(!mscpd_dlm_is_down_conversion(MSCPD_LOCK_CW, MSCPD_LOCK_PR));
     grant.master_lock = aid;
-    grant.granted_mode = MSCPD_LOCK_NL;
+    grant.granted_mode = MSCPD_LOCK_EX;
     CHECK(mscpd_dlm_encode_dequeue(5, 5, &grant, message) == MSCPD_WIRE_OK);
     (void)mscpd_wire_write_le16(message, 14, 8);
     CHECK(!mscpd_master_receive(&master, a, input, 5, 5, output, &reply));
     (void)mscpd_wire_write_le16(message, 14, 9);
+    message.data[28] = 4; /* Process rundown of EX invalidates the value. */
     CHECK(mscpd_master_receive(&master, a, input, 5, 5, output, &reply) && !reply);
+    CHECK(master.resource.value_invalid && master.value_sequence == 3);
     CHECK(!mscpd_master_receive(&master, a, input, 5, 5, output, &reply));
     (void)mscpd_wire_write_le32(message, 20, bid);
     CHECK(mscpd_master_receive(&master, b, input, 5, 5, output, &reply) && !reply && !master.copies);

@@ -8,14 +8,18 @@
 
 enum {
     FLAG_VALUE = 1, FLAG_CONVERT = 2, FLAG_NOQUEUE = 4, FLAG_SYSTEM = 16,
-    MASTER_COPY = 16, RSP_NOT_QUEUED = 0xfc, SS_NOTQUEUED = 0x09b8, SS_NOLOCKID = 0x0e12
+    DEQ_CANCEL = 2, DEQ_INVALIDATE = 4, MASTER_COPY = 16, RSP_NOT_QUEUED = 0xfc, SS_NOTQUEUED = 0x09b8, SS_NOLOCKID = 0x0e12
 };
+
+enum ast_state { AST_DISABLED, AST_ARMED, AST_PENDING, AST_DELIVERED };
 
 struct mscpd_master_copy {
     struct mscpd_dlm_lock lock; /* First member, also returned by the resource grant queue. */
     struct mscpd_master_copy *next;
     uint32_t member, process_lock, epid, id;
-    enum { AST_DISABLED, AST_ARMED, AST_PENDING, AST_DELIVERED } ast;
+    enum ast_state ast, prior_ast;
+    enum mscpd_lock_mode prior_mode;
+    bool has_prior_grant;
 };
 
 bool mscpd_master_start(struct mscpd_dlm_master *master, uint16_t rebuild, uint16_t directory)
@@ -117,6 +121,30 @@ bool mscpd_master_next(struct mscpd_dlm_master *master, uint32_t *recipient, str
     return true;
 }
 
+/* A process can cancel while our asynchronous grant is in flight. In both
+ * orderings the process keeps its previous grant and the same lock ID. */
+static bool cancel_conversion(struct mscpd_dlm_master *master, struct mscpd_master_copy *copy,
+    struct mscpd_span input)
+{
+    uint32_t start, end;
+    (void)mscpd_wire_read_le32(input, 112, &start);
+    (void)mscpd_wire_read_le32(input, 116, &end);
+    if (!copy->has_prior_grant || input.data[31] != (uint8_t)copy->prior_mode || start || end != UINT32_MAX)
+        return false;
+    if (copy->lock.state == MSCPD_LOCK_CONVERTING) {
+        if (!mscpd_dlm_cancel_conversion(&copy->lock))
+            return false;
+    } else if (copy->lock.state != MSCPD_LOCK_GRANTED
+        || !mscpd_dlm_is_down_conversion(copy->lock.held, copy->prior_mode)
+        || mscpd_dlm_convert(&copy->lock, copy->prior_mode, true, false) != MSCPD_LOCK_SUCCESS) {
+        return false;
+    }
+    copy->ast = copy->prior_ast;
+    copy->has_prior_grant = false;
+    check_waiters(master, copy);
+    return true;
+}
+
 bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, struct mscpd_span input,
     uint16_t sequence, uint16_t ack, struct mscpd_mut_span output, bool *reply)
 {
@@ -140,11 +168,27 @@ bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, stru
     bool fresh = h.function == MSCPD_DLM_NEW_LOCK;
     if (h.function == MSCPD_DLM_DEQUEUE) {
         (void)mscpd_wire_read_le32(input, 32, &value_present);
-        if (h.response_id || !copy || copy->id != id || flags != 0 || value_present > 1)
+        if (h.response_id || !copy || copy->id != id || value_present > 1)
             return false;
-        if (value_present && copy->lock.held >= MSCPD_LOCK_PW)
+        /* DEQUEUE shares bit 1 (CANCEL) with ENQUEUE's CONVERT. A canceled
+         * fresh request arrives as ordinary DEQUEUE, even if already granted. */
+        if (flags == DEQ_CANCEL && !value_present) {
+            *reply = false;
+            return cancel_conversion(master, copy, input);
+        }
+        if (flags & ~DEQ_INVALIDATE)
+            return false;
+        bool invalidate = (flags & DEQ_INVALIDATE) && copy->lock.state != MSCPD_LOCK_WAITING
+            && copy->lock.held >= MSCPD_LOCK_PW;
+        if (value_present && copy->lock.held >= MSCPD_LOCK_PW) {
             ++master->value_sequence;
-        if (!mscpd_dlm_release(&copy->lock, value_present ? input.data + 36 : NULL))
+            if (invalidate)
+                memcpy(master->resource.value, input.data + 36, sizeof(master->resource.value));
+        }
+        if (invalidate)
+            ++master->value_sequence;
+        if (!(invalidate ? mscpd_dlm_rundown(&copy->lock)
+                         : mscpd_dlm_release(&copy->lock, value_present ? input.data + 36 : NULL)))
             return false;
         *link = copy->next;
         free(copy);
@@ -193,7 +237,13 @@ bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, stru
         bool publish = (flags & FLAG_VALUE) && copy->lock.held >= MSCPD_LOCK_PW && mode <= copy->lock.held;
         if (publish)
             memcpy(copy->lock.value, input.data + 36, sizeof(copy->lock.value));
+        enum mscpd_lock_mode previous = copy->lock.held;
         result = mscpd_dlm_convert(&copy->lock, mode, noqueue, publish);
+        if (result != MSCPD_LOCK_NOT_QUEUED && result != MSCPD_LOCK_BAD_REQUEST) {
+            copy->has_prior_grant = !one_way && previous != mode;
+            copy->prior_mode = previous;
+            copy->prior_ast = copy->ast;
+        }
         if (publish && result == MSCPD_LOCK_SUCCESS)
             ++master->value_sequence;
     }

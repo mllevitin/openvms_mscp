@@ -423,8 +423,25 @@ AST ran and GETLKI reports a waiting conversion, then converts EX to NL with
 the fixture's value. The waiter must get EX and verify all 16 bytes. Both
 processes must exit successfully.
 
+### Canceling an outstanding request
+
+With a Unix member holding EX, run `DLM_PAIR cancel name master-csid` on
+OpenVMS. At PENDING CONVERSION, wait for the master's queued conversion
+response and enter CANCEL. SYS$DEQ with LCK$M_CANCEL cancels the conversion
+with SS$_CANCEL. The original NL and its lock ID remain usable. At PENDING
+NEW, wait for the queued NEWLOCK response and enter CANCEL again. OpenVMS
+withdraws the new request completely. Its completion status is SS$_ABORT, and
+a second dequeue of that ID returns SS$_IVLOCKID. Release Unix EX when the
+retry conversion queues. The original lock must acquire EX and return the
+16-byte value published by Unix.
+
+If the process cancels a conversion while GRANTED is in flight, the master
+restores the previous mode on the same lock. It checks both lock IDs, the
+sending member, the previous mode, the full range and the recovery generations.
+The crossed-message case is covered by a deterministic master-state test.
+
 The master currently serves ordinary full-range system root locks in one
-committed membership view. Remaining work includes request cancellation,
-child resources and reconstruction of Unix master and process copies across
+committed membership view. Remaining work includes child resources
+and reconstruction of Unix master and process copies across
 membership changes. RMS on a shared disk exercises additional resources
 and operations beyond these tests.
