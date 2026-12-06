@@ -144,8 +144,10 @@ static int test_quorum_file(void)
     p[12] = 2U;
     p[68] = 0x40; p[69] = 0x51; p[70] = 0x23; p[71] = 0x37;
     p[72] = 1U;
-    for (size_t n = 0; n < input.size; ++n)
-        CHECK(mscpd_quorum_decode_record((struct mscpd_span){p,n}, &record) == MSCPD_WIRE_TRUNCATED);
+    for (size_t n = 0; n < input.size; ++n) {
+        if (n != MSCPD_QUORUM_RECORD_SIZE)
+            CHECK(mscpd_quorum_decode_record((struct mscpd_span){p,n}, &record) == MSCPD_WIRE_TRUNCATED);
+    }
     CHECK(record.activity == 73U);
     CHECK(mscpd_quorum_decode_record(input, &record) == MSCPD_WIRE_OK);
     CHECK(record.ignore_owner && !record.activity && !record.owner_csid);
@@ -159,6 +161,8 @@ static int test_quorum_file(void)
     p[14] = 1U; p[70] ^= 1U;
     p[512] = 0xef; p[515] = 0xa2;
     CHECK(mscpd_quorum_decode_record(input, &record) == MSCPD_WIRE_OK);
+    CHECK(!record.ignore_owner && record.flags == 1U && record.activity == UINT32_C(0xa20000ef));
+    CHECK(mscpd_quorum_decode_record((struct mscpd_span){p, MSCPD_QUORUM_RECORD_SIZE}, &record) == MSCPD_WIRE_OK);
     CHECK(!record.ignore_owner && record.flags == 1U && record.activity == UINT32_C(0xa20000ef));
     CHECK(record.formation_time == UINT64_C(0x1716151413121110) &&
         record.last_transition_time == UINT64_C(0x1f1e1d1c1b1a1918));

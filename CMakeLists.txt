@@ -265,6 +265,9 @@ if(BUILD_TESTING)
   mscpd_set_warnings(mscpd-cluster-wire-tests)
   mscpd_set_sanitizers(mscpd-cluster-wire-tests)
   add_test(NAME cluster-wire COMMAND mscpd-cluster-wire-tests)
+  add_test(NAME quorum-disk-reader COMMAND sh
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_quorum_disk_reader.sh $<TARGET_FILE:mscpd-wire-decode>)
+
 
   add_executable(mscpd-dlm-resource-tests tests/unit/test_dlm_resource.c)
   target_link_libraries(mscpd-dlm-resource-tests PRIVATE mscpd_dlm)

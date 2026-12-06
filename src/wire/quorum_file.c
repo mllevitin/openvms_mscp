@@ -9,8 +9,9 @@ enum mscpd_wire_status mscpd_quorum_decode_record(struct mscpd_span input, struc
 {
     static const char identifier[] = "QUORUM  FILE";
     if (!record || (!input.data && input.size)) return MSCPD_WIRE_INVALID;
-    if (input.size < MSCPD_QUORUM_FILE_SIZE) return MSCPD_WIRE_TRUNCATED;
-    if (input.size != MSCPD_QUORUM_FILE_SIZE) return MSCPD_WIRE_INVALID;
+    if (input.size != MSCPD_QUORUM_RECORD_SIZE && input.size < MSCPD_QUORUM_FILE_SIZE)
+        return MSCPD_WIRE_TRUNCATED;
+    if (input.size > MSCPD_QUORUM_FILE_SIZE) return MSCPD_WIRE_INVALID;
 
     /* The owner checksum includes its stored checksum. The ignore byte and
      * the second block's activity counter are outside the checksum. */

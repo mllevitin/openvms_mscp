@@ -9,10 +9,13 @@
 #include "mscpd/wire/scs.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #define INPUT_LIMIT 4096U
 
@@ -432,14 +435,70 @@ static int print_cluster(struct mscpd_span input)
     return 0;
 }
 
+static int print_quorum_file(struct mscpd_span input)
+{
+    struct mscpd_quorum_record record;
+    enum mscpd_wire_status status = mscpd_quorum_decode_record(input, &record);
+    if (status != MSCPD_WIRE_OK) {
+        (void)fprintf(stderr, "quorum file: %s\n", mscpd_wire_status_name(status));
+        return 2;
+    }
+    (void)printf("quorum-file version=2 owner=%08" PRIx32 " formation=%016" PRIx64
+        " ignore_owner=%u recorded_quorum=%u recorded_votes=%u activity=%" PRIu32 "\n",
+        record.owner_csid, record.formation_time, record.ignore_owner ? 1U : 0U,
+        (unsigned int)record.quorum, (unsigned int)record.votes, record.activity);
+    return 0;
+}
+
+/* VMS identifies the first of two consecutive 512-byte blocks by a 32-bit LBN. */
+static int inspect_quorum_disk(const char *path, const char *number)
+{
+    char *end;
+    errno = 0;
+    uintmax_t lbn = strtoumax(number, &end, 10);
+    if (!isdigit((unsigned char)number[0]) || *end != '\0' || errno == ERANGE || lbn >= UINT32_MAX) {
+        (void)fprintf(stderr, "invalid quorum file LBN: %s\n", number);
+        return 64;
+    }
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
+    if (fd < 0) {
+        perror(path);
+        return 66;
+    }
+    uint8_t bytes[MSCPD_QUORUM_FILE_SIZE];
+    const off_t offset = (off_t)(lbn * UINT64_C(512));
+    size_t used = 0;
+    while (used < sizeof(bytes)) {
+        ssize_t n = pread(fd, bytes + used, sizeof(bytes) - used, offset + (off_t)used);
+        if (n > 0) {
+            used += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) perror(path);
+        else (void)fprintf(stderr, "%s: short quorum record at LBN %s (%zu bytes)\n", path, number, used);
+        break;
+    }
+    if (close(fd) != 0) {
+        perror(path);
+        return 66;
+    }
+    if (used != sizeof(bytes)) return 66;
+    return print_quorum_file((struct mscpd_span){bytes, used});
+}
+
 int main(int argc, char **argv)
 {
     uint8_t bytes[INPUT_LIMIT];
     size_t length = 0U;
     struct mscpd_span input;
 
-    if (argc != 3) {
-        (void)fprintf(stderr, "usage: %s frame|mscp|block-lp|ppd|cluster|quorum-file FILE.hex\n", argv[0]);
+    if (argc == 4 && strcmp(argv[1], "quorum-disk") == 0) {
+        return inspect_quorum_disk(argv[2], argv[3]);
+    }
+    if (argc != 3 || strcmp(argv[1], "quorum-disk") == 0) {
+        (void)fprintf(stderr, "usage: %s frame|mscp|block-lp|ppd|cluster|quorum-file FILE.hex\n"
+            "       %s quorum-disk DEVICE_OR_IMAGE FIRST_LBN\n", argv[0], argv[0]);
         return 64;
     }
     if (!load_hex(argv[2], bytes, sizeof(bytes), &length)) {
@@ -458,17 +517,7 @@ int main(int argc, char **argv)
         return print_block_lp(input);
     }
     if (strcmp(argv[1], "quorum-file") == 0) {
-        struct mscpd_quorum_record record;
-        enum mscpd_wire_status status = mscpd_quorum_decode_record(input, &record);
-        if (status != MSCPD_WIRE_OK) {
-            (void)fprintf(stderr, "quorum file: %s\n", mscpd_wire_status_name(status));
-            return 2;
-        }
-        (void)printf("quorum-file version=2 owner=%08" PRIx32 " formation=%016" PRIx64
-            " ignore_owner=%u recorded_quorum=%u recorded_votes=%u activity=%" PRIu32 "\n",
-            record.owner_csid, record.formation_time, record.ignore_owner ? 1U : 0U,
-            (unsigned int)record.quorum, (unsigned int)record.votes, record.activity);
-        return 0;
+        return print_quorum_file(input);
     }
     if (strcmp(argv[1], "cluster") == 0) {
         return print_cluster(input);

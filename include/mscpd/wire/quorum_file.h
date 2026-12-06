@@ -8,6 +8,7 @@
 
 /* QUORUM.DAT version 2 uses two consecutive 512-byte logical blocks. */
 #define MSCPD_QUORUM_FILE_SIZE 1024U
+#define MSCPD_QUORUM_RECORD_SIZE 516U /* Owner block and the activity longword. */
 struct mscpd_quorum_record {
     uint16_t flags;
     uint64_t formation_time, last_transition_time, write_time, software_incarnation;

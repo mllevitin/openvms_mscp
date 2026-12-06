@@ -794,11 +794,29 @@ node votes, disk votes, available paths and the expected vote count together.
 A storage daemon can also fail while its host remains a member.
 
 The offline diagnostic `mscpd-wire-decode quorum-file FILE.hex` reads the two
-512-byte blocks of an OpenVMS version 2 quorum file in hexadecimal. It checks
+512-byte blocks of an OpenVMS version 2 quorum file in hexadecimal. It also
+accepts the native 516-byte transfer containing the owner block and the
+four-byte activity counter. An activity-only update transfers four bytes at
+the start of the second block. The decoder checks
 the owner block checksum, signature and format version and displays recorded
 ownership, quorum and activity. A checksum-valid initial template can have
 the ignore flag set and no owner. Record decoding alone cannot establish
 that the disk is currently accessible to the cluster.
+
+To inspect a disk image or raw device directly, use
+`mscpd-wire-decode quorum-disk DEVICE_OR_IMAGE FIRST_LBN`. Supply the decimal
+logical block number for virtual block 1 of `[000000]QUORUM.DAT;1`, obtained
+from the mounted volume's file header on OpenVMS. Verify that virtual block 2
+occupies the next logical block and that the input starts at the same volume
+origin. The command opens the input read-only and reads exactly those two
+512-byte blocks. A valid sample reports the recorded owner and activity at
+the time of that read. Two samples can be compared while a watcher is active.
+
+The allocation extent may be larger than the two blocks used by the protocol.
+During a native OpenVMS watcher test the file occupied three blocks. Its owner
+record retained the vote count from the last owner write while the second
+block's activity counter advanced. Query the Connection Manager for the
+current vote count and watcher status.
 
 Watcher qualification requires a dedicated disk and a verified direct path,
 stable identification of the quorum file's allocated blocks, native acquisition,
