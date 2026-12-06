@@ -63,6 +63,30 @@ struct mscpd_cluster_status {
 enum mscpd_wire_status mscpd_cluster_decode_p27_status(
     struct mscpd_span input, struct mscpd_cluster_status *result);
 
+/* P27 phase one after the loss of an existing member. Its membership
+ * sequence and expected votes have different offsets from a JOIN proposal. */
+struct mscpd_cluster_reconfig {
+    struct mscpd_cluster_header header;
+    uint32_t transaction, figure_of_merit, membership_sequence;
+    uint16_t quorum, expected_votes, quorum_disk_votes, next_csid, next_node;
+    uint8_t flags, rebuild_type, founder[6], member_map[MSCPD_CLUSTER_VECTOR_BYTES];
+    uint64_t formation_time;
+};
+
+struct mscpd_cluster_topology {
+    struct mscpd_cluster_header header;
+    uint32_t transaction;
+    uint8_t reachable[MSCPD_CLUSTER_VECTOR_BYTES];
+};
+
+enum mscpd_wire_status mscpd_cluster_decode_reconfig(
+    struct mscpd_span input, struct mscpd_cluster_reconfig *proposal);
+enum mscpd_wire_status mscpd_cluster_decode_topology(
+    struct mscpd_span input, struct mscpd_cluster_topology *topology);
+enum mscpd_wire_status mscpd_cluster_topology_reply(const struct mscpd_cluster_topology *request,
+    const uint8_t reachable[MSCPD_CLUSTER_VECTOR_BYTES], uint16_t sequence, uint16_t acknowledged,
+    struct mscpd_mut_span output);
+
 struct mscpd_cluster_join {
     struct mscpd_cluster_header header;
     uint32_t transaction;

@@ -148,6 +148,101 @@ enum mscpd_wire_status mscpd_cluster_decode_p27_status(
     return MSCPD_WIRE_OK;
 }
 
+/* A topology request and its response carry the sender's own connectivity.
+ * The coordinator can select a smaller set in its phase-one proposal. */
+static enum mscpd_wire_status reconfig_header(struct mscpd_span input, uint8_t function,
+    uint8_t phase, struct mscpd_cluster_header *header)
+{
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(input, header);
+    if (status != MSCPD_WIRE_OK) {
+        return status;
+    }
+    if (header->facility != 1U || header->function != function || input.size > MSCPD_CLUSTER_P27_MESSAGE_SIZE) {
+        return MSCPD_WIRE_UNSUPPORTED;
+    }
+    if (input.size < MSCPD_CLUSTER_P27_MESSAGE_SIZE) {
+        return MSCPD_WIRE_TRUNCATED;
+    }
+    if (!header->response_id || input.data[16] != phase || input.data[17] != 3U) {
+        return MSCPD_WIRE_INVALID;
+    }
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_cluster_decode_reconfig(
+    struct mscpd_span input, struct mscpd_cluster_reconfig *proposal)
+{
+    struct mscpd_cluster_reconfig p = {0};
+    if (!proposal) {
+        return MSCPD_WIRE_INVALID;
+    }
+    enum mscpd_wire_status status = reconfig_header(input, 8U, 0x40U, &p.header);
+    if (status != MSCPD_WIRE_OK) {
+        return status;
+    }
+    if (p.header.response) {
+        return MSCPD_WIRE_UNSUPPORTED;
+    }
+    (void)mscpd_wire_read_le32(input, 12U, &p.transaction);
+    (void)mscpd_wire_read_le16(input, 20U, &p.next_csid);
+    (void)mscpd_wire_read_le16(input, 22U, &p.quorum);
+    p.rebuild_type = input.data[24];
+    (void)mscpd_wire_read_le16(input, 26U, &p.quorum_disk_votes);
+    (void)mscpd_wire_read_le32(input, 28U, &p.figure_of_merit);
+    (void)mscpd_wire_read_le64(input, 32U, &p.formation_time);
+    p.flags = input.data[48];
+    memcpy(p.founder, input.data + 49U, sizeof(p.founder));
+    memcpy(p.member_map, input.data + 55U, sizeof(p.member_map));
+    (void)mscpd_wire_read_le32(input, 87U, &p.membership_sequence);
+    (void)mscpd_wire_read_le16(input, 91U, &p.expected_votes);
+    (void)mscpd_wire_read_le16(input, 96U, &p.next_node);
+    *proposal = p;
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_cluster_decode_topology(
+    struct mscpd_span input, struct mscpd_cluster_topology *topology)
+{
+    struct mscpd_cluster_topology t = {0};
+    if (!topology) {
+        return MSCPD_WIRE_INVALID;
+    }
+    enum mscpd_wire_status status = reconfig_header(input, 15U, 0x30U, &t.header);
+    if (status != MSCPD_WIRE_OK) {
+        return status;
+    }
+    (void)mscpd_wire_read_le32(input, 12U, &t.transaction);
+    memcpy(t.reachable, input.data + 20U, sizeof(t.reachable));
+    *topology = t;
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_cluster_topology_reply(const struct mscpd_cluster_topology *request,
+    const uint8_t reachable[MSCPD_CLUSTER_VECTOR_BYTES], uint16_t sequence, uint16_t acknowledged,
+    struct mscpd_mut_span output)
+{
+    if (!request || !reachable || !output.data || request->header.facility != 1U
+        || request->header.response || request->header.function != 15U || !request->header.response_id) {
+        return MSCPD_WIRE_INVALID;
+    }
+    if (output.size < MSCPD_CLUSTER_P27_MESSAGE_SIZE) {
+        return MSCPD_WIRE_NO_SPACE;
+    }
+    uint8_t message[MSCPD_CLUSTER_P27_MESSAGE_SIZE] = {0};
+    struct mscpd_mut_span bytes = {message, sizeof(message)};
+    (void)mscpd_wire_write_le16(bytes, 0U, sequence);
+    (void)mscpd_wire_write_le16(bytes, 2U, acknowledged);
+    (void)mscpd_wire_write_le32(bytes, 4U, request->header.response_id);
+    message[8] = 0x81U;
+    message[9] = 15U;
+    (void)mscpd_wire_write_le32(bytes, 12U, request->transaction);
+    message[16] = 0x30U;
+    message[17] = 3U;
+    memcpy(message + 20U, reachable, MSCPD_CLUSTER_VECTOR_BYTES);
+    memcpy(output.data, message, sizeof(message));
+    return MSCPD_WIRE_OK;
+}
+
 enum mscpd_wire_status mscpd_cluster_decode_join(
     struct mscpd_span input, struct mscpd_cluster_join *result)
 {

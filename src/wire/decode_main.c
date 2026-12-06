@@ -302,6 +302,30 @@ static int print_cluster(struct mscpd_span input)
         print_fixed_text(report.software_version, sizeof(report.software_version));
         (void)putchar('\n');
     }
+    if (header.facility == 1U && header.function == 15U) {
+        struct mscpd_cluster_topology topology;
+        status = mscpd_cluster_decode_topology(input, &topology);
+        if (status != MSCPD_WIRE_OK) {
+            (void)fprintf(stderr, "TOPOLOGY: %s\n", mscpd_wire_status_name(status));
+            return 2;
+        }
+        (void)printf("TOPOLOGY transaction=%" PRIu32 " reachable=", topology.transaction);
+        for (size_t i = 0; i < sizeof(topology.reachable); ++i) {
+            (void)printf("%02x", (unsigned int)topology.reachable[i]);
+        }
+        (void)putchar('\n');
+    }
+    if (header.facility == 1U && header.function == 8U && !header.response) {
+        struct mscpd_cluster_reconfig proposal;
+        status = mscpd_cluster_decode_reconfig(input, &proposal);
+        if (status != MSCPD_WIRE_OK) {
+            (void)fprintf(stderr, "RECONFIG: %s\n", mscpd_wire_status_name(status));
+            return 2;
+        }
+        (void)printf("RECONFIG transaction=%" PRIu32 " membership_sequence=%" PRIu32
+            " quorum=%u expected_votes=%u rebuild=%u\n", proposal.transaction, proposal.membership_sequence,
+            (unsigned int)proposal.quorum, (unsigned int)proposal.expected_votes, (unsigned int)proposal.rebuild_type);
+    }
     if (header.facility == 1U && header.function == 9U && !header.response) {
         struct mscpd_cluster_join join;
         status = mscpd_cluster_decode_join(input, &join);

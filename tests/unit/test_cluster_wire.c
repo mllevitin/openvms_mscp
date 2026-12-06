@@ -8,6 +8,46 @@
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; } } while (0)
 
+static int test_reconfiguration(void)
+{
+    uint8_t storage[MSCPD_CLUSTER_P27_MESSAGE_SIZE + 2U] = {0};
+    uint8_t *p = storage + 1U;
+    struct mscpd_span input = {p, MSCPD_CLUSTER_P27_MESSAGE_SIZE};
+    struct mscpd_cluster_reconfig proposal;
+    p[4] = 0x41; p[8] = 1; p[9] = 8; p[12] = 0xab; p[15] = 0xcd;
+    p[16] = 0x40; p[17] = 3; p[22] = 2; p[24] = 3; p[28] = 0x11;
+    p[55] = 5; p[86] = 0x80; p[87] = 0x43; p[90] = 0x65;
+    p[91] = 0x09; p[92] = 0x01; p[96] = 0x24; p[97] = 0x01;
+    for (size_t n = 0; n < input.size; ++n) {
+        CHECK(mscpd_cluster_decode_reconfig((struct mscpd_span){p,n}, &proposal) == MSCPD_WIRE_TRUNCATED);
+    }
+    CHECK(mscpd_cluster_decode_reconfig(input, &proposal) == MSCPD_WIRE_OK);
+    CHECK(proposal.transaction == 0xcd0000ab && proposal.membership_sequence == 0x65000043);
+    CHECK(proposal.expected_votes == 0x109 && proposal.next_node == 0x124 && proposal.quorum == 2);
+    CHECK(proposal.rebuild_type == 3 && proposal.figure_of_merit == 0x11);
+    CHECK(proposal.member_map[0] == 5 && proposal.member_map[31] == 0x80);
+    p[17] = 2;
+    CHECK(mscpd_cluster_decode_reconfig(input, &proposal) == MSCPD_WIRE_INVALID);
+    p[9] = 15; p[16] = 0x30; p[17] = 3; p[20] = 7; p[51] = 0x40;
+    struct mscpd_cluster_topology request, reply;
+    CHECK(mscpd_cluster_decode_topology(input, &request) == MSCPD_WIRE_OK);
+    CHECK(request.reachable[0] == 7 && request.reachable[31] == 0x40);
+    const uint8_t reachable[MSCPD_CLUSTER_VECTOR_BYTES] = {[0] = 3, [31] = 0x40};
+    for (size_t n = 0; n < input.size; ++n) {
+        CHECK(mscpd_cluster_topology_reply(&request, reachable, 9, 8,
+            (struct mscpd_mut_span){p,n}) == MSCPD_WIRE_NO_SPACE);
+    }
+    CHECK(mscpd_cluster_topology_reply(&request, reachable, 9, 8,
+        (struct mscpd_mut_span){p,input.size}) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cluster_decode_topology(input, &reply) == MSCPD_WIRE_OK);
+    CHECK(reply.header.response && reply.header.sequence == 9 && reply.header.acknowledged == 8);
+    CHECK(reply.header.response_id == request.header.response_id && reply.transaction == request.transaction);
+    CHECK(memcmp(reply.reachable, reachable, sizeof(reachable)) == 0 && p[18] == 0 && p[55] == 0);
+    CHECK(mscpd_cluster_topology_reply(&reply, reachable, 9, 8,
+        (struct mscpd_mut_span){p,input.size}) == MSCPD_WIRE_INVALID);
+    return 0;
+}
+
 static int test_p27_status(void)
 {
     uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE + 2U] = {0};
@@ -134,6 +174,7 @@ int main(void)
     CHECK(mscpd_cluster_decode_join((struct mscpd_span){p,114},&j) == MSCPD_WIRE_UNSUPPORTED);
     p[8]=1; p[16]=0x60;
     CHECK(mscpd_cluster_decode_join((struct mscpd_span){p,114},&j) == MSCPD_WIRE_INVALID);
+    CHECK(test_reconfiguration() == 0);
     CHECK(test_p27_status() == 0);
     puts("Cluster connect, status and join tests passed");
     return 0;

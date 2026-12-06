@@ -486,3 +486,20 @@ the local process lock ID. Release EX from standard input. Verify the
 contender acquired EX with the published value and Unix acknowledged the
 dequeue. An elapsed delay on its own does not establish that OpenVMS sent
 a search.
+
+### A proposal to remove a member
+
+On an established cluster connection, the coordinator locks the transaction
+and exchanges TOPOLOGY messages with existing members. Each reports its own
+reachable slots. Two nodes can report different maps while they detect the
+loss of a third node. RECONFIG carries the proposed membership, the quorum,
+the expected votes and the rebuild type. Its membership sequence and
+expected votes occupy different offsets from those in JOIN. A proposal
+alone leaves the previous membership in effect.
+
+The offline decoder accepts a P27 TOPOLOGY request or reply and a phase-one
+RECONFIG request. In a capture between OpenVMS VAX and Alpha after a third
+member left, the coordinator proposed the two surviving members and a
+directory rebuild. The topology reply encoder reproduced the captured
+response fields on Linux x86-64 and NetBSD amd64. In a separate live run, the
+Unix client still exited when the connection to its OpenVMS master closed.
