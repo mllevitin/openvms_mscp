@@ -307,11 +307,16 @@ join probe unsuccessfully even if both SCS connections close normally.
 
 The active client accepts `--cluster-join --cluster-wait-ex NAME` for a
 system-wide root resource (group zero, user access mode). NAME is case
-sensitive and occupies 1 to 31 bytes. In this version the OpenVMS master
-must already have registered the resource with the Unix node's directory
-during the join. A missing registration ends the probe unsuccessfully.
+sensitive and occupies 1 to 31 bytes. The resource must already have an OpenVMS master.
+The client routes the request by the resource hash and the committed
+directory weights. A local registration identifies the master directly.
+A remote directory either handles the request or returns RESEND with the
+master's CSID. Each hop gets a new request ID and preserves the process
+lock ID. If the directory assigns an unmastered resource to Unix, the
+probe returns the entry with RMVDIR, waits for acknowledgement, and exits
+unsuccessfully. It also ends unsuccessfully on a retry or a routing loop.
 
-After the twelfth recovery barrier the Unix process asks the registered
+After the twelfth recovery barrier the Unix process asks the resource
 master for EX and the 16-byte lock value. A queued response keeps the
 process waiting. An immediate grant or a matching asynchronous GRANTED
 allows it to use the value. The diagnostic prints valid values in hexadecimal.
@@ -328,10 +333,12 @@ result. Use the configured duration to allow for both admission and waiting.
 All four combinations of Linux or NetBSD with a VAX or Alpha master
 queued behind an OpenVMS PR lock, received EX with the published value,
 and released it. In a three-node test an OpenVMS contender received
-SS$_NOTQUEUED while Linux held EX, then acquired EX and read the original
-value after normal release. When the Linux VM stopped with EX held, the
-surviving OpenVMS nodes granted the waiting conversion with SS$_VALNOTVALID.
-The contender published a replacement value and read it back.
+`SS$_NOTQUEUED` while either Unix platform held EX. After a normal release
+the contender acquired EX and read the original value. Two loss tests stopped the Linux VM
+and disconnected the NetBSD guest's cluster interface respectively. In both
+cases the surviving OpenVMS nodes granted the waiting conversion with
+`SS$_VALNOTVALID`. The contender published a replacement value and read all
+16 bytes back. The NetBSD process reported failure after link loss.
 
 This probe supports one process-owned root lock per admission. Locally
 mastered resources, general application lock conversions, and recovery

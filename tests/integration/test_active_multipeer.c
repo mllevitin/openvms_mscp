@@ -3246,6 +3246,25 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
     CHECK(options.cluster_probe == mode);
 #endif
     CHECK(!parse_options(count, args, &options));
+#if defined(__x86_64__) && (defined(__linux__) || defined(__NetBSD__))
+    if (scenario == PROBE_PREPARE) {
+        char *extra[sizeof(args) / sizeof(args[0]) + 1U];
+        memcpy(extra, args, sizeof(args));
+        extra[count - 2] = "--cluster-wait-ex";
+        extra[count - 1] = "example";
+        CHECK(!parse_options(count, extra, &options)); /* Requires committed recovery. */
+        extra[count - 3] = "--cluster-join";
+        extra[count] = "--release-on-input";
+        CHECK(parse_options(count + 1, extra, &options) && options.release_on_input
+            && strcmp(options.lock_name, "example") == 0);
+        extra[count - 1] = "";
+        CHECK(!parse_options(count + 1, extra, &options));
+        extra[count - 1] = "0123456789abcdef0123456789abcdef";
+        CHECK(!parse_options(count, extra, &options));
+        extra[count - 2] = "--release-on-input";
+        CHECK(!parse_options(count - 1, extra, &options));
+    }
+#endif
     args[count - 5] = "--controller-profile";
     args[count - 4] = "cmdnas-hsc";
     CHECK(!parse_options(count - 2, args, &options));
@@ -3458,6 +3477,24 @@ static void test_remote_process_lock(void)
     CHECK(process_lock_message(master, in, &h));
     CHECK(runtime.lock_phase == LOCK_HELD && runtime.process_lock.value_invalid);
     CHECK(runtime.process_lock.granted_mode == 5U && runtime.process_lock.granted_end == UINT32_MAX);
+
+    /* A directory may decline or redirect a request, including after the
+     * resource changed master. Neither outcome grants this process a lock. */
+    runtime.lock_phase = LOCK_REQUESTED;
+    b[34] = MSCPD_ROUTE_DO_LOCAL;
+    CHECK(!process_lock_message(master, in, &h)); /* No matching directory CSID. */
+    b[34] = MSCPD_ROUTE_RETRY;
+    ++b[14];
+    CHECK(!process_lock_message(master, in, &h));
+    --b[14];
+    CHECK(process_lock_message(master, in, &h) && runtime.lock_phase == LOCK_UNAVAILABLE);
+    CHECK(runtime.admission_released);
+    runtime.lock_phase = LOCK_REQUESTED;
+    runtime.admission_released = false;
+    b[34] = MSCPD_ROUTE_RESEND;
+    b[28] = 61U; /* Unknown CSID in this committed view. */
+    CHECK(process_lock_message(master, in, &h) && runtime.lock_phase == LOCK_UNAVAILABLE);
+
 }
 
 static void test_advertised_identity(void)

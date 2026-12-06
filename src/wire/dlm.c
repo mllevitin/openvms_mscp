@@ -324,6 +324,34 @@ enum mscpd_wire_status mscpd_dlm_decode_enter_dir(struct mscpd_span input, struc
     return decode_directory_record(input, MSCPD_DLM_ENTER_DIR, entry);
 }
 
+enum mscpd_wire_status mscpd_dlm_encode_remove_dir(uint16_t sequence, uint16_t acknowledged,
+    uint16_t rebuild_sequence, uint16_t directory_sequence, uint16_t group, uint8_t access_mode,
+    struct mscpd_span name, struct mscpd_mut_span output)
+{
+    uint32_t hash;
+    if (sequence == 0U || (output.data == NULL && output.size != 0U)
+        || mscpd_dlm_root_hash(group, access_mode, name, &hash) != MSCPD_WIRE_OK) {
+        return MSCPD_WIRE_INVALID;
+    }
+    if (output.size < MSCPD_DLM_P27_SIZE) {
+        return MSCPD_WIRE_NO_SPACE;
+    }
+    memmove(output.data + 48U, name.data, name.size);
+    memset(output.data, 0, 48U);
+    memset(output.data + 48U + name.size, 0, MSCPD_DLM_P27_SIZE - 48U - name.size);
+    (void)mscpd_wire_write_le16(output, 0U, sequence);
+    (void)mscpd_wire_write_le16(output, 2U, acknowledged);
+    output.data[8] = MSCPD_CLUSTER_LOCK_MANAGER;
+    output.data[9] = MSCPD_DLM_REMOVE_DIR;
+    (void)mscpd_wire_write_le16(output, 12U, rebuild_sequence);
+    (void)mscpd_wire_write_le16(output, 14U, directory_sequence);
+    (void)mscpd_wire_write_le16(output, 44U, group);
+    output.data[46] = access_mode;
+    output.data[47] = (uint8_t)name.size;
+    (void)mscpd_wire_write_le32(output, 128U, hash);
+    return MSCPD_WIRE_OK;
+}
+
 enum mscpd_wire_status mscpd_dlm_decode_remove_dir(struct mscpd_span input, mscpd_dlm_directory_record *record)
 {
     return decode_directory_record(input, MSCPD_DLM_REMOVE_DIR, record);

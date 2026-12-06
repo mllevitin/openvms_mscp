@@ -36,6 +36,8 @@ void mscpd_directory_store_destroy(struct mscpd_directory_store *store);
  * destination is a routing error and leaves the store unchanged. */
 bool mscpd_directory_enter(struct mscpd_directory_store *store, uint32_t sender,
     const struct mscpd_dlm_enter_dir *entry, enum mscpd_dlm_dir_result *result);
+/* Resolve the directory node in this committed recovery. */
+uint32_t mscpd_directory_owner(const struct mscpd_directory_store *store, uint32_t root_hash);
 uint32_t mscpd_directory_master(const struct mscpd_directory_store *store, uint16_t group,
     uint8_t access_mode, struct mscpd_span name);
 

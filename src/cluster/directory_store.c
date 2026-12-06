@@ -86,6 +86,11 @@ static bool matches(const struct directory_entry *e, uint16_t group, uint8_t acc
         && memcmp(e->name, name.data, name.size) == 0;
 }
 
+uint32_t mscpd_directory_owner(const struct mscpd_directory_store *store, uint32_t root_hash)
+{
+    return store == NULL ? 0U : mscpd_directory_lookup(&store->directory, (uint16_t)(root_hash >> 16U));
+}
+
 uint32_t mscpd_directory_master(const struct mscpd_directory_store *store, uint16_t group,
     uint8_t access_mode, struct mscpd_span name)
 {
@@ -141,7 +146,7 @@ bool mscpd_directory_enter(struct mscpd_directory_store *store, uint32_t sender,
     if (entry->directory_sequence != store->directory_sequence) {
         return true;
     }
-    if (mscpd_directory_lookup(&store->directory, (uint16_t)(entry->hash >> 16U)) != store->local) {
+    if (mscpd_directory_owner(store, entry->hash) != store->local) {
         return false;
     }
     if (mscpd_directory_master(store, entry->group, entry->access_mode, entry->name) == 0U
@@ -161,7 +166,7 @@ bool mscpd_directory_route_root(struct mscpd_directory_store *store, uint32_t se
     if (request->directory_sequence != store->directory_sequence) {
         return true;
     }
-    uint32_t owner = mscpd_directory_lookup(&store->directory, (uint16_t)(request->hash >> 16U));
+    uint32_t owner = mscpd_directory_owner(store, request->hash);
     if (owner == store->local) {
         owner = mscpd_directory_master(store, request->group, request->access_mode, request->name);
         if (owner == 0U) {
@@ -189,7 +194,7 @@ enum mscpd_directory_removal mscpd_directory_remove(struct mscpd_directory_store
     if (request->directory_sequence != store->directory_sequence) {
         return MSCPD_DIRECTORY_STALE;
     }
-    if (mscpd_directory_lookup(&store->directory, (uint16_t)(request->hash >> 16U)) != store->local) {
+    if (mscpd_directory_owner(store, request->hash) != store->local) {
         return MSCPD_DIRECTORY_INCONSISTENT;
     }
     size_t slot = bucket(store, request->group, request->access_mode, request->name);

@@ -8,6 +8,32 @@
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; } } while (0)
 
+static int test_return_directory_entry(void)
+{
+    uint8_t bytes[MSCPD_DLM_P27_SIZE + 2U];
+    uint8_t *b = bytes + 1U;
+    struct mscpd_span name = {b + 2U, 3U};
+    memset(bytes, 0xa3, sizeof(bytes));
+    b[2] = 0U; b[3] = 0x82; b[4] = 0x35;
+    uint32_t hash;
+    CHECK(mscpd_dlm_root_hash(0x1234U, 3U, name, &hash) == MSCPD_WIRE_OK);
+    for (size_t n = 0; n < MSCPD_DLM_P27_SIZE; ++n) {
+        CHECK(mscpd_dlm_encode_remove_dir(1, 0, 1, 2, 0x1234, 3, name, (struct mscpd_mut_span){b,n})
+            == MSCPD_WIRE_NO_SPACE);
+        CHECK(b[3] == 0x82);
+    }
+    CHECK(mscpd_dlm_encode_remove_dir(7, 5, 31, 19, 0x1234, 3, name,
+        (struct mscpd_mut_span){b, MSCPD_DLM_P27_SIZE}) == MSCPD_WIRE_OK);
+    mscpd_dlm_directory_record key;
+    CHECK(mscpd_dlm_decode_remove_dir((struct mscpd_span){b, MSCPD_DLM_P27_SIZE}, &key) == MSCPD_WIRE_OK);
+    CHECK(key.header.sequence == 7 && key.header.acknowledged == 5 && key.header.response_id == 0);
+    CHECK(key.rebuild_sequence == 31 && key.directory_sequence == 19 && key.group == 0x1234);
+    CHECK(key.access_mode == 3 && key.hash == hash && key.name.size == 3);
+    CHECK(key.name.data[0] == 0 && key.name.data[1] == 0x82 && key.name.data[2] == 0x35);
+    CHECK(bytes[0] == 0xa3 && bytes[sizeof(bytes)-1U] == 0xa3);
+    return 0;
+}
+
 static int test_process_lock(void)
 {
     uint8_t storage[MSCPD_DLM_P27_SIZE + 2U];
@@ -293,6 +319,7 @@ int main(void)
     CHECK(test_root_request() == 0);
     CHECK(test_grant() == 0);
     CHECK(test_process_lock() == 0);
+    CHECK(test_return_directory_entry() == 0);
     CHECK(test_enter_dir() == 0);
     CHECK(test_directory_routing() == 0);
     puts("DLM wire tests passed");
