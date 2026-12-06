@@ -240,6 +240,36 @@ enum mscpd_wire_status mscpd_dlm_encode_blocking(uint16_t sequence, uint16_t ack
     return MSCPD_WIRE_OK;
 }
 
+enum mscpd_wire_status mscpd_dlm_decode_search(struct mscpd_span input, struct mscpd_dlm_search *search)
+{
+    struct mscpd_cluster_header header;
+    struct mscpd_dlm_search decoded;
+    if (search == NULL) {
+        return MSCPD_WIRE_INVALID;
+    }
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(input, &header);
+    if (status != MSCPD_WIRE_OK) {
+        return status;
+    }
+    if (header.facility != MSCPD_CLUSTER_LOCK_MANAGER || header.function != MSCPD_DLM_SEARCH_DEADLOCK
+        || header.response || input.size > MSCPD_DLM_P27_SIZE) {
+        return MSCPD_WIRE_UNSUPPORTED;
+    }
+    if (input.size < MSCPD_DLM_P27_SIZE) {
+        return MSCPD_WIRE_TRUNCATED;
+    }
+    (void)mscpd_wire_read_le16(input, 12U, &decoded.rebuild_sequence);
+    (void)mscpd_wire_read_le16(input, 14U, &decoded.directory_sequence);
+    (void)mscpd_wire_read_le32(input, 24U, &decoded.origin_lock);
+    (void)mscpd_wire_read_le32(input, 28U, &decoded.origin_csid);
+    (void)mscpd_wire_read_le32(input, 52U, &decoded.next_lock);
+    if (header.response_id != 0U || !decoded.origin_csid || !decoded.origin_lock || !decoded.next_lock) {
+        return MSCPD_WIRE_INVALID;
+    }
+    *search = decoded;
+    return MSCPD_WIRE_OK;
+}
+
 static enum mscpd_wire_status directory_header(struct mscpd_span input, uint8_t function, bool response,
     struct mscpd_cluster_header *header)
 {

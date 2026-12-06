@@ -27,8 +27,17 @@ enum mscpd_dlm_function {
     MSCPD_DLM_BLOCKING = 5,
     MSCPD_DLM_CONVERT = 6,
     MSCPD_DLM_CONVERT_REQUEST = 7,
+    MSCPD_DLM_SEARCH_DEADLOCK = 10,
     MSCPD_DLM_ENTER_DIR = 13
 };
+
+/* A one-way search follows a dependency to a lock on the receiving member. */
+struct mscpd_dlm_search {
+    uint16_t rebuild_sequence, directory_sequence;
+    uint32_t origin_csid, origin_lock, next_lock;
+};
+
+enum mscpd_wire_status mscpd_dlm_decode_search(struct mscpd_span input, struct mscpd_dlm_search *search);
 
 struct mscpd_dlm_new_lock {
     uint32_t process_id;

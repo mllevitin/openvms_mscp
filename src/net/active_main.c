@@ -4513,6 +4513,25 @@ static bool process_lock_message(struct active_peer *peer, struct mscpd_span inp
     if (runtime->lock_master != peer || !peer->cluster_link.connected) {
         return false;
     }
+    if (header->function == MSCPD_DLM_SEARCH_DEADLOCK) {
+        struct mscpd_dlm_search search;
+        if (mscpd_dlm_decode_search(input, &search) != MSCPD_WIRE_OK
+            || runtime->options.master_ex || !member_csid(peer)
+            || search.rebuild_sequence != join->rebuild_sequence || search.directory_sequence != join->directory_sequence) {
+            return false;
+        }
+        size_t origin = search.origin_csid & UINT16_MAX;
+        if (origin >= MSCPD_CLUSTER_SLOTS || join->members[origin].csid != search.origin_csid) {
+            return false;
+        }
+        /* This process owns only one lock. Walking its other waiting locks
+         * yields an empty set. A search racing dequeue also ends here. */
+        if (search.next_lock == lock->process_lock) {
+            (void)printf("layer=dlm action=search_end process_lock=%08" PRIx32 " origin=%08" PRIx32 "\n",
+                search.next_lock, search.origin_csid);
+        }
+        return true;
+    }
     if (header->response) {
         struct mscpd_dlm_lock_reply reply;
         if (runtime->lock_phase != LOCK_REQUESTED || header->response_id != runtime->lock_response_id
@@ -4724,7 +4743,8 @@ static bool receive_candidate_message(struct active_peer *peer, struct mscpd_spa
         && mscpd_cm_ack_covers(previous_ack, header.acknowledged, runtime->release_sequence);
     bool ok;
     if (runtime->options.lock_name != NULL && header.facility == MSCPD_CLUSTER_LOCK_MANAGER
-        && (header.response || header.function == MSCPD_DLM_GRANTED)) {
+        && (header.response || header.function == MSCPD_DLM_GRANTED
+            || (!runtime->options.master_ex && header.function == MSCPD_DLM_SEARCH_DEADLOCK))) {
         ok = process_lock_message(peer, input, &header);
     } else if (runtime->options.cluster_probe == CLUSTER_JOIN && header.facility == MSCPD_CLUSTER_LOCK_MANAGER) {
         ok = directory_message(peer, input, &header);

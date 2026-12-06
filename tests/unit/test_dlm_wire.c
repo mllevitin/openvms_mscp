@@ -8,6 +8,32 @@
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; } } while (0)
 
+static int test_deadlock_search(void)
+{
+    uint8_t storage[MSCPD_DLM_P27_SIZE + 2U] = {0};
+    uint8_t *p = storage + 1U;
+    struct mscpd_span input = {p, MSCPD_DLM_P27_SIZE};
+    p[8] = 2; p[9] = 10;
+    p[12] = 1; p[13] = 2; p[14] = 3; p[15] = 4;
+    p[24] = 5; p[27] = 6; p[28] = 7; p[31] = 8; p[52] = 9; p[55] = 10;
+    struct mscpd_dlm_search search = {0};
+    for (size_t size = 0U; size < input.size; ++size) {
+        CHECK(mscpd_dlm_decode_search((struct mscpd_span){p, size}, &search) == MSCPD_WIRE_TRUNCATED);
+    }
+    CHECK(mscpd_dlm_decode_search(input, &search) == MSCPD_WIRE_OK);
+    CHECK(search.rebuild_sequence == 0x0201 && search.directory_sequence == 0x0403);
+    CHECK(search.origin_lock == 0x06000005 && search.origin_csid == 0x08000007 && search.next_lock == 0x0a000009);
+    CHECK(mscpd_dlm_decode_search((struct mscpd_span){p, input.size + 1U}, &search) == MSCPD_WIRE_UNSUPPORTED);
+    p[8] |= 0x80;
+    CHECK(mscpd_dlm_decode_search(input, &search) == MSCPD_WIRE_UNSUPPORTED);
+    p[8] = 2; p[4] = 1;
+    CHECK(mscpd_dlm_decode_search(input, &search) == MSCPD_WIRE_INVALID);
+    p[4] = 0; p[52] = 0; p[55] = 0;
+    CHECK(mscpd_dlm_decode_search(input, &search) == MSCPD_WIRE_INVALID);
+    CHECK(search.next_lock == 0x0a000009);
+    return 0;
+}
+
 static int test_return_directory_entry(void)
 {
     uint8_t bytes[MSCPD_DLM_P27_SIZE + 2U];
@@ -316,6 +342,7 @@ int main(void)
     CHECK(lock.name.size == 31);
     input.data = NULL;
     CHECK(mscpd_dlm_decode_new_lock(input, &lock) == MSCPD_WIRE_INVALID);
+    CHECK(test_deadlock_search() == 0);
     CHECK(test_root_request() == 0);
     CHECK(test_grant() == 0);
     CHECK(test_process_lock() == 0);

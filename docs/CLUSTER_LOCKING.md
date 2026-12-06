@@ -468,3 +468,21 @@ The Unix master handles one system root tree per admission in a committed
 membership view. Recovery of live Unix process and master copies across
 membership changes and general-purpose application access remain separate
 from these application-level checks on OpenVMS.
+
+### A long wait on a remote process lock
+
+OpenVMS can start a distributed deadlock search while a conflicting request
+remains queued. When the master sends SRCHDLCK to the Unix process holding
+EX, the search identifies the process lock by its local lock ID. The
+single-lock client has no other waiting locks, so this branch of the search
+ends there. EX stays held until its owner releases it. A cycle involving
+multiple locks owned by one Unix process needs a wait-for graph.
+
+To exercise this path, seed a resource on one OpenVMS member and acquire EX
+from Unix with `--cluster-wait-ex NAME --release-on-input`. On the other
+OpenVMS member start `DLM_PAIR contender NAME` and wait for its `QUEUED`
+line. Leave the Unix owner running until it prints `action=search_end` with
+the local process lock ID. Release EX from standard input. Verify the
+contender acquired EX with the published value and Unix acknowledged the
+dequeue. An elapsed delay on its own does not establish that OpenVMS sent
+a search.
