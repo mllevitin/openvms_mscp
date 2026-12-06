@@ -82,6 +82,7 @@ mscpd_set_sanitizers(mscpd_config)
 add_library(mscpd_wire STATIC
   src/wire/base.c
   src/wire/cluster.c
+  src/wire/quorum_file.c
   src/wire/dlm.c
   src/wire/mscp.c
   src/wire/nisca.c

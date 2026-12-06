@@ -783,3 +783,27 @@ CSID before changing that copy. A grant arriving after removal of its process
 copy is consumed without waking another waiter. The command-line lock client
 currently holds one root. The in-process tests register multiple outstanding
 copies and give two masters the same numeric master LKID.
+
+### Unix as a quorum disk watcher
+
+The target includes Linux x86-64 and NetBSD amd64 as quorum disk watchers.
+A watcher's disk votes and a node's own votes have separate sources. A member
+can have zero node votes and still verify the disk. For an installation that
+requires the loss of the storage node to suspend cluster operations, choose
+node votes, disk votes, available paths and the expected vote count together.
+A storage daemon can also fail while its host remains a member.
+
+The offline diagnostic `mscpd-wire-decode quorum-file FILE.hex` reads the two
+512-byte blocks of an OpenVMS version 2 quorum file in hexadecimal. It checks
+the owner block checksum, signature and format version and displays recorded
+ownership, quorum and activity. A checksum-valid initial template can have
+the ignore flag set and no owner. Record decoding alone cannot establish
+that the disk is currently accessible to the cluster.
+
+Watcher qualification requires a dedicated disk and a verified direct path,
+stable identification of the quorum file's allocated blocks, native acquisition,
+activity updates, withdrawal after I/O failure and reacquisition. Check the
+reported watcher and disk vote from both OpenVMS clients. Exercise loss of a
+member, a disk path and the storage service separately, including recovery
+with a surviving direct watcher. The current Unix member profile contributes
+zero node votes and has no active quorum-file I/O.

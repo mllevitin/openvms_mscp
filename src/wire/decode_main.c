@@ -3,6 +3,7 @@
  */
 
 #include "mscpd/wire/cluster.h"
+#include "mscpd/wire/quorum_file.h"
 #include "mscpd/wire/mscp.h"
 #include "mscpd/wire/nisca.h"
 #include "mscpd/wire/scs.h"
@@ -438,7 +439,7 @@ int main(int argc, char **argv)
     struct mscpd_span input;
 
     if (argc != 3) {
-        (void)fprintf(stderr, "usage: %s frame|mscp|block-lp|ppd|cluster FILE.hex\n", argv[0]);
+        (void)fprintf(stderr, "usage: %s frame|mscp|block-lp|ppd|cluster|quorum-file FILE.hex\n", argv[0]);
         return 64;
     }
     if (!load_hex(argv[2], bytes, sizeof(bytes), &length)) {
@@ -455,6 +456,19 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "block-lp") == 0) {
         return print_block_lp(input);
+    }
+    if (strcmp(argv[1], "quorum-file") == 0) {
+        struct mscpd_quorum_record record;
+        enum mscpd_wire_status status = mscpd_quorum_decode_record(input, &record);
+        if (status != MSCPD_WIRE_OK) {
+            (void)fprintf(stderr, "quorum file: %s\n", mscpd_wire_status_name(status));
+            return 2;
+        }
+        (void)printf("quorum-file version=2 owner=%08" PRIx32 " formation=%016" PRIx64
+            " ignore_owner=%u recorded_quorum=%u recorded_votes=%u activity=%" PRIu32 "\n",
+            record.owner_csid, record.formation_time, record.ignore_owner ? 1U : 0U,
+            (unsigned int)record.quorum, (unsigned int)record.votes, record.activity);
+        return 0;
     }
     if (strcmp(argv[1], "cluster") == 0) {
         return print_cluster(input);

@@ -2,6 +2,7 @@
  * Created by mlevitin & Codex.
  */
 #include "mscpd/wire/cluster.h"
+#include "mscpd/wire/quorum_file.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -133,8 +134,55 @@ static int test_csp(void)
     return 0;
 }
 
+static int test_quorum_file(void)
+{
+    uint8_t bytes[MSCPD_QUORUM_FILE_SIZE + 1U] = {0};
+    uint8_t *p = bytes + 1U;
+    const struct mscpd_span input = {p, MSCPD_QUORUM_FILE_SIZE};
+    struct mscpd_quorum_record record = {.activity = 73U};
+    memcpy(p, "QUORUM  FILE", 12U);
+    p[12] = 2U;
+    p[68] = 0x40; p[69] = 0x51; p[70] = 0x23; p[71] = 0x37;
+    p[72] = 1U;
+    for (size_t n = 0; n < input.size; ++n)
+        CHECK(mscpd_quorum_decode_record((struct mscpd_span){p,n}, &record) == MSCPD_WIRE_TRUNCATED);
+    CHECK(record.activity == 73U);
+    CHECK(mscpd_quorum_decode_record(input, &record) == MSCPD_WIRE_OK);
+    CHECK(record.ignore_owner && !record.activity && !record.owner_csid);
+    /* Change paired bytes in different longwords to preserve an independently
+     * specified checksum; use distinct bytes at both ends of each time. */
+    p[72] = 0;
+    for (size_t i = 16U; i < 68U; ++i) {
+        p[i] = (uint8_t)i;
+        p[68U + i % 4U] ^= (uint8_t)i;
+    }
+    p[14] = 1U; p[70] ^= 1U;
+    p[512] = 0xef; p[515] = 0xa2;
+    CHECK(mscpd_quorum_decode_record(input, &record) == MSCPD_WIRE_OK);
+    CHECK(!record.ignore_owner && record.flags == 1U && record.activity == UINT32_C(0xa20000ef));
+    CHECK(record.formation_time == UINT64_C(0x1716151413121110) &&
+        record.last_transition_time == UINT64_C(0x1f1e1d1c1b1a1918));
+    CHECK(record.write_time == UINT64_C(0x2726252423222120) &&
+        record.software_incarnation == UINT64_C(0x2f2e2d2c2b2a2928));
+    CHECK(record.owner_csid == UINT32_C(0x33323130) && record.quorum == 0x3534U && record.votes == 0x3736U);
+    CHECK(!memcmp(record.owner_system_id, p + 56U, 6U) && !memcmp(record.founder_system_id, p + 62U, 6U));
+    for (size_t i = 0; i < 72U; ++i) {
+        p[i] ^= 1U;
+        CHECK(mscpd_quorum_decode_record(input, &record) == MSCPD_WIRE_INVALID);
+        p[i] ^= 1U;
+    }
+    p[0] ^= 1U; p[68] ^= 1U;
+    CHECK(mscpd_quorum_decode_record(input, &record) == MSCPD_WIRE_INVALID);
+    p[0] ^= 1U; p[68] ^= 1U;
+    p[12] = 3U; p[68] ^= 1U;
+    CHECK(mscpd_quorum_decode_record(input, &record) == MSCPD_WIRE_UNSUPPORTED);
+    CHECK(record.activity == UINT32_C(0xa20000ef));
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_quorum_file() == 0);
     CHECK(test_csp() == 0);
     uint8_t bytes[116] = {0};
     uint8_t *p = bytes + 1U;
