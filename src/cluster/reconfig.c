@@ -272,6 +272,7 @@ enum mscpd_wire_status mscpd_reconfig_finish(struct mscpd_reconfig *change, stru
         }
         view->coordinator = view->members[sender & UINT16_MAX].identity;
         view->transaction = transaction;
+        view->next_csid = p->next_csid;
         view->timestamp = change->timestamp;
         view->quorum = p->quorum;
         view->disk_votes = (p->flags & MSCPD_CM_PROPOSE_DISK_VOTE) ? p->quorum_disk_votes : 0U;
@@ -279,7 +280,10 @@ enum mscpd_wire_status mscpd_reconfig_finish(struct mscpd_reconfig *change, stru
         view->rebuild_type = p->rebuild_type;
         view->membership_sequence = p->membership_sequence + UINT32_C(1);
         for (size_t slot = 0U; slot < MSCPD_CLUSTER_SLOTS; ++slot) {
-            if (!mapped(p->member_map, slot)) {
+            if (view->members[slot].csid && !mapped(p->member_map, slot)) {
+                /* A future holder must advance the departing incarnation's sequence. */
+                view->previous_sequence[slot] = (uint16_t)(view->members[slot].csid >> 16U);
+                view->vector_received[slot / 8U] |= (uint8_t)(1U << (slot % 8U));
                 view->members[slot] = (struct mscpd_cluster_member){0};
             }
         }

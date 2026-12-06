@@ -487,6 +487,8 @@ static int test_reconfig(uint8_t rebuild, bool abort)
         .rebuild_sequence = UINT16_MAX, .directory_sequence = 8, .partial_sequence = UINT16_MAX,
         .local = {.system_id = {1}, .incarnation = 1}, .proposal = {.formation_time = 23}
     };
+    view.next_csid = 16U;
+    view.next_node = 0xff10U;
     view.members[3] = (struct mscpd_cluster_member){.csid = local, .identity = view.local};
     view.members[1] = (struct mscpd_cluster_member){.csid = remote, .identity = {{2},2}};
     view.members[2] = (struct mscpd_cluster_member){.csid = 0x80002, .identity = {{3},3}};
@@ -508,6 +510,7 @@ static int test_reconfig(uint8_t rebuild, bool abort)
     CHECK(change.phase == MSCPD_RECONFIG_LOCKED);
     CHECK(mscpd_reconfig_topology(&change, remote, reachable, input, 3, 2, output) == MSCPD_WIRE_OK);
     CHECK(reply[20] == 10 && change.remote_map[0] == 14);
+    msg[20] = 2; msg[96] = 9; /* A reconfiguration advances only the slot cursor. */
     msg[9] = 8; msg[16] = 0x40; msg[22] = 2; msg[24] = rebuild; msg[32] = 23; msg[87] = 3;
     struct mscpd_reconfig_node nodes[MSCPD_CLUSTER_SLOTS] = {0};
     nodes[3] = (struct mscpd_reconfig_node){.csid = local, .votes = 1, .reachable = {10}};
@@ -537,11 +540,18 @@ static int test_reconfig(uint8_t rebuild, bool abort)
     }
     CHECK(mscpd_reconfig_finish(&change, &view, remote, reachable, input) == MSCPD_WIRE_OK);
     CHECK(change.phase == MSCPD_RECONFIG_IDLE);
+    CHECK(view.next_node == 0xff10U);
     if (abort) {
+        CHECK(view.next_csid == 16U && view.previous_sequence[2] == 0U && !(view.vector_received[0] & 4U));
         CHECK(view.transaction == 7 && view.members[2].csid == 0x80002 && view.released_step == 12);
     } else {
         CHECK(view.transaction == 0 && view.coordinator.incarnation == 2 && view.membership_sequence == 4);
         CHECK(view.quorum == 2 && view.rebuild_type == rebuild && view.members[2].csid == 0);
+        uint32_t csid;
+        uint16_t node;
+        CHECK(view.next_csid == 2U && view.previous_sequence[2] == 8U && (view.vector_received[0] & 4U));
+        CHECK(mscpd_join_assign_ids(&view, &csid, &node) == MSCPD_WIRE_OK);
+        CHECK(csid == 0x90002U && node == 0xff10U);
         CHECK(view.released_step == 0 && view.members[3].csid == local && view.members[1].csid == remote);
         CHECK(view.rebuild_sequence == (rebuild == 4 ? 0 : UINT16_MAX));
         CHECK(view.directory_sequence == (rebuild == 4 ? 0 : (rebuild == 3 ? 9 : 8)));
@@ -633,6 +643,7 @@ static int test_add_member(void)
     memset(bytes + 20U, 0, sizeof(bytes)-20U);
     bytes[9] = 9U; bytes[16] = 0x40U; bytes[24] = 3U;
     bytes[55] = 0x10U; bytes[56] = 0x12U;
+    bytes[20] = 13U; bytes[104] = 0xa1U; bytes[105] = 0xf3U;
     bytes[98] = 2U; bytes[100] = 5U; bytes[102] = 7U;
     for (size_t i = 98U; i <= 102U; i += 2U) {
         ++bytes[i];
@@ -656,6 +667,7 @@ static int test_add_member(void)
     CHECK(view.transaction == 42U && view.released_step == 0U && view.barrier == MSCPD_JOIN_LOCAL_WORK);
     CHECK(view.members[12].csid == 0x2000cU && view.members[9].csid == sender && view.members[4].csid == 0x10004U);
     CHECK(view.rebuild_sequence == 2U && view.directory_sequence == 6U && view.partial_sequence == 8U);
+    CHECK(view.next_csid == 13U && view.next_node == 0xf3a1U);
     CHECK(view.proposal.formation_time == 123U && view.proposal.founder[0] == 9U);
     CHECK(!change.coordinator && change.staged.phase == MSCPD_JOIN_IDLE);
     CHECK(mscpd_addition_commit(&change, &view, sender, input) == MSCPD_WIRE_INVALID);
@@ -868,6 +880,32 @@ static int test_disk_owner(void)
     return 0;
 }
 
+static int test_csid_allocation(void)
+{
+    struct mscpd_join view = {.phase = MSCPD_JOIN_REBUILD, .next_node = UINT16_MAX};
+    uint32_t csid = 17U;
+    uint16_t node = 8U;
+    CHECK(mscpd_join_assign_ids(&view, &csid, &node) == MSCPD_WIRE_INVALID);
+    CHECK(csid == 17U && node == 8U);
+    memset(view.vector_received, 0xff, sizeof(view.vector_received));
+    view.previous_sequence[1] = UINT16_MAX;
+    CHECK(mscpd_join_assign_ids(&view, &csid, &node) == MSCPD_WIRE_OK);
+    CHECK(csid == 1U && node == UINT16_MAX && view.next_csid == 0U);
+    view.next_csid = 255U;
+    view.previous_sequence[255] = 0x813fU;
+    CHECK(mscpd_join_assign_ids(&view, &csid, &node) == MSCPD_WIRE_OK);
+    CHECK(csid == UINT32_C(0x814000ff) && view.next_csid == 255U);
+    view.members[255].csid = csid;
+    view.members[1].csid = 1U;
+    CHECK(mscpd_join_assign_ids(&view, &csid, &node) == MSCPD_WIRE_OK && csid == 0x10002U);
+    view.next_csid = 256U;
+    CHECK(mscpd_join_assign_ids(&view, &csid, &node) == MSCPD_WIRE_OK && csid == 0x10002U);
+    for (uint32_t slot = 1U; slot < MSCPD_CLUSTER_SLOTS; ++slot) view.members[slot].csid = slot;
+    CHECK(mscpd_join_assign_ids(&view, &csid, &node) == MSCPD_WIRE_NO_SPACE);
+    CHECK(csid == 0x10002U && node == UINT16_MAX && view.next_csid == 256U);
+    return 0;
+}
+
 static int test_transition_reservation(void)
 {
     uint8_t request[MSCPD_CLUSTER_P27_MESSAGE_SIZE] = {0}, bytes[sizeof(request)];
@@ -903,6 +941,7 @@ static int test_transition_reservation(void)
 
 int main(void)
 {
+    CHECK(test_csid_allocation() == 0);
     CHECK(test_transition_reservation() == 0);
     CHECK(test_quorum_transition() == 0);
     CHECK(test_cwlnm_inactive_reply() == 0);

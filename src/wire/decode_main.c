@@ -343,9 +343,10 @@ static int print_cluster(struct mscpd_span input)
             return 2;
         }
         (void)printf("JOIN transaction=%" PRIu32 " generation=%" PRIu32
-            " membership_sequence=%" PRIu32 " quorum=%u expected_votes=%u\n",
+            " membership_sequence=%" PRIu32 " quorum=%u expected_votes=%u next_csid=%u next_node=%u\n",
             join.transaction, join.generation, join.membership_sequence,
-            (unsigned int)join.quorum, (unsigned int)join.expected_votes);
+            (unsigned int)join.quorum, (unsigned int)join.expected_votes,
+            (unsigned int)join.next_csid, (unsigned int)join.next_node);
     }
     if (header.facility == 1U && (header.function == 11U || header.function == 12U)) {
         struct mscpd_cluster_step event;

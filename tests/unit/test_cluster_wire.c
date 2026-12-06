@@ -254,12 +254,13 @@ int main(void)
     p[8]=1; p[9]=9; p[12]=0x76; p[15]=0x54; p[16]=0x40; p[17]=2;
     p[20]=0x80; p[22]=2; p[24]=3; p[26]=0xff; p[27]=0xff;
     p[32]=0x89; p[39]=0x76; p[48]=2; p[49]=6; p[55]=10; p[86]=1;
+    p[104]=0x76; p[105]=0x98;
     p[87]=3; p[90]=7; p[92]=8; p[95]=9; p[96]=2; p[98]=3; p[100]=4; p[102]=5;
     for (size_t size = 0; size < 114; ++size) {
         CHECK(mscpd_cluster_decode_join((struct mscpd_span){p,size},&j) == MSCPD_WIRE_TRUNCATED);
     }
     CHECK(mscpd_cluster_decode_join((struct mscpd_span){p,114},&j) == MSCPD_WIRE_OK);
-    CHECK(j.transaction == 0x54000076U && j.next_csid == 128 && j.quorum == 2);
+    CHECK(j.transaction == 0x54000076U && j.next_csid == 128 && j.next_node == 0x9876U && j.quorum == 2);
     CHECK(j.quorum_disk_votes == 65535 && j.rebuild_type == 3 && j.flags == 2);
     CHECK(j.formation_time == UINT64_C(0x7600000000000089) && j.founder[0] == 6);
     CHECK(j.member_map[0] == 10 && j.member_map[31] == 1 && j.generation == 0x07000003U);

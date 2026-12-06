@@ -112,7 +112,7 @@ enum mscpd_wire_status mscpd_cluster_topology_reply(const struct mscpd_cluster_t
 struct mscpd_cluster_join {
     struct mscpd_cluster_header header;
     uint32_t transaction;
-    uint16_t next_csid, quorum;
+    uint16_t next_csid, next_node, quorum;
     uint8_t rebuild_type;
     uint16_t quorum_disk_votes;
     uint64_t formation_time;

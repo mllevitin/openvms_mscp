@@ -111,6 +111,14 @@ The staging component in `src/cluster/join.c` handles node descriptions, empty c
 
 For a new member, the proposed membership bitmap must agree with the described systems, including the coordinator and the local node. A phase-one proposal prepares the view. Phase two moves it into recovery. When the proposal includes a voting quorum disk, admission also checks that a selected member of the same incarnation has reported an active disk path. Quorum decisions, coordinator election, reservation locks, recovery steps and permission to grant distributed locks belong to the subsequent member runtime.
 
+The phase-one JOIN carries the next CSID
+slot and the next cluster node ID (CNID). The pending values become current
+on phase two. To assign a CSID, the coordinator scans from the committed
+cursor for the first free slot, wrapping to slot 1. The low word of the CSID
+is the slot and the high word is its previous sequence incremented modulo
+65536. A committed departure preserves the last sequence for reuse.
+Canceling a proposal leaves the committed allocation state intact.
+
 A committed Unix member can answer a Connection Manager transition reservation
 (`RESLOCK`) from another member. The coordinator uses this reservation before
 starting a membership change. The reply echoes the request ID and reports the

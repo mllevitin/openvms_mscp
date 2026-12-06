@@ -14,6 +14,29 @@ static bool same_incarnation(const struct mscpd_cluster_identity *a, const struc
     return same_system(a, b) && a->incarnation == b->incarnation;
 }
 
+enum mscpd_wire_status mscpd_join_assign_ids(const struct mscpd_join *view,
+    uint32_t *csid, uint16_t *node_id)
+{
+    if (!view || !csid || !node_id || view->phase != MSCPD_JOIN_REBUILD) {
+        return MSCPD_WIRE_INVALID;
+    }
+    size_t slot = view->next_csid;
+    for (size_t examined = 0U; examined < MSCPD_CLUSTER_SLOTS - 1U; ++examined) {
+        if (slot == 0U || slot >= MSCPD_CLUSTER_SLOTS) slot = 1U;
+        if (!view->members[slot].csid) {
+            if (!(view->vector_received[slot / 8U] & (1U << (slot % 8U)))) {
+                return MSCPD_WIRE_INVALID;
+            }
+            uint16_t sequence = (uint16_t)(view->previous_sequence[slot] + 1U);
+            *csid = ((uint32_t)sequence << 16U) | (uint32_t)slot;
+            *node_id = view->next_node;
+            return MSCPD_WIRE_OK;
+        }
+        ++slot;
+    }
+    return MSCPD_WIRE_NO_SPACE;
+}
+
 enum mscpd_wire_status mscpd_join_receive_lock(struct mscpd_join *join,
     uint32_t *highest_seen, bool ready, const struct mscpd_cluster_identity *local,
     const struct mscpd_cluster_identity *peer, struct mscpd_span input, bool *accepted)
@@ -231,6 +254,8 @@ enum mscpd_wire_status mscpd_join_phase_two(struct mscpd_join *join, struct mscp
     join->rebuild_sequence = full;
     join->directory_sequence = directory;
     join->partial_sequence = partial;
+    join->next_csid = join->proposal.next_csid;
+    join->next_node = join->proposal.next_node;
     join->membership_sequence = join->proposal.membership_sequence + UINT32_C(1);
     join->quorum = join->proposal.quorum;
     join->disk_votes = (join->proposal.flags & MSCPD_CM_PROPOSE_DISK_VOTE) ? join->proposal.quorum_disk_votes : 0U;

@@ -290,6 +290,7 @@ enum mscpd_wire_status mscpd_cluster_decode_join(
     (void)mscpd_wire_read_le16(input, 98U, &j.rebuild_sequence);
     (void)mscpd_wire_read_le16(input, 100U, &j.directory_sequence);
     (void)mscpd_wire_read_le16(input, 102U, &j.partial_sequence);
+    (void)mscpd_wire_read_le16(input, 104U, &j.next_node);
     *result = j;
     return MSCPD_WIRE_OK;
 }

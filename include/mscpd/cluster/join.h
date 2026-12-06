@@ -42,12 +42,18 @@ struct mscpd_join {
     uint8_t vector_received[MSCPD_CLUSTER_VECTOR_BYTES];
     struct mscpd_cluster_join proposal; /* Original phase-one JOIN. */
     uint32_t membership_sequence;
+    uint16_t next_csid, next_node; /* Committed slot cursor and next cluster node ID. */
     uint16_t quorum, expected_votes, disk_votes; /* Committed disk contribution. */
     uint8_t rebuild_type;
     uint16_t rebuild_sequence, directory_sequence, partial_sequence; /* Committed generations. */
     enum mscpd_join_barrier barrier;
     uint32_t released_step, ready_response_id;
 };
+
+/* Compute the tentative IDs from a committed vector; a retry or cancellation
+ * consumes neither ID. A free slot must have a known last sequence. */
+enum mscpd_wire_status mscpd_join_assign_ids(const struct mscpd_join *view,
+    uint32_t *csid, uint16_t *node_id);
 
 /* Share highest_seen across peer connections for the local incarnation.
  * A valid request can be declined while another transition is active.
