@@ -826,6 +826,14 @@ member, a disk path and the storage service separately, including recovery
 with a surviving direct watcher. The Unix member currently performs no active
 quorum-file I/O.
 
+A CM STATUS request reports whether each peer has a quorum file path
+(`qf_noaccess`), is active on that path (`qf_active`), or currently verifies
+the file (`qf_watcher`). The reply also carries the node's dynamic quorum
+status, its proposed disk vote count and a counted disk name. A peer can
+report one proposed disk vote with no direct access. Do not sum the disk
+votes reported by different peers. Use the cluster-wide count reported by
+the Connection Manager.
+
 For a Unix member joining an existing cluster, `--cluster-join --node-votes N`
 sets its own vote contribution (0 through 127, default 0). `--expected-votes N`
 sets the total votes the node expects in the cluster (1 through 127, default 1).

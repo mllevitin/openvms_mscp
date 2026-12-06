@@ -304,6 +304,11 @@ static int print_cluster(struct mscpd_span input)
             (unsigned int)report.expected_votes, (unsigned int)report.lock_directory_weight,
             report.formation_time);
         print_fixed_text(report.software_version, sizeof(report.software_version));
+        (void)printf(" dynamic_quorum=%u qf_active=%u qf_watcher=%u qf_noaccess=%u disk_votes=%u disk_name=",
+            (unsigned int)report.dynamic_quorum, (unsigned int)report.quorum_file_active,
+            (unsigned int)report.quorum_file_watcher, (unsigned int)report.quorum_file_noaccess,
+            (unsigned int)report.quorum_disk_votes);
+        print_counted_text(report.quorum_disk_name, sizeof(report.quorum_disk_name));
         (void)putchar('\n');
     }
     if (header.facility == 1U && header.function == 15U) {

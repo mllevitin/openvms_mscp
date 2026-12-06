@@ -5865,6 +5865,11 @@ static bool handle_cluster_connect(struct active_peer *peer, const struct mscpd_
                 report.member ? 1U : 0U, (unsigned int)report.members,
                 (unsigned int)report.node_quorum, (unsigned int)report.node_votes,
                 report.formation_time);
+            (void)printf("layer=cluster node=%s action=quorum_status dynamic_quorum=%u"
+                " qf_active=%u qf_watcher=%u qf_noaccess=%u disk_votes=%u\n",
+                peer->remote_node_name, (unsigned int)report.dynamic_quorum,
+                (unsigned int)report.quorum_file_active, (unsigned int)report.quorum_file_watcher,
+                (unsigned int)report.quorum_file_noaccess, (unsigned int)report.quorum_disk_votes);
         } else {
             (void)fprintf(stderr, "layer=cluster node=%s action=unexpected_initial_status\n",
                 peer->remote_node_name);

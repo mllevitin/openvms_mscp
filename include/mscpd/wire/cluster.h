@@ -57,9 +57,19 @@ struct mscpd_cluster_connect {
     uint8_t cluster_version;
 };
 /* Standard Connection Manager status on a negotiated P27 connection. */
+#define MSCPD_CM_STATUS_MEMBER       0x01U
+#define MSCPD_CM_STATUS_QF_ACTIVE    0x02U
+#define MSCPD_CM_STATUS_SHUTDOWN     0x04U
+#define MSCPD_CM_STATUS_QF_WATCHER   0x08U
+#define MSCPD_CM_STATUS_QF_NOACCESS  0x10U
+#define MSCPD_CM_STATUS_DYN_QUORUM   0x20U
+
 struct mscpd_cluster_status {
     struct mscpd_cluster_header header;
-    bool member, shutting_down;
+    bool member, shutting_down, dynamic_quorum;
+    bool quorum_file_active, quorum_file_watcher, quorum_file_noaccess;
+    uint16_t quorum_disk_votes;
+    uint8_t quorum_disk_name[16]; /* One length byte followed by up to 15 bytes. */
     uint32_t highest_transaction, max_vc_timeout_seconds;
     uint16_t members, node_quorum, node_votes, expected_votes, lock_directory_weight;
     uint64_t formation_time;

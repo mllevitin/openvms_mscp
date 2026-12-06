@@ -133,13 +133,22 @@ enum mscpd_wire_status mscpd_cluster_decode_p27_status(
     if (input.size != MSCPD_CLUSTER_P27_MESSAGE_SIZE) {
         return MSCPD_WIRE_UNSUPPORTED;
     }
-    report.member = (input.data[12] & 1U) != 0U;
-    report.shutting_down = (input.data[12] & 4U) != 0U;
+    const size_t name_length = input.data[48];
+    if (name_length >= sizeof(report.quorum_disk_name)) return MSCPD_WIRE_INVALID;
+    memcpy(report.quorum_disk_name, input.data + 48U, name_length + 1U);
+    const uint8_t flags = input.data[12];
+    report.member = (flags & MSCPD_CM_STATUS_MEMBER) != 0U;
+    report.shutting_down = (flags & MSCPD_CM_STATUS_SHUTDOWN) != 0U;
+    report.dynamic_quorum = (flags & MSCPD_CM_STATUS_DYN_QUORUM) != 0U;
+    report.quorum_file_active = (flags & MSCPD_CM_STATUS_QF_ACTIVE) != 0U;
+    report.quorum_file_watcher = (flags & MSCPD_CM_STATUS_QF_WATCHER) != 0U;
+    report.quorum_file_noaccess = (flags & MSCPD_CM_STATUS_QF_NOACCESS) != 0U;
     (void)mscpd_wire_read_le32(input, 44U, &report.highest_transaction);
     /* Offsets 14 and 16 are obsolete. The node's quorum and votes follow the member count. */
     (void)mscpd_wire_read_le16(input, 18U, &report.members);
     (void)mscpd_wire_read_le16(input, 20U, &report.node_quorum);
     (void)mscpd_wire_read_le16(input, 22U, &report.node_votes);
+    (void)mscpd_wire_read_le16(input, 24U, &report.quorum_disk_votes);
     (void)mscpd_wire_read_le16(input, 26U, &report.lock_directory_weight);
     (void)mscpd_wire_read_le64(input, 28U, &report.formation_time);
     (void)mscpd_wire_read_le32(input, 72U, &report.max_vc_timeout_seconds);

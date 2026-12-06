@@ -83,6 +83,27 @@ static int test_p27_status(void)
     CHECK(report.max_vc_timeout_seconds == UINT32_C(0x01020304));
     CHECK(report.lock_directory_weight == 0x142U && report.formation_time == UINT64_C(0xab000000000000ef));
     CHECK(memcmp(report.software_version, "V7.3    ", 8U) == 0);
+    p[24] = 2U;
+    p[25] = 1U;
+    p[48] = 15U;
+    memcpy(p + 49U, "ABCDEFGHIJKLMNO", 15U);
+    for (unsigned int flags = 0; flags < 64U; ++flags) {
+        p[12] = (uint8_t)flags;
+        CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_OK);
+        CHECK(report.quorum_disk_votes == 258U && !memcmp(report.quorum_disk_name, p + 48U, 16U));
+        CHECK(report.member == ((flags & 1U) != 0U));
+        CHECK(report.quorum_file_active == ((flags & 2U) != 0U));
+        CHECK(report.shutting_down == ((flags & 4U) != 0U));
+        CHECK(report.quorum_file_watcher == ((flags & 8U) != 0U));
+        CHECK(report.quorum_file_noaccess == ((flags & 16U) != 0U));
+        CHECK(report.dynamic_quorum == ((flags & 32U) != 0U));
+    }
+    for (unsigned int length = 16U; length <= UINT8_MAX; ++length) {
+        p[48] = (uint8_t)length;
+        CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_INVALID);
+        CHECK(report.quorum_disk_name[0] == 15U);
+    }
+    p[48] = 0U;
     p[12] = 0x20U;
     CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_OK && !report.member);
     CHECK(mscpd_cluster_decode_p27_status((struct mscpd_span){p, input.size + 1U}, &report) == MSCPD_WIRE_UNSUPPORTED);

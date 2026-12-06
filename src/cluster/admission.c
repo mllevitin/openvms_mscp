@@ -192,11 +192,11 @@ enum mscpd_wire_status mscpd_cm_candidate_status(const struct mscpd_candidate_st
         return status;
     }
     const uint16_t expected = node->expected_votes ? node->expected_votes : 1U;
-    output.data[12] = 0x10U; /* No access to a quorum file. */
+    output.data[12] = MSCPD_CM_STATUS_QF_NOACCESS;
     if (node->members) {
-        output.data[12] |= 1U;
+        output.data[12] |= MSCPD_CM_STATUS_MEMBER;
         if (node->quorate) {
-            output.data[12] |= 0x20U;
+            output.data[12] |= MSCPD_CM_STATUS_DYN_QUORUM;
         }
         (void)mscpd_wire_write_le16(output, 18U, node->members);
         (void)mscpd_wire_write_le64(output, 28U, node->formation_time);
