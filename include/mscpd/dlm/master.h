@@ -1,0 +1,36 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Created by mlevitin & Codex.
+ */
+#ifndef MSCPD_DLM_MASTER_H
+#define MSCPD_DLM_MASTER_H
+
+#include "mscpd/dlm/resource.h"
+#include "mscpd/wire/dlm.h"
+
+/* One named, full-range root in a committed membership view. The caller
+ * routes NEWLOCK by key and dispatches all messages on authenticated SCS paths.
+ * The local EX and remote master copies have stable addresses until release. */
+struct mscpd_master_copy;
+struct mscpd_dlm_master {
+    struct mscpd_dlm_resource resource;
+    struct mscpd_dlm_lock local;
+    struct mscpd_master_copy *copies;
+    uint32_t next_id, value_sequence;
+    uint16_t rebuild, directory, request_sequence;
+};
+
+bool mscpd_master_start(struct mscpd_dlm_master *master, uint16_t rebuild, uint16_t directory);
+bool mscpd_master_release(struct mscpd_dlm_master *master, const uint8_t value[16]);
+void mscpd_master_destroy(struct mscpd_dlm_master *master);
+
+/* A successful one-way dequeue produces no reply. Drain asynchronous grants
+ * after delivering the reply and before accepting further requests. */
+bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, struct mscpd_span input,
+    uint16_t sequence, uint16_t ack, struct mscpd_mut_span output, bool *reply);
+bool mscpd_master_next(struct mscpd_dlm_master *master, uint32_t *recipient, struct mscpd_dlm_grant *grant);
+
+/* Distributed GETLKI standard information, including queue counts and the master CSID. */
+bool mscpd_master_info(struct mscpd_dlm_master *master, uint32_t local, uint32_t sender,
+    struct mscpd_span input, uint16_t sequence, uint16_t ack, struct mscpd_mut_span output);
+
+#endif

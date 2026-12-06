@@ -86,6 +86,11 @@ static bool matches(const struct directory_entry *e, uint16_t group, uint8_t acc
         && memcmp(e->name, name.data, name.size) == 0;
 }
 
+uint32_t mscpd_directory_local(const struct mscpd_directory_store *store)
+{
+    return store ? store->local : 0U;
+}
+
 uint32_t mscpd_directory_owner(const struct mscpd_directory_store *store, uint32_t root_hash)
 {
     return store == NULL ? 0U : mscpd_directory_lookup(&store->directory, (uint16_t)(root_hash >> 16U));

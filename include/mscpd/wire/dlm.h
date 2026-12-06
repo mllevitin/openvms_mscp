@@ -17,6 +17,7 @@ struct mscpd_cluster_header {
 };
 
 #define MSCPD_CLUSTER_LOCK_MANAGER 2U
+#define MSCPD_CLUSTER_LOCK_INFO 5U
 
 enum mscpd_dlm_function {
     MSCPD_DLM_NEW_LOCK = 1,

@@ -1,0 +1,230 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Created by mlevitin & Codex.
+ */
+#include "mscpd/dlm/master.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+enum {
+    FLAG_VALUE = 1, FLAG_CONVERT = 2, FLAG_NOQUEUE = 4, FLAG_SYSTEM = 16,
+    MASTER_COPY = 16, RSP_NOT_QUEUED = 0xfc, SS_NOTQUEUED = 0x09b8, SS_NOLOCKID = 0x0e12
+};
+
+struct mscpd_master_copy {
+    struct mscpd_dlm_lock lock; /* First member, also returned by the resource grant queue. */
+    struct mscpd_master_copy *next;
+    uint32_t member, process_lock, epid, id;
+};
+
+bool mscpd_master_start(struct mscpd_dlm_master *master, uint16_t rebuild, uint16_t directory)
+{
+    if (master->next_id || master->local.resource != NULL)
+        return false;
+    master->rebuild = rebuild;
+    master->directory = directory;
+    master->next_id = 1;
+    return mscpd_dlm_request(&master->resource, &master->local, MSCPD_LOCK_EX, false, false) == MSCPD_LOCK_SUCCESS;
+}
+
+bool mscpd_master_release(struct mscpd_dlm_master *master, const uint8_t value[16])
+{
+    if (!mscpd_dlm_release(&master->local, value))
+        return false;
+    if (value)
+        ++master->value_sequence;
+    return true;
+}
+
+void mscpd_master_destroy(struct mscpd_dlm_master *master)
+{
+    while (master->copies) {
+        struct mscpd_master_copy *copy = master->copies;
+        master->copies = copy->next;
+        free(copy);
+    }
+    *master = (struct mscpd_dlm_master){0};
+}
+
+static struct mscpd_master_copy **find_copy(struct mscpd_dlm_master *master, uint32_t member, uint32_t process)
+{
+    struct mscpd_master_copy **link = &master->copies;
+    while (*link && ((*link)->member != member || (*link)->process_lock != process))
+        link = &(*link)->next;
+    return link;
+}
+
+bool mscpd_master_next(struct mscpd_dlm_master *master, uint32_t *recipient, struct mscpd_dlm_grant *grant)
+{
+    struct mscpd_master_copy *copy = (struct mscpd_master_copy *)mscpd_dlm_next_grant(&master->resource);
+    if (!copy)
+        return false;
+    *recipient = copy->member;
+    *grant = (struct mscpd_dlm_grant){
+        .master_lock = copy->id, .process_lock = copy->process_lock, .lock_status = MASTER_COPY,
+        .rebuild_sequence = master->rebuild, .directory_sequence = master->directory,
+        .granted_mode = (uint8_t)copy->lock.held, .requested_mode = (uint8_t)copy->lock.requested,
+        .granted_end = UINT32_MAX, .requested_end = UINT32_MAX,
+        .value_sequence = master->value_sequence, .value_invalid = master->resource.value_invalid
+    };
+    memcpy(grant->value, master->resource.value, sizeof(grant->value));
+    return true;
+}
+
+bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, struct mscpd_span input,
+    uint16_t sequence, uint16_t ack, struct mscpd_mut_span output, bool *reply)
+{
+    struct mscpd_cluster_header h;
+    uint16_t rebuild, directory, flags;
+    uint32_t id, process, start, end, value_present;
+    if (!master->next_id || !sender || !reply || input.size != MSCPD_DLM_P27_SIZE
+        || !output.data || output.size < MSCPD_DLM_P27_SIZE
+        || mscpd_cluster_decode_header(input, &h) != MSCPD_WIRE_OK || h.response
+        || h.facility != MSCPD_CLUSTER_LOCK_MANAGER)
+        return false;
+    (void)mscpd_wire_read_le16(input, 12, &rebuild);
+    (void)mscpd_wire_read_le16(input, 14, &directory);
+    (void)mscpd_wire_read_le32(input, 20, &id);
+    (void)mscpd_wire_read_le32(input, 24, &process);
+    (void)mscpd_wire_read_le16(input, 28, &flags);
+    if (!process || rebuild != master->rebuild || directory != master->directory)
+        return false;
+    struct mscpd_master_copy **link = find_copy(master, sender, process);
+    struct mscpd_master_copy *copy = *link;
+    bool fresh = h.function == MSCPD_DLM_NEW_LOCK;
+    if (h.function == MSCPD_DLM_DEQUEUE) {
+        (void)mscpd_wire_read_le32(input, 32, &value_present);
+        if (h.response_id || !copy || copy->id != id || flags != 0 || value_present > 1)
+            return false;
+        if (value_present && copy->lock.held >= MSCPD_LOCK_PW)
+            ++master->value_sequence;
+        if (!mscpd_dlm_release(&copy->lock, value_present ? input.data + 36 : NULL))
+            return false;
+        *link = copy->next;
+        free(copy);
+        *reply = false;
+        return true;
+    }
+    (void)mscpd_wire_read_le32(input, 120, &start);
+    (void)mscpd_wire_read_le32(input, 124, &end);
+    const enum mscpd_lock_mode mode = (enum mscpd_lock_mode)input.data[30];
+    if (!h.response_id || mode > MSCPD_LOCK_EX || start || end != UINT32_MAX || input.data[111])
+        return false;
+    bool noqueue = (flags & FLAG_NOQUEUE) != 0;
+    enum mscpd_lock_result result;
+    uint16_t condition = 1;
+    if (fresh) {
+        mscpd_dlm_directory_record record;
+        if (copy || (flags & ~(FLAG_NOQUEUE | FLAG_SYSTEM | FLAG_VALUE)) || !(flags & FLAG_SYSTEM)
+            || mscpd_dlm_decode_root_lookup(input, &record) != MSCPD_WIRE_OK)
+            return false;
+        /* LKIDs have a 16-bit index. Do not recycle an identifier in this view. */
+        copy = master->next_id <= UINT16_MAX ? calloc(1, sizeof(*copy)) : NULL;
+        if (!copy) {
+            result = MSCPD_LOCK_NOT_QUEUED;
+            condition = SS_NOLOCKID;
+        } else {
+            result = mscpd_dlm_request(&master->resource, &copy->lock, mode, noqueue, false);
+            if (result == MSCPD_LOCK_NOT_QUEUED) {
+                free(copy);
+                copy = NULL;
+            } else {
+                copy->member = sender;
+                copy->process_lock = process;
+                copy->epid = id;
+                copy->id = UINT32_C(0x10000) | master->next_id++;
+                *link = copy;
+            }
+        }
+    } else {
+        if (h.function != MSCPD_DLM_CONVERT_REQUEST || !copy || copy->id != id
+            || !(flags & FLAG_CONVERT) || (flags & ~(FLAG_CONVERT | FLAG_NOQUEUE | FLAG_VALUE))
+            || copy->lock.state != MSCPD_LOCK_GRANTED || mode <= copy->lock.held)
+            return false;
+        result = mscpd_dlm_convert(&copy->lock, mode, noqueue, false);
+    }
+    if (result == MSCPD_LOCK_BAD_REQUEST)
+        return false;
+    memset(output.data, 0, MSCPD_DLM_P27_SIZE);
+    (void)mscpd_wire_write_le16(output, 0, sequence);
+    (void)mscpd_wire_write_le16(output, 2, ack);
+    (void)mscpd_wire_write_le32(output, 4, h.response_id);
+    output.data[8] = 0x80 | MSCPD_CLUSTER_LOCK_MANAGER;
+    output.data[9] = h.function;
+    (void)mscpd_wire_write_le16(output, 12, rebuild);
+    (void)mscpd_wire_write_le16(output, 14, directory);
+    if (copy) {
+        (void)mscpd_wire_write_le32(output, 20, copy->id);
+        (void)mscpd_wire_write_le32(output, 24, process);
+        (void)mscpd_wire_write_le16(output, 28, MASTER_COPY);
+    }
+    if (result == MSCPD_LOCK_PENDING) {
+        output.data[34] = MSCPD_DLM_REPLY_QUEUED;
+        (void)mscpd_wire_write_le16(output, 52, ++master->request_sequence);
+    } else if (result == MSCPD_LOCK_NOT_QUEUED) {
+        output.data[34] = RSP_NOT_QUEUED;
+        (void)mscpd_wire_write_le16(output, 32, condition == SS_NOLOCKID ? condition : SS_NOTQUEUED);
+    } else {
+        output.data[34] = MSCPD_DLM_REPLY_GRANTED;
+        (void)mscpd_wire_write_le16(output, 32, condition);
+        output.data[30] = master->resource.value_invalid ? 2U : 0U;
+        memcpy(output.data + 36, master->resource.value, sizeof(master->resource.value));
+        (void)mscpd_wire_write_le32(output, 52, master->value_sequence);
+    }
+    *reply = true;
+    return true;
+}
+
+bool mscpd_master_info(struct mscpd_dlm_master *master, uint32_t local, uint32_t sender,
+    struct mscpd_span input, uint16_t sequence, uint16_t ack, struct mscpd_mut_span output)
+{
+    struct mscpd_cluster_header h;
+    uint16_t rebuild;
+    uint32_t id, process;
+    if (!local || !sender || input.size != MSCPD_DLM_P27_SIZE || !output.data || output.size < MSCPD_DLM_P27_SIZE
+        || mscpd_cluster_decode_header(input, &h) != MSCPD_WIRE_OK
+        || h.response || h.facility != MSCPD_CLUSTER_LOCK_INFO || h.function != 1U || !h.response_id)
+        return false;
+    (void)mscpd_wire_read_le32(input, 24, &id);
+    (void)mscpd_wire_read_le32(input, 28, &process);
+    (void)mscpd_wire_read_le16(input, 80, &rebuild);
+    memset(output.data, 0, MSCPD_DLM_P27_SIZE);
+    (void)mscpd_wire_write_le16(output, 0, sequence);
+    (void)mscpd_wire_write_le16(output, 2, ack);
+    (void)mscpd_wire_write_le32(output, 4, h.response_id);
+    output.data[8] = MSCPD_CLUSTER_LOCK_INFO | 0x80U;
+    output.data[9] = h.function;
+    if (rebuild != master->rebuild) {
+        output.data[32] = 4U; /* RSPRETRY */
+        return true;
+    }
+    struct mscpd_master_copy *copy = *find_copy(master, sender, process);
+    if (!copy || copy->id != id) {
+        output.data[32] = 2U; /* RSPIVLKID */
+        return true;
+    }
+    uint32_t granted = master->local.state == MSCPD_LOCK_GRANTED ? 1U : 0U, converting = 0, waiting = 0;
+    for (struct mscpd_master_copy *entry = master->copies; entry; entry = entry->next) {
+        switch (entry->lock.state) {
+        case MSCPD_LOCK_GRANTED: ++granted; break;
+        case MSCPD_LOCK_CONVERTING: ++converting; break;
+        case MSCPD_LOCK_WAITING: ++waiting; break;
+        default: return false;
+        }
+    }
+    (void)mscpd_wire_write_le32(output, 24, id);
+    (void)mscpd_wire_write_le32(output, 28, process);
+    output.data[32] = 1U; /* RSPSUCCESS */
+    output.data[36] = (uint8_t)copy->lock.requested;
+    output.data[37] = (uint8_t)copy->lock.held;
+    output.data[38] = copy->lock.state == MSCPD_LOCK_WAITING ? UINT8_MAX :
+        (copy->lock.state == MSCPD_LOCK_GRANTED ? 1U : 0U);
+    (void)mscpd_wire_write_le32(output, 44, granted);
+    memcpy(output.data + 48, master->resource.value, sizeof(master->resource.value));
+    (void)mscpd_wire_write_le32(output, 64, waiting);
+    (void)mscpd_wire_write_le32(output, 68, converting);
+    (void)mscpd_wire_write_le32(output, 72, local);
+    (void)mscpd_wire_write_le32(output, 76, copy->epid);
+    output.data[82] = master->resource.value_invalid ? (uint8_t)0 : (uint8_t)1;
+    return true;
+}

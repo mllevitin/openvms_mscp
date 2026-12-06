@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -102,7 +103,7 @@ static int holder(struct dsc$descriptor_s *name, int rundown)
     return success("DEQ EX with value", sys$deq(lock.id, (void *)payload, 0, 0));
 }
 
-static int contender(struct dsc$descriptor_s *name, int rundown)
+static int contender(struct dsc$descriptor_s *name, int rundown, unsigned int expected_master, int witness)
 {
     struct lock_status lock = {0};
     unsigned int master = 0, converting = 0, ef = 0, s;
@@ -111,6 +112,21 @@ static int contender(struct dsc$descriptor_s *name, int rundown)
     s = sys$enqw(ef, LCK$K_NLMODE, &lock, LCK$M_SYSTEM, name, 0, 0, 0, 0, 0, 0);
     if (!success("ENQW NL", s) || !success("NL completion", lock.status))
         return 0;
+    if (expected_master) {
+        char line[24];
+        if (!lock_info(lock.id, &master, &converting) || master != expected_master) {
+            fprintf(stderr, "Unexpected NL master=%08X expected=%08X\n", master, expected_master);
+            return 0;
+        }
+        printf("NL %s master=%08X\n", name->dsc$a_pointer, master);
+        fflush(stdout);
+        if (witness) {
+            if (!fgets(line, sizeof(line), stdin) || strcmp(line, "RELEASE\n") != 0)
+                return 0;
+            return success("release witness NL", sys$deq(lock.id, 0, 0, 0))
+                && success("LIB$FREE_EF", lib$free_ef(&ef));
+        }
+    }
     lock.status = 0;
     s = sys$enqw(ef, LCK$K_EXMODE, &lock, LCK$M_CONVERT | LCK$M_NOQUEUE,
                  0, 0, 0, 0, 0, 0, 0);
@@ -148,7 +164,8 @@ static int contender(struct dsc$descriptor_s *name, int rundown)
         if (!success("read replacement", s) || lock.status != SS$_NORMAL)
             return 0;
     }
-    if (lock.status != SS$_NORMAL || memcmp(lock.value, payload, sizeof(payload)) != 0) {
+    if ((expected_master && master != expected_master) || lock.status != SS$_NORMAL
+        || memcmp(lock.value, payload, sizeof(payload)) != 0) {
         fprintf(stderr, "Conversion completion=%04X or value block mismatch\n", (unsigned int)lock.status);
         return 0;
     }
@@ -231,9 +248,20 @@ int main(int argc, char **argv)
     struct dsc$descriptor_s resource = {0, DSC$K_DTYPE_T, DSC$K_CLASS_S, 0};
     int ok, rundown = argc == 4 && strcmp(argv[3], "rundown") == 0;
     int departure = argc == 4 && strcmp(argv[3], "departure") == 0;
-    if ((argc != 3 && !rundown && !departure) || (strcmp(argv[1], "holder") && strcmp(argv[1], "contender"))
+    int witness = argc == 4 && strcmp(argv[1], "witness") == 0;
+    int mixed = argc == 4 && (witness || strcmp(argv[1], "waiter") == 0);
+    unsigned int expected = 0;
+    if (mixed) {
+        char *end = 0;
+        expected = (unsigned int)strtoul(argv[3], &end, 16);
+        if (strlen(argv[3]) != 8 || *end || !expected)
+            return SS$_ABORT;
+    }
+    if ((!mixed && ((argc != 3 && !rundown && !departure)
+           || (strcmp(argv[1], "holder") && strcmp(argv[1], "contender"))))
         || !argv[2][0] || strlen(argv[2]) > 31) {
-        fprintf(stderr, "Usage: DLM_PAIR holder|contender resource-name [rundown|departure] (1..31 bytes)\n");
+        fprintf(stderr, "Usage: DLM_PAIR holder|contender name [rundown|departure]\n");
+        fprintf(stderr, "       DLM_PAIR witness|waiter name master-csid-in-hex\n");
         return SS$_ABORT;
     }
     if (offsetof(struct lock_status, value) != 8 || sizeof(struct item) != 12) {
@@ -247,7 +275,7 @@ int main(int argc, char **argv)
     if (departure)
         ok = master_departure(&resource, strcmp(argv[1], "holder") == 0);
     else
-        ok = strcmp(argv[1], "holder") == 0 ? holder(&resource, rundown) : contender(&resource, rundown);
+        ok = strcmp(argv[1], "holder") == 0 ? holder(&resource, rundown) : contender(&resource, rundown, expected, witness);
     alarm(0);
     if (!ok)
         return SS$_ABORT;

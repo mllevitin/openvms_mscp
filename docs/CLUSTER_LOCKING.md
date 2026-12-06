@@ -340,6 +340,53 @@ cases the surviving OpenVMS nodes granted the waiting conversion with
 `SS$_VALNOTVALID`. The contender published a replacement value and read all
 16 bytes back. The NetBSD process reported failure after link loss.
 
-This probe supports one process-owned root lock per admission. Locally
-mastered resources, general application lock conversions, and recovery
-of Unix-owned locks across a change of master require further work.
+### Mastering a named root on Unix
+
+Use `--cluster-join --cluster-master-ex NAME --release-on-input` to acquire EX
+on a fresh system-wide root after directory recovery. The member prints its
+assigned CSID and the directory CSID. When another member owns the directory,
+Unix waits for that member to assign the resource. An existing master keeps
+ownership. Each run serves one case-sensitive name of 1 to 31 bytes.
+
+A VAX or Alpha process can request a full-range lock on the root, convert
+a granted lock to a higher mode, query standard lock information with
+`SYS$GETLKIW`, and release its lock. Master copies are keyed by the originating
+member's full CSID and process lock ID. Conversion and dequeue also require
+the master lock ID. A failed NOQUEUE conversion preserves the original lock.
+Queued requests receive an asynchronous GRANTED message when compatible.
+
+To publish a value on release, add `--release-value` followed by exactly 32
+hexadecimal digits. Standard input becoming readable releases the local EX.
+The member continues serving remote locks, then returns a remotely assigned
+directory entry and waits for acknowledgement before disconnecting.
+
+To reproduce the three-member test, start the Unix member, then run these
+commands against the same root using the printed CSID. Each guest needs a
+foreign command for the compiled `tests/openvms/dlm_pair.c` image.
+
+1. Run `DLM_PAIR witness name master-csid` on one OpenVMS member. It prints
+   the master CSID reported by GETLKI and holds an NL lock.
+2. Run `DLM_PAIR waiter name master-csid` on the other member. It verifies its
+   own NL lock's master, checks for `SS$_NOTQUEUED` on conversion to EX, then
+   waits for EX with a value block.
+3. After Unix has queued the conversion, release its EX using standard input.
+   This fixture expects `0021436587a9cbedffdebc9a78563412`. The waiter checks
+   all 16 bytes and the master CSID again, then releases EX.
+4. Enter `RELEASE` on the witness. Check the Unix exit status and the surviving
+   members' cluster views. Repeat with the OpenVMS roles exchanged.
+
+All four runs passed with OpenVMS VAX 7.3 and Alpha 8.3 in emulation.
+Both OpenVMS members independently reported the Unix master CSID in each run.
+
+| Unix master | OpenVMS waiter | Other NL holder | Root directory |
+| --- | --- | --- | --- |
+| Linux x86-64 | VAX | Alpha | Linux |
+| Linux x86-64 | Alpha | VAX | Alpha |
+| NetBSD amd64 | Alpha | VAX | VAX |
+| NetBSD amd64 | VAX | Alpha | NetBSD |
+
+The master currently serves ordinary full-range system root locks in one
+committed membership view. Remaining work includes blocking AST delivery,
+down-conversion and cancellation, child resources, and reconstruction of
+Unix master and process copies across membership changes. RMS on a shared
+disk exercises additional resources and operations beyond this diagnostic.
