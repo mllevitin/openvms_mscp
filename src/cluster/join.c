@@ -98,7 +98,7 @@ static enum mscpd_wire_status stage_node(struct mscpd_join *join, struct mscpd_s
     (void)mscpd_wire_read_le16(input, 40U, &node.node_id);
     size_t index = node.csid & UINT16_MAX;
     if (endpoint == NULL || !same_incarnation(endpoint, &node.identity)
-        || node.csid == 0U || index >= MSCPD_CLUSTER_SLOTS) {
+        || index == 0U || index >= MSCPD_CLUSTER_SLOTS) {
         return MSCPD_WIRE_INVALID;
     }
     for (size_t i = 0; i < MSCPD_CLUSTER_SLOTS; ++i) {

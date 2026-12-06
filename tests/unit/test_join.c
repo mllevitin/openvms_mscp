@@ -343,20 +343,20 @@ static int test_directory_routing(void)
 
 static int test_reconfig(uint8_t rebuild, bool abort)
 {
-    const uint32_t local = 0x10000U, remote = 0x20001U;
+    const uint32_t local = 0x10003U, remote = 0x20001U;
     struct mscpd_join view = {
         .phase = MSCPD_JOIN_REBUILD, .released_step = 12, .transaction = 7, .membership_sequence = 3,
         .rebuild_sequence = UINT16_MAX, .directory_sequence = 8, .partial_sequence = UINT16_MAX,
         .local = {.system_id = {1}, .incarnation = 1}, .proposal = {.formation_time = 23}
     };
-    view.members[0] = (struct mscpd_cluster_member){.csid = local, .identity = view.local};
+    view.members[3] = (struct mscpd_cluster_member){.csid = local, .identity = view.local};
     view.members[1] = (struct mscpd_cluster_member){.csid = remote, .identity = {{2},2}};
     view.members[2] = (struct mscpd_cluster_member){.csid = 0x80002, .identity = {{3},3}};
     struct mscpd_reconfig change = {0};
     uint32_t highest = UINT32_MAX;
     uint8_t msg[132] = {[4] = 1, [8] = 1, [9] = 3, [16] = 0x20, [17] = 3, [20] = 8};
     uint8_t reply[132];
-    uint8_t reachable[MSCPD_CLUSTER_VECTOR_BYTES] = {3};
+    uint8_t reachable[MSCPD_CLUSTER_VECTOR_BYTES] = {10};
     struct mscpd_span input = {msg, sizeof(msg)};
     struct mscpd_mut_span output = {reply, sizeof(reply)};
     bool accepted;
@@ -364,28 +364,38 @@ static int test_reconfig(uint8_t rebuild, bool abort)
     CHECK(mscpd_reconfig_begin(&change, &view, remote, &highest, input, &accepted) == MSCPD_WIRE_OK && accepted);
     CHECK(highest == 0 && change.timestamp == 8 && change.coordinator == remote);
     CHECK(mscpd_reconfig_begin(&change, &view, remote, &highest, input, &accepted) == MSCPD_WIRE_OK && !accepted);
-    msg[9] = 15; msg[16] = 0x30; msg[20] = 7;
+    msg[9] = 15; msg[16] = 0x30; msg[20] = 14;
     CHECK(mscpd_reconfig_topology(&change, remote, reachable, input, 3, 2,
         (struct mscpd_mut_span){reply,131}) == MSCPD_WIRE_NO_SPACE);
     CHECK(change.phase == MSCPD_RECONFIG_LOCKED);
     CHECK(mscpd_reconfig_topology(&change, remote, reachable, input, 3, 2, output) == MSCPD_WIRE_OK);
-    CHECK(reply[20] == 3 && change.remote_map[0] == 7);
+    CHECK(reply[20] == 10 && change.remote_map[0] == 14);
     msg[9] = 8; msg[16] = 0x40; msg[22] = 2; msg[24] = rebuild; msg[32] = 23; msg[87] = 3;
-    msg[55] = 7; /* The coordinator proposes a path the receiver has lost. */
-    CHECK(mscpd_reconfig_prepare(&change, &view, remote, reachable, input, &accepted) == MSCPD_WIRE_OK && !accepted);
+    struct mscpd_reconfig_node nodes[MSCPD_CLUSTER_SLOTS] = {0};
+    nodes[3] = (struct mscpd_reconfig_node){.csid = local, .votes = 1, .reachable = {10}};
+    nodes[1] = (struct mscpd_reconfig_node){.csid = remote, .votes = 1};
+    msg[28] = 2; msg[29] = 2; /* Two nodes with one vote each. */
+    msg[55] = 14; /* The coordinator proposes a path the receiver has lost. */
+    CHECK(mscpd_reconfig_prepare(&change, &view, remote, nodes, input, &accepted) == MSCPD_WIRE_OK && !accepted);
     msg[55] = 2; /* The receiver must be included. */
-    CHECK(mscpd_reconfig_prepare(&change, &view, remote, reachable, input, &accepted) == MSCPD_WIRE_OK && !accepted);
-    msg[55] = 3; msg[87] = 4;
-    CHECK(mscpd_reconfig_prepare(&change, &view, remote, reachable, input, &accepted) == MSCPD_WIRE_OK && !accepted);
+    CHECK(mscpd_reconfig_prepare(&change, &view, remote, nodes, input, &accepted) == MSCPD_WIRE_OK && !accepted);
+    msg[55] = 10; msg[87] = 4;
+    CHECK(mscpd_reconfig_prepare(&change, &view, remote, nodes, input, &accepted) == MSCPD_WIRE_OK && !accepted);
     msg[87] = 3;
-    CHECK(mscpd_reconfig_prepare(&change, &view, remote, reachable, input, &accepted) == MSCPD_WIRE_OK && accepted);
+    nodes[1].csid += UINT32_C(0x10000);
+    CHECK(mscpd_reconfig_prepare(&change, &view, remote, nodes, input, &accepted) == MSCPD_WIRE_INVALID);
+    nodes[1].csid = remote;
+    msg[28] = 1;
+    CHECK(mscpd_reconfig_prepare(&change, &view, remote, nodes, input, &accepted) == MSCPD_WIRE_OK && !accepted);
+    msg[28] = 2;
+    CHECK(mscpd_reconfig_prepare(&change, &view, remote, nodes, input, &accepted) == MSCPD_WIRE_OK && accepted);
     CHECK(view.transaction == 7 && view.members[2].csid == 0x80002 && view.released_step == 12);
     msg[4] = 0; msg[9] = abort ? 4 : 10; msg[16] = abort ? 0x50 : 0x60;
     CHECK(mscpd_reconfig_finish(&change, &view, 0x10001, reachable, input) == MSCPD_WIRE_INVALID);
     if (!abort) {
-        reachable[0] = 1;
+        reachable[0] = 8;
         CHECK(mscpd_reconfig_finish(&change, &view, remote, reachable, input) == MSCPD_WIRE_INVALID);
-        reachable[0] = 3;
+        reachable[0] = 10;
     }
     CHECK(mscpd_reconfig_finish(&change, &view, remote, reachable, input) == MSCPD_WIRE_OK);
     CHECK(change.phase == MSCPD_RECONFIG_IDLE);
@@ -394,7 +404,7 @@ static int test_reconfig(uint8_t rebuild, bool abort)
     } else {
         CHECK(view.transaction == 0 && view.coordinator.incarnation == 2 && view.membership_sequence == 4);
         CHECK(view.quorum == 2 && view.rebuild_type == rebuild && view.members[2].csid == 0);
-        CHECK(view.released_step == 0 && view.members[0].csid == local && view.members[1].csid == remote);
+        CHECK(view.released_step == 0 && view.members[3].csid == local && view.members[1].csid == remote);
         CHECK(view.rebuild_sequence == (rebuild == 4 ? 0 : UINT16_MAX));
         CHECK(view.directory_sequence == (rebuild == 4 ? 0 : (rebuild == 3 ? 9 : 8)));
         CHECK(view.partial_sequence == 0);
@@ -402,8 +412,64 @@ static int test_reconfig(uint8_t rebuild, bool abort)
     return 0;
 }
 
+/* Enumerate the possible groups directly, independently of the search used
+ * by the receiver. Vary all ten directed edges other than the CM link. */
+static int test_partition_merit(void)
+{
+    enum { count = 4 };
+    struct mscpd_join view = {.transaction = 13, .local = {{1},1}};
+    struct mscpd_reconfig_node nodes[MSCPD_CLUSTER_SLOTS] = {0};
+    uint8_t bytes[132] = {[4] = 1, [8] = 1, [9] = 8, [12] = 14, [16] = 0x40, [17] = 3,
+        [22] = 2, [24] = 3, [55] = 6};
+    for (unsigned int i = 1; i <= count; ++i) {
+        view.members[i].csid = nodes[i].csid = UINT32_C(0x10000) + i;
+        view.members[i].identity = (struct mscpd_cluster_identity){{(uint8_t)i}, 1};
+        nodes[i].votes = (uint16_t)(i % 3U);
+    }
+    for (unsigned int edges = 0; edges < 1024U; ++edges) {
+        unsigned int next = 0;
+        for (unsigned int i = 1; i <= count; ++i) {
+            nodes[i].reachable[0] = 0;
+            for (unsigned int j = 1; j <= count; ++j) {
+                if (i == j || (i <= 2U && j <= 2U) || ((edges >> next++) & 1U)) {
+                    nodes[i].reachable[0] |= (uint8_t)(1U << j);
+                }
+            }
+        }
+        uint32_t best = 0U;
+        for (unsigned int set = 2; set < (1U << (count + 1U)); set += 4U) {
+            uint32_t merit = 0U;
+            for (unsigned int i = 1; i <= count; ++i) {
+                if (!(set & (1U << i))) {
+                    continue;
+                }
+                if ((set & nodes[i].reachable[0]) != set) {
+                    merit = 0U;
+                    break;
+                }
+                merit += (uint32_t)nodes[i].votes * 256U + 1U;
+            }
+            if (merit > best) {
+                best = merit;
+            }
+        }
+        for (unsigned int lower = 0; lower <= 1U; ++lower) {
+            struct mscpd_reconfig change = {.phase = MSCPD_RECONFIG_TOPOLOGY, .coordinator = nodes[2].csid,
+                .transaction = 14U, .previous_transaction = 13U};
+            change.remote_map[0] = nodes[2].reachable[0];
+            bool accepted = false;
+            CHECK(mscpd_wire_write_le32((struct mscpd_mut_span){bytes, sizeof(bytes)}, 28U, best - lower) == MSCPD_WIRE_OK);
+            CHECK(mscpd_reconfig_prepare(&change, &view, nodes[2].csid, nodes,
+                (struct mscpd_span){bytes, sizeof(bytes)}, &accepted) == MSCPD_WIRE_OK);
+            CHECK(accepted == (lower == 0U));
+        }
+    }
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_partition_merit() == 0);
     CHECK(test_reconfig(2, false) == 0);
     CHECK(test_reconfig(3, false) == 0);
     CHECK(test_reconfig(4, false) == 0);
@@ -462,6 +528,8 @@ int main(void)
     node_description(p, &local, UINT32_C(0x50007));
     CHECK(mscpd_join_description(&view, msg, &local) == MSCPD_WIRE_INVALID);
     node_description(p, &peer, UINT32_C(0x40006));
+    CHECK(mscpd_join_description(&view, msg, &peer) == MSCPD_WIRE_INVALID);
+    node_description(p, &peer, UINT32_C(0x40000)); /* Slot zero has no member CSID. */
     CHECK(mscpd_join_description(&view, msg, &peer) == MSCPD_WIRE_INVALID);
     node_description(p, &peer, UINT32_C(0x40100));
     CHECK(mscpd_join_description(&view, msg, &peer) == MSCPD_WIRE_INVALID);

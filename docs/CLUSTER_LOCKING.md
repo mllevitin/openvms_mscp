@@ -512,3 +512,16 @@ UNLOCK before commitment discards the proposal. Phase two removes the
 departed slots, advances the rebuild generations and starts barrier one.
 Granting application locks requires a quorate membership and completion
 of the node's own recovery work.
+
+For clusters in which only nodes vote, the phase-one receiver considers every
+fully connected group that includes itself. Links must be present in both
+directions. The group score is 256 times its total votes plus its member count.
+A strictly higher attainable score causes the receiver to decline the proposal.
+An equal score leaves the proposal eligible. Slot zero is reserved for the
+quorum disk. Voting quorum disks require a separate calculation.
+
+Tests cover every directed four-node topology with the coordinator link
+present. On both Unix platforms, replaying an OpenVMS exchange accepted the
+captured score of 514 and declined a modified proposal with a score of 513.
+This exercises the membership library. Recovery of a live Unix process lock
+through a departing and returning voter still requires an end-to-end test.
