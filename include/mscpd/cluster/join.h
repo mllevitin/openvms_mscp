@@ -25,6 +25,7 @@ struct mscpd_cluster_member {
     struct mscpd_cluster_identity identity;
     uint32_t csid;
     uint16_t node_id;
+    bool quorum_file_active; /* From current STATUS on this member incarnation. */
 };
 
 /* Staging for a node joining an existing cluster. The caller owns the
@@ -41,7 +42,7 @@ struct mscpd_join {
     uint8_t vector_received[MSCPD_CLUSTER_VECTOR_BYTES];
     struct mscpd_cluster_join proposal; /* Original phase-one JOIN. */
     uint32_t membership_sequence;
-    uint16_t quorum, expected_votes;
+    uint16_t quorum, expected_votes, disk_votes; /* Committed disk contribution. */
     uint8_t rebuild_type;
     uint16_t rebuild_sequence, directory_sequence, partial_sequence; /* Committed generations. */
     enum mscpd_join_barrier barrier;

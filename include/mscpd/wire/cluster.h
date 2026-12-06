@@ -79,6 +79,8 @@ struct mscpd_cluster_status {
 enum mscpd_wire_status mscpd_cluster_decode_p27_status(
     struct mscpd_span input, struct mscpd_cluster_status *result);
 
+#define MSCPD_CM_PROPOSE_DISK_VOTE 0x01U
+
 /* P27 phase one after the loss of an existing member. Its membership
  * sequence and expected votes have different offsets from a JOIN proposal. */
 struct mscpd_cluster_reconfig {

@@ -806,7 +806,20 @@ int main(void)
     p[56] = 0U; p[55] = 0x80U;
     CHECK(mscpd_join_prepare(&view, msg) == MSCPD_WIRE_INVALID);
     p[55] = 0xc0U; p[48] = 1U;
-    CHECK(mscpd_join_prepare(&view, msg) == MSCPD_WIRE_UNSUPPORTED);
+    CHECK(mscpd_join_prepare(&view, msg) == MSCPD_WIRE_INVALID);
+    /* An active path outside the proposal cannot vouch for the disk. */
+    view.members[5].quorum_file_active = true;
+    CHECK(mscpd_join_prepare(&view, msg) == MSCPD_WIRE_INVALID);
+    struct mscpd_join with_disk = view;
+    with_disk.members[6].quorum_file_active = true;
+    p[26] = 3U; p[27] = 0U;
+    CHECK(mscpd_join_prepare(&with_disk, msg) == MSCPD_WIRE_OK);
+    CHECK(with_disk.disk_votes == 0U);
+    p[9] = 10U; p[16] = 0x60U; p[4] = 0U;
+    with_disk.proposal.rebuild_type = 3U;
+    CHECK(mscpd_join_phase_two(&with_disk, msg) == MSCPD_WIRE_OK);
+    CHECK(with_disk.disk_votes == 3U);
+    p[9] = 9U; p[16] = 0x40U;
     p[48] = 0U; p[12] = 8U;
     CHECK(mscpd_join_prepare(&view, msg) == MSCPD_WIRE_INVALID);
     p[12] = 9U;

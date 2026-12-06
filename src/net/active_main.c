@@ -3755,6 +3755,7 @@ static bool member_votes(const struct active_runtime *runtime, bool only_open, u
 {
     uint32_t total = runtime->options.node_votes;
     uint16_t members = 1U;
+    if (!only_open && runtime->admission) total += runtime->admission->disk_votes;
     for (size_t i = 0U; i < runtime->peer_count; ++i) {
         const struct active_peer *p = &runtime->peers[i];
         if (!member_csid(p)) {
@@ -4449,13 +4450,33 @@ static bool candidate_status(struct active_peer *peer, struct mscpd_span input)
     return request_admission(runtime);
 }
 
+/* Refresh at phase one: a peer can lose disk access between DESC and JOIN.
+ * Only a STATUS from the connection that established this incarnation counts. */
+static void collect_active_disk_paths(const struct active_runtime *runtime, struct mscpd_join *join)
+{
+    for (size_t slot = 1; slot < MSCPD_CLUSTER_SLOTS; ++slot) {
+        struct mscpd_cluster_member *m = &join->members[slot];
+        m->quorum_file_active = false;
+        if (!m->csid) continue;
+        for (size_t i = 0; i < runtime->peer_count; ++i) {
+            const struct active_peer *p = &runtime->peers[i];
+            if (p->cluster_link.connected && p->cm_has_status && p->remote_ppd_incarnation_known
+                && p->remote_ppd_incarnation == m->identity.incarnation
+                && !memcmp(p->remote_scs_system_id, m->identity.system_id, sizeof(m->identity.system_id))) {
+                m->quorum_file_active = p->cm_status.quorum_file_active;
+                break;
+            }
+        }
+    }
+}
+
 /* Use weights from the same authenticated paths that supplied the identities
  * during DESC. Keep this table provisional throughout a preparation probe. */
 static bool prepare_directory(struct active_runtime *runtime, const struct mscpd_join *join,
     bool addition)
 {
     uint16_t *weights = runtime->directory_weights;
-    uint32_t votes = 0U;
+    uint32_t votes = (join->proposal.flags & MSCPD_CM_PROPOSE_DISK_VOTE) ? join->proposal.quorum_disk_votes : 0U;
     memset(weights, 0, sizeof(runtime->directory_weights));
     struct mscpd_dlm_directory directory;
     for (size_t slot = 0U; slot < MSCPD_CLUSTER_SLOTS; ++slot) {
@@ -4536,6 +4557,7 @@ static bool stage_admission_request(struct active_peer *peer, struct mscpd_span 
             accepted = status == MSCPD_WIRE_OK;
             break;
         case 9U:
+            collect_active_disk_paths(runtime, &change->staged);
             status = mscpd_addition_prepare(change, join, sender, input);
             accepted = status == MSCPD_WIRE_OK && prepare_directory(runtime, &change->staged, true);
             runtime->addition_prepared = accepted;
@@ -4584,6 +4606,7 @@ static bool stage_admission_request(struct active_peer *peer, struct mscpd_span 
         uint64_t formation;
         if (mscpd_cm_slots_complete(join) && mscpd_wire_read_le64(input, 32U, &formation) == MSCPD_WIRE_OK
             && formation == peer->cm_status.formation_time) {
+            collect_active_disk_paths(runtime, join);
             status = mscpd_join_prepare(join, input);
             if (status == MSCPD_WIRE_OK && !prepare_directory(runtime, join, false)) {
                 status = MSCPD_WIRE_INVALID;

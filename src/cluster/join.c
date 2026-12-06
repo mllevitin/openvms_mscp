@@ -157,13 +157,9 @@ enum mscpd_wire_status mscpd_join_description(struct mscpd_join *join,
 static enum mscpd_wire_status prepare_proposal(struct mscpd_join *join,
     const struct mscpd_cluster_join *proposal)
 {
-    bool local = false, coordinator = false;
+    bool local = false, coordinator = false, active_disk = false;
     if (proposal->transaction != join->transaction) {
         return MSCPD_WIRE_INVALID;
-    }
-    /* A voting quorum disk needs its own validated membership record. */
-    if ((proposal->flags & 1U) != 0U) {
-        return MSCPD_WIRE_UNSUPPORTED;
     }
     for (size_t i = 0; i < MSCPD_CLUSTER_SLOTS; ++i) {
         const struct mscpd_cluster_member *member = &join->members[i];
@@ -173,11 +169,12 @@ static enum mscpd_wire_status prepare_proposal(struct mscpd_join *join,
             return MSCPD_WIRE_INVALID;
         }
         if (proposed) {
+            active_disk |= member->quorum_file_active;
             local |= same_incarnation(&member->identity, &join->local);
             coordinator |= same_incarnation(&member->identity, &join->coordinator);
         }
     }
-    if (!local || !coordinator) {
+    if (!local || !coordinator || ((proposal->flags & MSCPD_CM_PROPOSE_DISK_VOTE) && !active_disk)) {
         return MSCPD_WIRE_INVALID;
     }
     join->proposal = *proposal;
@@ -236,6 +233,7 @@ enum mscpd_wire_status mscpd_join_phase_two(struct mscpd_join *join, struct mscp
     join->partial_sequence = partial;
     join->membership_sequence = join->proposal.membership_sequence + UINT32_C(1);
     join->quorum = join->proposal.quorum;
+    join->disk_votes = (join->proposal.flags & MSCPD_CM_PROPOSE_DISK_VOTE) ? join->proposal.quorum_disk_votes : 0U;
     join->expected_votes = join->proposal.expected_votes;
     join->rebuild_type = join->proposal.rebuild_type;
     join->phase = MSCPD_JOIN_REBUILD;
