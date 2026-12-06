@@ -272,6 +272,15 @@ the original response ID, the existing process LKID and a newly allocated
 master LKID. The codec verifies the response ID and process LKID against the
 outstanding rebuild. Both recorded exchanges were replayed on Linux and NetBSD.
 
+A Unix process holding a full-range EX while the two OpenVMS peers exchange
+the master role sends its existing process copy to the new master after
+START. It keeps the local LKID, records the new master LKID from the
+correlated reply, and sends DONE. Local release waits for COMPLETE and
+then addresses the new master. In three-member runs, both OpenVMS processes
+also kept an NL lock throughout the move. The new master could convert its
+own NL to EX only after the Unix process released, and both OpenVMS processes
+read all 16 value bytes with their original LKIDs.
+
 ### Root lookup and directory removal
 
 When a root NEWLOCK reaches the directory for a resource with no recorded
