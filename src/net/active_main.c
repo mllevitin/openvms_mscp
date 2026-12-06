@@ -291,6 +291,8 @@ struct active_runtime {
     struct mscpd_tmscp_target *tmscp;
     struct active_options options;
     struct mscpd_join *admission;
+    struct mscpd_join_addition *addition;
+    bool incumbent_rebuild, addition_prepared;
     struct active_peer *admission_coordinator;
     struct active_peer *lock_master;
     enum { LOCK_IDLE, LOCK_MASTER_HELD, LOCK_MASTER_DRAINING, LOCK_REQUESTED, LOCK_WAITING, LOCK_HELD, LOCK_DEQUEUING, LOCK_RETURNING_DIRECTORY, LOCK_DONE, LOCK_UNAVAILABLE } lock_phase;
@@ -1118,7 +1120,7 @@ static bool options_complete(const struct active_options *options)
                     sizeof(zero)) != 0))
         && ((options->duration_ms != 0U) != options->run_forever)
         && (!options->run_forever
-            || options->mscp_enabled || options->tmscp_enabled)
+            || options->mscp_enabled || options->tmscp_enabled || options->cluster_probe == CLUSTER_JOIN)
         && options->active_confirmed;
 }
 
@@ -1533,7 +1535,7 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
         && (!result->lock_name || result->cluster_probe == CLUSTER_JOIN)
         && (result->cluster_probe == CLUSTER_NONE || result->unix_node)
         && (!result->unix_node || ((result->lookup_process != NULL || result->cluster_probe != CLUSTER_NONE)
-            && !result->run_forever
+            && (!result->run_forever || result->cluster_probe == CLUSTER_JOIN)
             && !result->tmscp_enabled && !result->console_enabled))
         && (discover_peers != remote_mac)
         && (remote2_mac == remote2_system)
@@ -1546,7 +1548,7 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
                     result->remote_scs_system_id[1], 6U) != 0))
         && configured_writable == result->mscp_writable
         && (!result->discover_peers
-            || (result->run_forever && result->mscp_enabled))
+            || (result->run_forever && result->mscp_enabled) || result->cluster_probe == CLUSTER_JOIN)
         && !(result->mscp_enabled && result->scs_probe)
         && (!result->mscp_enabled
             || (result->unit_count != 0U
@@ -3719,7 +3721,10 @@ static bool member_votes(const struct active_runtime *runtime, bool only_open, u
     uint16_t members = 1U;
     for (size_t i = 0U; i < runtime->peer_count; ++i) {
         const struct active_peer *p = &runtime->peers[i];
-        if (!p->cm_has_status || !member_csid(p)) {
+        if (!member_csid(p)) {
+            continue;
+        }
+        if (!p->cm_has_status) {
             return false;
         }
         ++members;
@@ -3798,7 +3803,8 @@ static bool open_remote_service(struct active_peer *peer)
     const struct active_options *options = &peer->runtime->options;
     struct mscpd_scs_open_request open = { .credit = 3U, .minimum_credit = 1U };
     bool reconnect = peer->reconnect_deadline_ms != 0U;
-    if (!reconnect && options->cluster_probe >= CLUSTER_PREPARE && peer->runtime->admission_coordinator != NULL) {
+    if (!reconnect && options->cluster_probe >= CLUSTER_PREPARE && peer->runtime->admission_coordinator != NULL
+        && !(peer->runtime->admission->released_step == 12U && !member_csid(peer))) {
         /* A reopened SCS path cannot certify descriptions from the old transaction. */
         return false;
     }
@@ -3813,6 +3819,16 @@ static bool open_remote_service(struct active_peer *peer)
                 .local_max_message = ACTIVE_PPD_MAX_MESSAGE, .remote_max_message = ACTIVE_PPD_MAX_MESSAGE,
                 .local = initial_offer(options)
             };
+            if (peer->runtime->admission && peer->runtime->admission->phase == MSCPD_JOIN_REBUILD) {
+                link->local.cluster_flags = MSCPD_CM_CLUSTER_MEMBER;
+                link->local.quorum = peer->runtime->admission->quorum;
+                if (!member_votes(peer->runtime, false, &link->local.votes, &link->local.members)) {
+                    return false;
+                }
+                if (member_csid(peer)) {
+                    link->local.connection_flags |= MSCPD_CM_PEER_MEMBER;
+                }
+            }
             memcpy(link->local_system, options->local_scs_system_id, sizeof(link->local_system));
             memcpy(link->remote_system, peer->remote_scs_system_id, sizeof(link->remote_system));
         }
@@ -4287,6 +4303,10 @@ static bool request_admission(struct active_runtime *runtime)
 {
     struct active_peer *selected = NULL;
     uint64_t formation = 0U;
+    unsigned int known_members = 0U, announced_members = 0U;
+    if (runtime->admission_coordinator != NULL) {
+        return true;
+    }
     for (size_t i = 0U; i < runtime->peer_count; ++i) {
         struct active_peer *p = &runtime->peers[i];
         if (!p->cm_has_status || !p->cluster_link.connected) {
@@ -4299,12 +4319,16 @@ static bool request_admission(struct active_runtime *runtime)
             return false;
         }
         formation = p->cm_status.formation_time;
+        ++known_members;
+        if (announced_members < p->cm_status.members) {
+            announced_members = p->cm_status.members;
+        }
         if (selected == NULL || p->cm_offer.version > selected->cm_offer.version
             || (p->cm_offer.version == selected->cm_offer.version && p->cm_offer.eco >= selected->cm_offer.eco)) {
             selected = p;
         }
     }
-    if (selected == NULL || selected->cm_status.shutting_down || runtime->admission_coordinator != NULL) {
+    if (selected == NULL || selected->cm_status.shutting_down || known_members < announced_members) {
         return true;
     }
     uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
@@ -4337,6 +4361,37 @@ static bool candidate_identity(const struct active_runtime *runtime, const uint8
     return false;
 }
 
+static bool send_local_status(struct active_peer *peer)
+{
+    struct active_runtime *runtime = peer->runtime;
+    uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
+    struct mscpd_candidate_status node = {
+        .reference_time = runtime->admission_reference_time,
+        .uptime_seconds = (uint32_t)((runtime->now_ms - runtime->admission_start_ms) / 1000U),
+        .vc_timeout_seconds = peer->transport_config.listen_timeout_ms / 1000U
+            + (peer->transport_config.listen_timeout_ms % 1000U != 0U)
+    };
+    memcpy(node.software_version, runtime->options.unix_release, sizeof(node.software_version));
+    if (runtime->admission->phase == MSCPD_JOIN_REBUILD) {
+        const struct mscpd_join *join = runtime->admission;
+        uint16_t votes;
+        if (!member_votes(runtime, true, &votes, &node.members)) {
+            return false;
+        }
+        node.formation_time = join->proposal.formation_time;
+        node.last_transition = join->timestamp;
+        node.highest_transaction = runtime->admission_highest;
+        node.quorate = votes >= join->quorum;
+    }
+    if (mscpd_cm_candidate_status(&node, &peer->cm_stream, (struct mscpd_mut_span){bytes, sizeof(bytes)})
+            != MSCPD_WIRE_OK || !send_cm_message(peer, bytes)) {
+        return false;
+    }
+    (void)printf("layer=cluster node=%s action=%s_status votes=0\n", peer->remote_node_name,
+        node.members ? "member" : "candidate");
+    return true;
+}
+
 static bool candidate_status(struct active_peer *peer, struct mscpd_span input)
 {
     struct active_runtime *runtime = peer->runtime;
@@ -4344,37 +4399,26 @@ static bool candidate_status(struct active_peer *peer, struct mscpd_span input)
         || peer->cm_status.header.response_id != 0U) {
         return false;
     }
+    bool first = !peer->cm_has_status;
     uint32_t highest = peer->cm_status.highest_transaction;
     if ((runtime->admission_highest - highest) & UINT32_C(0x80000000)) {
         runtime->admission_highest = highest;
     }
-    if (!peer->cm_has_status) {
-        uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
-        struct mscpd_candidate_status node = {
-            .reference_time = runtime->admission_reference_time,
-            .uptime_seconds = (uint32_t)((runtime->now_ms - runtime->admission_start_ms) / 1000U),
-            .vc_timeout_seconds = peer->transport_config.listen_timeout_ms / 1000U
-                + (peer->transport_config.listen_timeout_ms % 1000U != 0U)
-        };
-        memcpy(node.software_version, runtime->options.unix_release, sizeof(node.software_version));
-        if (mscpd_cm_candidate_status(&node, &peer->cm_stream, (struct mscpd_mut_span){bytes, sizeof(bytes)})
-                != MSCPD_WIRE_OK || !send_cm_message(peer, bytes)) {
-            return false;
-        }
-        peer->cm_has_status = true;
-        (void)printf("layer=cluster node=%s action=candidate_status votes=0\n", peer->remote_node_name);
+    peer->cm_has_status = true;
+    if (runtime->options.cluster_probe != CLUSTER_JOIN && first && !send_local_status(peer)) {
+        return false;
     }
     return request_admission(runtime);
 }
 
 /* Use weights from the same authenticated paths that supplied the identities
  * during DESC. Keep this table provisional throughout a preparation probe. */
-static bool prepare_directory(struct active_runtime *runtime)
+static bool prepare_directory(struct active_runtime *runtime, const struct mscpd_join *join,
+    bool addition)
 {
-    const struct mscpd_join *join = runtime->admission;
     uint16_t *weights = runtime->directory_weights;
     uint32_t votes = 0U;
-    size_t paths = 0U;
+    memset(weights, 0, sizeof(runtime->directory_weights));
     struct mscpd_dlm_directory directory;
     for (size_t slot = 0U; slot < MSCPD_CLUSTER_SLOTS; ++slot) {
         const struct mscpd_cluster_member *m = &join->members[slot];
@@ -4384,12 +4428,11 @@ static bool prepare_directory(struct active_runtime *runtime)
         size_t i;
         for (i = 0U; i < runtime->peer_count; ++i) {
             const struct active_peer *peer = &runtime->peers[i];
-            if (peer->cluster_link.connected && peer->cm_has_status && peer->cm_status.member
+            if (peer->cluster_link.connected && peer->cm_has_status && (peer->cm_status.member || (addition && !member_csid(peer)))
                 && peer->remote_ppd_incarnation == m->identity.incarnation
                 && memcmp(peer->remote_scs_system_id, m->identity.system_id, 6U) == 0) {
                 weights[slot] = peer->cm_status.lock_directory_weight;
                 votes += peer->cm_status.node_votes;
-                ++paths;
                 break;
             }
         }
@@ -4399,7 +4442,7 @@ static bool prepare_directory(struct active_runtime *runtime)
     }
     if (runtime->options.cluster_probe == CLUSTER_JOIN
         && (join->proposal.rebuild_type != 3U || join->proposal.quorum == 0U
-            || votes < join->proposal.quorum || paths != runtime->peer_count)) {
+            || votes < join->proposal.quorum)) {
         return false;
     }
     if (!mscpd_directory_build(join, weights, &directory)) {
@@ -4416,6 +4459,8 @@ static bool prepare_directory(struct active_runtime *runtime)
     return true;
 }
 
+static bool release_process_lock(struct active_runtime *runtime);
+
 static bool stage_admission_request(struct active_peer *peer, struct mscpd_span input,
     const struct mscpd_cluster_header *header)
 {
@@ -4424,6 +4469,50 @@ static bool stage_admission_request(struct active_peer *peer, struct mscpd_span 
     struct mscpd_cluster_identity endpoint;
     bool accepted = false;
     enum mscpd_wire_status status = MSCPD_WIRE_INVALID;
+    if (!header->response && join->phase == MSCPD_JOIN_REBUILD && runtime->addition) {
+        struct mscpd_join_addition *change = runtime->addition;
+        uint32_t sender = member_csid(peer);
+        switch (header->function) {
+        case 3U: {
+            /* No local root can require re-registration in these two states.
+             * A pending or locally mastered request must finish first. */
+            bool ready = runtime->lock_phase == LOCK_IDLE || runtime->lock_phase == LOCK_HELD;
+            for (size_t i = 0U; ready && i < runtime->peer_count; ++i) {
+                const struct active_peer *p = &runtime->peers[i];
+                if (member_csid(p) && !p->cluster_link.connected) {
+                    ready = false;
+                }
+            }
+            status = mscpd_addition_lock(change, join, sender, &runtime->admission_highest,
+                ready, input, &accepted);
+            break;
+        }
+        case 5U:
+            if (candidate_identity(runtime, input.data + 20U, &endpoint)) {
+                status = mscpd_addition_description(change, sender, &endpoint, input);
+            }
+            accepted = status == MSCPD_WIRE_OK;
+            break;
+        case 9U:
+            status = mscpd_addition_prepare(change, join, sender, input);
+            accepted = status == MSCPD_WIRE_OK && prepare_directory(runtime, &change->staged, true);
+            runtime->addition_prepared = accepted;
+            break;
+        case 4U:
+            if (mscpd_addition_cancel(change, sender, input) != MSCPD_WIRE_OK) {
+                return false;
+            }
+            runtime->addition_prepared = false;
+            return !runtime->release_deferred || release_process_lock(runtime);
+        default:
+            return false;
+        }
+        uint8_t reply[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
+        (void)printf("layer=cluster node=%s action=member_addition function=%u accepted=%u\n",
+            peer->remote_node_name, (unsigned int)header->function, accepted ? 1U : 0U);
+        return mscpd_cm_join_response(&change->staged, &peer->cm_stream, header, accepted,
+            (struct mscpd_mut_span){reply, sizeof(reply)}) == MSCPD_WIRE_OK && send_cm_message(peer, reply);
+    }
     if (peer != runtime->admission_coordinator || header->response) {
         return false;
     }
@@ -4454,7 +4543,7 @@ static bool stage_admission_request(struct active_peer *peer, struct mscpd_span 
         if (mscpd_cm_slots_complete(join) && mscpd_wire_read_le64(input, 32U, &formation) == MSCPD_WIRE_OK
             && formation == peer->cm_status.formation_time) {
             status = mscpd_join_prepare(join, input);
-            if (status == MSCPD_WIRE_OK && !prepare_directory(runtime)) {
+            if (status == MSCPD_WIRE_OK && !prepare_directory(runtime, join, false)) {
                 status = MSCPD_WIRE_INVALID;
             }
         }
@@ -4682,6 +4771,11 @@ static bool drain_master(struct active_runtime *runtime)
 static bool release_process_lock(struct active_runtime *runtime)
 {
     uint16_t votes, members;
+    if (runtime->admission->released_step < 12U
+        || (runtime->addition && runtime->addition->staged.phase != MSCPD_JOIN_IDLE)) {
+        runtime->release_deferred = true;
+        return true;
+    }
     if (!member_votes(runtime, true, &votes, &members)) {
         return false;
     }
@@ -4701,14 +4795,16 @@ static bool release_process_lock(struct active_runtime *runtime)
         runtime->lock_phase = LOCK_MASTER_DRAINING;
         return drain_master(runtime);
     }
-    const struct mscpd_dlm_grant *lock = &runtime->process_lock;
+    struct mscpd_dlm_grant request = runtime->process_lock;
+    request.rebuild_sequence = runtime->admission->rebuild_sequence;
+    request.directory_sequence = runtime->admission->directory_sequence;
     struct active_peer *peer = runtime->lock_master;
     if (runtime->lock_phase != LOCK_HELD || !peer || !can_send_to_member(peer)) {
         return false;
     }
     uint8_t bytes[MSCPD_DLM_P27_SIZE];
     runtime->release_sequence = mscpd_cm_next(peer->cm_stream.sent);
-    if (mscpd_dlm_encode_dequeue(runtime->release_sequence, peer->cm_stream.received, lock,
+    if (mscpd_dlm_encode_dequeue(runtime->release_sequence, peer->cm_stream.received, &request,
             (struct mscpd_mut_span){bytes, sizeof(bytes)}) != MSCPD_WIRE_OK || !send_cm_message(peer, bytes)) {
         return false;
     }
@@ -4800,20 +4896,29 @@ static bool process_lock_message(struct active_peer *peer, struct mscpd_span inp
     return (!runtime->options.master_ex && runtime->options.release_on_input) || release_process_lock(runtime);
 }
 
-/* A cold candidate has no local lock owners, mounted volumes, in-flight I/O
- * or remasters. Its work in a directory rebuild is to become a directory
- * receiver at barrier four and continue serving peers while waiting for five.
- * This path is not used for an existing member or an application lock owner. */
+/* A directory rebuild drops old directory entries and accepts registrations
+ * under the new map at barrier four. An incumbent can retain a process copy
+ * at a surviving master. Locally mastered roots need re-registration and
+ * currently decline the coordination lock before this path. */
 static bool recovery_message(struct active_peer *peer, struct mscpd_span input,
     const struct mscpd_cluster_header *header)
 {
     struct active_runtime *runtime = peer->runtime;
     struct mscpd_join *join = runtime->admission;
-    if (runtime->admission_coordinator != peer || !runtime->proposal_seen || runtime->admission_released) {
+    bool addition = header->function == 10U && join->phase == MSCPD_JOIN_REBUILD && runtime->addition;
+    if ((!addition && runtime->admission_coordinator != peer) || !runtime->proposal_seen || runtime->admission_released) {
         return false;
     }
     if (header->function == 10U) {
-        if (mscpd_join_phase_two(join, input) != MSCPD_WIRE_OK) {
+        if (addition) {
+            if (!runtime->addition_prepared
+                || mscpd_addition_commit(runtime->addition, join, member_csid(peer), input) != MSCPD_WIRE_OK) {
+                return false;
+            }
+            runtime->admission_coordinator = peer;
+            runtime->incumbent_rebuild = true;
+            runtime->addition_prepared = false;
+        } else if (mscpd_join_phase_two(join, input) != MSCPD_WIRE_OK) {
             return false;
         }
         (void)printf("layer=cluster action=committed transaction=%" PRIu32 " directory_sequence=%u\n",
@@ -4826,20 +4931,26 @@ static bool recovery_message(struct active_peer *peer, struct mscpd_span input,
             return true;
         }
         if (!header->response && join->released_step == 4U) {
-            runtime->directory_store = mscpd_directory_store_create(join, runtime->directory_weights, 65536U);
-            if (runtime->directory_store == NULL) {
+            struct mscpd_directory_store *rebuilt = mscpd_directory_store_create(join, runtime->directory_weights, 65536U);
+            if (rebuilt == NULL) {
                 return false;
             }
+            mscpd_directory_store_destroy(runtime->directory_store);
+            runtime->directory_store = rebuilt;
         }
         if (!header->response) {
             (void)printf("layer=cluster action=recovery_step transaction=%" PRIu32 " step=%" PRIu32 "\n",
                 join->transaction, join->released_step);
         }
         if (join->released_step == 12U) {
+            if (runtime->incumbent_rebuild) {
+                runtime->incumbent_rebuild = false;
+                return !runtime->release_deferred || release_process_lock(runtime);
+            }
             if (runtime->options.lock_name != NULL) {
                 return request_remote_lock(runtime);
             }
-            runtime->admission_released = true;
+            runtime->admission_released = !runtime->options.run_forever;
             return true;
         }
     }
@@ -4929,13 +5040,14 @@ static bool directory_message(struct active_peer *peer, struct mscpd_span input,
 static bool disconnect_members(struct active_runtime *runtime)
 {
     for (size_t i = 0U; i < runtime->peer_count; ++i) {
-        if (runtime->peers[i].reconnect_deadline_ms || runtime->peers[i].cm_stream.replay_remaining) {
+        const struct active_peer *p = &runtime->peers[i];
+        if ((!stop_requested && p->reconnect_deadline_ms) || p->cm_stream.replay_remaining) {
             return true;
         }
     }
     for (size_t i = 0U; i < runtime->peer_count; ++i) {
         struct active_peer *p = &runtime->peers[i];
-        if (p->outbound_verified) {
+        if (p->outbound_verified || !p->cluster_link.connected) {
             continue;
         }
         p->outbound_verified = true;
@@ -5147,6 +5259,9 @@ static bool handle_cluster_connect(struct active_peer *peer, const struct mscpd_
             peer->outbound_connection = action->handle;
             peer->cluster_link.open_incarnation = peer->remote_ppd_incarnation;
             peer->cm_offer = offer;
+            if (peer->runtime->options.cluster_probe == CLUSTER_JOIN) {
+                return send_local_status(peer);
+            }
             if (peer->runtime->options.cluster_probe >= CLUSTER_STATUS) {
                 return true;
             }
@@ -6707,7 +6822,10 @@ int main(int argc, char **argv)
             + (uint64_t)wall.tv_nsec / 100U;
         runtime.admission_start_ms = start_ms;
         runtime.admission = calloc(1U, sizeof(*runtime.admission));
-        if (runtime.admission == NULL) {
+        if (runtime.options.cluster_probe == CLUSTER_JOIN) {
+            runtime.addition = calloc(1U, sizeof(*runtime.addition));
+        }
+        if (runtime.admission == NULL || (runtime.options.cluster_probe == CLUSTER_JOIN && runtime.addition == NULL)) {
             goto cleanup;
         }
     }
@@ -6745,6 +6863,15 @@ int main(int argc, char **argv)
                 || (!runtime.options.run_forever
                     && elapsed >= runtime.options.duration_ms);
             bool busy = runtime_busy(&runtime);
+            if (stop_requested && runtime.options.cluster_probe == CLUSTER_JOIN && !runtime.options.lock_name) {
+                if (!disconnect_members(&runtime)) {
+                    runtime.failed = true;
+                    break;
+                }
+                for (size_t i = 0U; i < runtime.peer_count; ++i) {
+                    busy |= runtime.peers[i].cluster_link.connected;
+                }
+            }
             bool was_requested = shutdown.requested;
             enum mscpd_shutdown_action shutdown_action = mscpd_shutdown_step(
                 &shutdown, requested, runtime.now_ms, busy);
@@ -6763,8 +6890,8 @@ int main(int argc, char **argv)
                 break;
             }
         } else if (runtime.options.scs_probe) {
-            if (elapsed >= runtime.options.duration_ms
-                || all_probe_peers_done(&runtime)) {
+            if ((!runtime.options.run_forever && elapsed >= runtime.options.duration_ms)
+                || (runtime.peer_count && all_probe_peers_done(&runtime))) {
                 break;
             }
         } else if (all_channel_peers_done(&runtime, elapsed)) {
@@ -7085,6 +7212,7 @@ int main(int argc, char **argv)
 cleanup:
     mscpd_master_destroy(&runtime.master);
     mscpd_directory_store_destroy(runtime.directory_store);
+    free(runtime.addition);
     free(runtime.admission);
     mscpd_packet_close(runtime.packet);
     runtime.packet = NULL;

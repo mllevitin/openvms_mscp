@@ -601,3 +601,20 @@ These results cover a fixed committed membership. Expiration of the
 short-break interval reports `long_break_recovery_required`. A changed
 peer incarnation, membership replacement and voting quorum disks require
 their respective recovery paths.
+
+### Adding a member while Unix holds a lock
+
+A joined Unix node can receive the coordinator's transaction to add one
+member. It checks the newcomer's system ID and incarnation against its own
+connection, stages the proposed membership, and publishes it at phase two.
+For a directory rebuild it replaces the old directory map and accepts the
+surviving masters' registrations. A granted process lock at a surviving
+master retains its lock IDs and value throughout this transition.
+
+Use `--accept-cluster-peers N` with `--cluster-join` to discover up to
+`N` authenticated peers on the selected interface. A candidate waits until
+its known members cover the membership count advertised by the cluster
+before requesting entry. With `--run-forever` and no lock probe, it
+continues serving the directory after joining. A Unix node with a locally
+mastered root or an outstanding lock request currently declines the
+coordination lock for an additional member.

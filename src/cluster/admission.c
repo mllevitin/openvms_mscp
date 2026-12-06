@@ -191,8 +191,18 @@ enum mscpd_wire_status mscpd_cm_candidate_status(const struct mscpd_candidate_st
     if (status != MSCPD_WIRE_OK) {
         return status;
     }
-    /* A nonvoting candidate has no formation time, lock directory or quorum disk. */
+    /* This nonvoting Unix member has no quorum disk. */
     output.data[12] = 0x10U; /* No access to a quorum file. */
+    if (node->members) {
+        output.data[12] |= 1U;
+        if (node->quorate) {
+            output.data[12] |= 0x20U;
+        }
+        (void)mscpd_wire_write_le16(output, 18U, node->members);
+        (void)mscpd_wire_write_le64(output, 28U, node->formation_time);
+        (void)mscpd_wire_write_le64(output, 36U, node->last_transition);
+        (void)mscpd_wire_write_le32(output, 44U, node->highest_transaction);
+    }
     (void)mscpd_wire_write_le16(output, 20U, 1U);
     (void)mscpd_wire_write_le64(output, 64U, node->reference_time);
     (void)mscpd_wire_write_le32(output, 72U, node->vc_timeout_seconds);

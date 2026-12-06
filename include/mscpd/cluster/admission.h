@@ -38,7 +38,10 @@ bool mscpd_cm_ack_due(const struct mscpd_cm_stream *stream, uint8_t peer_limit);
 
 struct mscpd_candidate_status {
     uint8_t software_version[8];
-    uint64_t reference_time;
+    uint64_t reference_time, formation_time, last_transition;
+    uint16_t members;
+    bool quorate;
+    uint32_t highest_transaction;
     uint32_t uptime_seconds, vc_timeout_seconds;
 };
 

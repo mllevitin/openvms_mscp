@@ -265,6 +265,19 @@ static int test_admission(void)
     CHECK(memcmp(report.software_version, node.software_version, 8U) == 0);
     uint64_t reference;
     CHECK(mscpd_wire_read_le64(input, 64U, &reference) == MSCPD_WIRE_OK && reference == node.reference_time);
+    node.members = 3U;
+    node.formation_time = UINT64_C(0x198234989067124);
+    node.last_transition = UINT64_C(0x19a987654321123);
+    node.highest_transaction = 0x106deU;
+    for (unsigned int i = 0; i < 2; ++i) {
+        node.quorate = i != 0U;
+        CHECK(mscpd_cm_candidate_status(&node, &stream, out) == MSCPD_WIRE_OK);
+        CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_OK);
+        CHECK(report.member && report.members == node.members && report.formation_time == node.formation_time);
+        CHECK(report.highest_transaction == node.highest_transaction && report.node_votes == 0U);
+        CHECK(((input.data[12] & 0x20U) != 0U) == node.quorate);
+        CHECK(mscpd_wire_read_le64(input, 36U, &reference) == MSCPD_WIRE_OK && reference == node.last_transition);
+    }
     CHECK(mscpd_cm_send(&stream, input, accept_message, NULL));
     CHECK(mscpd_cm_received(&stream, &incoming));
     CHECK(mscpd_cm_first_enter(&stream, out) == MSCPD_WIRE_OK);
