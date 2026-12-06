@@ -103,7 +103,7 @@ target_link_libraries(mscpd_nisca PUBLIC mscpd_wire mscpd_net)
 mscpd_set_warnings(mscpd_nisca)
 mscpd_set_sanitizers(mscpd_nisca)
 
-add_library(mscpd_cluster STATIC src/cluster/initial.c src/cluster/join.c src/cluster/admission.c src/cluster/directory.c src/cluster/directory_store.c)
+add_library(mscpd_cluster STATIC src/cluster/initial.c src/cluster/join.c src/cluster/reconfig.c src/cluster/admission.c src/cluster/directory.c src/cluster/directory_store.c)
 target_include_directories(mscpd_cluster PUBLIC include)
 target_link_libraries(mscpd_cluster PUBLIC mscpd_wire)
 mscpd_set_warnings(mscpd_cluster)

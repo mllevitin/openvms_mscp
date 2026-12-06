@@ -5,6 +5,7 @@
 #include "mscpd/cluster/initial.h"
 #include "mscpd/cluster/admission.h"
 #include "mscpd/cluster/join.h"
+#include "mscpd/cluster/reconfig.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -340,8 +341,73 @@ static int test_directory_routing(void)
     return 0;
 }
 
+static int test_reconfig(uint8_t rebuild, bool abort)
+{
+    const uint32_t local = 0x10000U, remote = 0x20001U;
+    struct mscpd_join view = {
+        .phase = MSCPD_JOIN_REBUILD, .released_step = 12, .transaction = 7, .membership_sequence = 3,
+        .rebuild_sequence = UINT16_MAX, .directory_sequence = 8, .partial_sequence = UINT16_MAX,
+        .local = {.system_id = {1}, .incarnation = 1}, .proposal = {.formation_time = 23}
+    };
+    view.members[0] = (struct mscpd_cluster_member){.csid = local, .identity = view.local};
+    view.members[1] = (struct mscpd_cluster_member){.csid = remote, .identity = {{2},2}};
+    view.members[2] = (struct mscpd_cluster_member){.csid = 0x80002, .identity = {{3},3}};
+    struct mscpd_reconfig change = {0};
+    uint32_t highest = UINT32_MAX;
+    uint8_t msg[132] = {[4] = 1, [8] = 1, [9] = 3, [16] = 0x20, [17] = 3, [20] = 8};
+    uint8_t reply[132];
+    uint8_t reachable[MSCPD_CLUSTER_VECTOR_BYTES] = {3};
+    struct mscpd_span input = {msg, sizeof(msg)};
+    struct mscpd_mut_span output = {reply, sizeof(reply)};
+    bool accepted;
+    CHECK(mscpd_reconfig_begin(&change, &view, 0x10001, &highest, input, &accepted) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_reconfig_begin(&change, &view, remote, &highest, input, &accepted) == MSCPD_WIRE_OK && accepted);
+    CHECK(highest == 0 && change.timestamp == 8 && change.coordinator == remote);
+    CHECK(mscpd_reconfig_begin(&change, &view, remote, &highest, input, &accepted) == MSCPD_WIRE_OK && !accepted);
+    msg[9] = 15; msg[16] = 0x30; msg[20] = 7;
+    CHECK(mscpd_reconfig_topology(&change, remote, reachable, input, 3, 2,
+        (struct mscpd_mut_span){reply,131}) == MSCPD_WIRE_NO_SPACE);
+    CHECK(change.phase == MSCPD_RECONFIG_LOCKED);
+    CHECK(mscpd_reconfig_topology(&change, remote, reachable, input, 3, 2, output) == MSCPD_WIRE_OK);
+    CHECK(reply[20] == 3 && change.remote_map[0] == 7);
+    msg[9] = 8; msg[16] = 0x40; msg[22] = 2; msg[24] = rebuild; msg[32] = 23; msg[87] = 3;
+    msg[55] = 7; /* The coordinator proposes a path the receiver has lost. */
+    CHECK(mscpd_reconfig_prepare(&change, &view, remote, reachable, input, &accepted) == MSCPD_WIRE_OK && !accepted);
+    msg[55] = 2; /* The receiver must be included. */
+    CHECK(mscpd_reconfig_prepare(&change, &view, remote, reachable, input, &accepted) == MSCPD_WIRE_OK && !accepted);
+    msg[55] = 3; msg[87] = 4;
+    CHECK(mscpd_reconfig_prepare(&change, &view, remote, reachable, input, &accepted) == MSCPD_WIRE_OK && !accepted);
+    msg[87] = 3;
+    CHECK(mscpd_reconfig_prepare(&change, &view, remote, reachable, input, &accepted) == MSCPD_WIRE_OK && accepted);
+    CHECK(view.transaction == 7 && view.members[2].csid == 0x80002 && view.released_step == 12);
+    msg[4] = 0; msg[9] = abort ? 4 : 10; msg[16] = abort ? 0x50 : 0x60;
+    CHECK(mscpd_reconfig_finish(&change, &view, 0x10001, reachable, input) == MSCPD_WIRE_INVALID);
+    if (!abort) {
+        reachable[0] = 1;
+        CHECK(mscpd_reconfig_finish(&change, &view, remote, reachable, input) == MSCPD_WIRE_INVALID);
+        reachable[0] = 3;
+    }
+    CHECK(mscpd_reconfig_finish(&change, &view, remote, reachable, input) == MSCPD_WIRE_OK);
+    CHECK(change.phase == MSCPD_RECONFIG_IDLE);
+    if (abort) {
+        CHECK(view.transaction == 7 && view.members[2].csid == 0x80002 && view.released_step == 12);
+    } else {
+        CHECK(view.transaction == 0 && view.coordinator.incarnation == 2 && view.membership_sequence == 4);
+        CHECK(view.quorum == 2 && view.rebuild_type == rebuild && view.members[2].csid == 0);
+        CHECK(view.released_step == 0 && view.members[0].csid == local && view.members[1].csid == remote);
+        CHECK(view.rebuild_sequence == (rebuild == 4 ? 0 : UINT16_MAX));
+        CHECK(view.directory_sequence == (rebuild == 4 ? 0 : (rebuild == 3 ? 9 : 8)));
+        CHECK(view.partial_sequence == 0);
+    }
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_reconfig(2, false) == 0);
+    CHECK(test_reconfig(3, false) == 0);
+    CHECK(test_reconfig(4, false) == 0);
+    CHECK(test_reconfig(3, true) == 0);
     CHECK(test_admission() == 0);
     CHECK(test_directory() == 0);
     CHECK(test_directory_store() == 0);

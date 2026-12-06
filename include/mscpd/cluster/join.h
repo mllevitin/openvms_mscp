@@ -39,7 +39,10 @@ struct mscpd_join {
     struct mscpd_cluster_member members[MSCPD_CLUSTER_SLOTS];
     uint16_t previous_sequence[MSCPD_CLUSTER_SLOTS];
     uint8_t vector_received[MSCPD_CLUSTER_VECTOR_BYTES];
-    struct mscpd_cluster_join proposal;
+    struct mscpd_cluster_join proposal; /* Original phase-one JOIN. */
+    uint32_t membership_sequence;
+    uint16_t quorum, expected_votes;
+    uint8_t rebuild_type;
     uint16_t rebuild_sequence, directory_sequence, partial_sequence; /* Committed generations. */
     enum mscpd_join_barrier barrier;
     uint32_t released_step, ready_response_id;

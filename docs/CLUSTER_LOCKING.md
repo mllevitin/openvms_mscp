@@ -503,3 +503,12 @@ member left, the coordinator proposed the two surviving members and a
 directory rebuild. The topology reply encoder reproduced the captured
 response fields on Linux x86-64 and NetBSD amd64. In a separate live run, the
 Unix client still exited when the connection to its OpenVMS master closed.
+
+The membership library stages a removal against the last committed view.
+It checks the coordinator's full CSID, the transaction number, the cluster
+formation and the extended membership sequence. The proposed set must
+include the receiver and the coordinator and fit both reported maps. An
+UNLOCK before commitment discards the proposal. Phase two removes the
+departed slots, advances the rebuild generations and starts barrier one.
+Granting application locks requires a quorate membership and completion
+of the node's own recovery work.

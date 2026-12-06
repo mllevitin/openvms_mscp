@@ -228,6 +228,10 @@ enum mscpd_wire_status mscpd_join_phase_two(struct mscpd_join *join, struct mscp
     join->rebuild_sequence = full;
     join->directory_sequence = directory;
     join->partial_sequence = partial;
+    join->membership_sequence = join->proposal.membership_sequence + UINT32_C(1);
+    join->quorum = join->proposal.quorum;
+    join->expected_votes = join->proposal.expected_votes;
+    join->rebuild_type = join->proposal.rebuild_type;
     join->phase = MSCPD_JOIN_REBUILD;
     return MSCPD_WIRE_OK;
 }
