@@ -125,7 +125,7 @@ enum mscpd_dlm_lock_result { MSCPD_DLM_REPLY_GRANTED = 0xfa, MSCPD_DLM_REPLY_QUE
 struct mscpd_dlm_lock_reply {
     enum mscpd_dlm_lock_result result;
     uint16_t rebuild_sequence, directory_sequence, lock_status_high;
-    uint32_t master_lock, process_lock;
+    uint32_t master_lock, process_lock, value_sequence;
     bool value_invalid;
     uint8_t value[16];
 };
@@ -186,6 +186,10 @@ enum mscpd_wire_status mscpd_dlm_decode_root_reply(struct mscpd_span input, stru
 enum mscpd_wire_status mscpd_dlm_encode_root_reply(uint16_t sequence, uint16_t acknowledged, uint32_t response_id,
     uint16_t rebuild_sequence, uint16_t directory_sequence, const struct mscpd_directory_route *route,
     struct mscpd_mut_span output);
+
+/* A conflicting lookup waits on this move's original rebuild generations. */
+enum mscpd_wire_status mscpd_dlm_encode_remaster_wait(uint16_t sequence, uint16_t ack, uint32_t response_id,
+    uint16_t rebuild, uint16_t directory, uint16_t original_rebuild, uint16_t original_partial, struct mscpd_mut_span output);
 
 /* Normal P27 resource remastering uses the partial rebuild generation.
  * The resource name is binary and borrowed from the input message. */

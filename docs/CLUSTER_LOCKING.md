@@ -246,8 +246,21 @@ proposed master receives `RETRY`. Requests from other members are redirected
 to the proposed master. On START the directory changes the recorded CSID and
 sends `RM_RBLD_DONE` to the new master with a zero expected count. The new
 master's `RM_COMPLETE` releases the entry for removal. The old master cannot
-remove the entry during the transfer. A Unix process that owns a lock on the
-moving tree also needs to rebuild its process copy.
+remove the entry during the transfer. When the elected master is a Unix member holding a full-range EX on the
+root, it pins the resource on RM_REQ and defers local release until it has
+resumed the participants. It freezes remote activity on SHUTDOWN and restores
+the same process lock on PREPARE. It retains the 16-byte value,
+validity flag and sequence, comparing sequence numbers across wrap. It counts
+DONE messages independently of their arrival order. After receiving the count
+from the old master and all expected DONEs, it serves remote requests and
+sends COMPLETE to the participating members. The local application resumes
+after their correlated replies.
+
+OpenVMS Alpha verified the Unix master CSID via GETLKI after its own EX waited
+for the original Unix holder to release. The exercised tree had a single
+granted lock during transfer. Rebuilding additional remote process copies
+already on the tree and recovering it after the old master's departure require
+separate protocol paths.
 
 ### Root lookup and directory removal
 

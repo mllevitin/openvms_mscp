@@ -85,16 +85,18 @@ static int test_process_lock(void)
     CHECK(memcmp(b, expected, out.size) == 0 && storage[0] == 0xa7 && storage[sizeof(storage)-1U] == 0xa7);
     b[4] = 37; b[8] = 0x82; b[9] = 1; b[34] = 0xfb; b[30] = 2;
     memset(b + 36, 0xec, 16);
+    CHECK(mscpd_wire_write_le32(out, 52U, UINT32_C(0xef014382)) == MSCPD_WIRE_OK);
     struct mscpd_dlm_lock_reply reply = {0};
     for (size_t n = 0; n < in.size; ++n) {
         CHECK(mscpd_dlm_decode_lock_reply((struct mscpd_span){b,n}, &reply) == MSCPD_WIRE_TRUNCATED);
     }
     CHECK(mscpd_dlm_decode_lock_reply(in, &reply) == MSCPD_WIRE_OK);
-    CHECK(reply.result == MSCPD_DLM_REPLY_QUEUED && !reply.value_invalid && reply.value[0] == 0);
+    CHECK(reply.result == MSCPD_DLM_REPLY_QUEUED && !reply.value_invalid && reply.value[0] == 0 && reply.value_sequence == 0);
     CHECK(reply.process_lock == lock.process_lock && reply.master_lock == lock.master_lock);
     CHECK(reply.rebuild_sequence == lock.rebuild_sequence && reply.directory_sequence == lock.directory_sequence);
     b[34] = 0xfa;
     CHECK(mscpd_dlm_decode_lock_reply(in, &reply) == MSCPD_WIRE_OK && reply.value_invalid);
+    CHECK(reply.value_sequence == UINT32_C(0xef014382));
     CHECK(reply.result == MSCPD_DLM_REPLY_GRANTED && reply.lock_status_high == lock.lock_status_high);
     CHECK(memcmp(reply.value, b + 36, 16) == 0);
     b[34] = 0xf9;
@@ -360,6 +362,14 @@ static int test_remaster_messages(void)
     CHECK(value.process_lock == 0xf0000023U && value.master_lock == 0x80000001U);
     p[30] = 0U; CHECK(mscpd_dlm_decode_remaster_value(input, &value) == MSCPD_WIRE_OK && !value.invalid);
     memset(p+24U, 0, 4U); CHECK(mscpd_dlm_decode_remaster_value(input, &value) == MSCPD_WIRE_INVALID);
+    CHECK(storage[0] == 0xe7U && storage[sizeof(storage)-1U] == 0xe7U);
+    CHECK(mscpd_dlm_encode_remaster_wait(11U, 9U, 0x89U, 1U, 7U, 0xabcdU, 0x8172U, out) == MSCPD_WIRE_OK);
+    CHECK(p[8] == 0x82U && p[9] == MSCPD_DLM_NEW_LOCK && p[4] == 0x89U && p[34] == 0xf7U);
+    CHECK(p[35] == 0xcdU && p[36] == 0xabU && p[37] == 0x72U && p[38] == 0x81U);
+    for (size_t n = 0; n < out.size; ++n) {
+        CHECK(mscpd_dlm_encode_remaster_wait(11U, 9U, 0x89U, 1U, 7U, 1U, 2U,
+            (struct mscpd_mut_span){p, n}) == MSCPD_WIRE_NO_SPACE);
+    }
     CHECK(storage[0] == 0xe7U && storage[sizeof(storage)-1U] == 0xe7U);
     return 0;
 }

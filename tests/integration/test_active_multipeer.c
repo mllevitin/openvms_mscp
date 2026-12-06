@@ -3429,6 +3429,53 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
     destroy_peer_protocols(&runtime);
 }
 
+static void test_remaster_participants(void)
+{
+    struct mscpd_join join = {.rebuild_sequence = 7U, .directory_sequence = 8U, .partial_sequence = 11U};
+    struct active_runtime runtime = {.admission = &join, .lock_phase = LOCK_HELD};
+    struct active_peer *old = &runtime.peers[0], *directory = &runtime.peers[1];
+    old->runtime = directory->runtime = &runtime;
+    runtime.peer_count = 2;
+    old->remote_ppd_incarnation = join.members[2].identity.incarnation = 7U;
+    directory->remote_ppd_incarnation = join.members[4].identity.incarnation = 19U;
+    uint32_t old_csid = join.members[2].csid = 0x10002U;
+    uint32_t directory_csid = join.members[4].csid = 0x20004U;
+    struct active_remaster *move = &runtime.remaster;
+    move->old_master = old_csid;
+    move->phase = RM_REBUILDING;
+    const uint8_t name[] = {0x80U, 0U, 'T'};
+    struct mscpd_dlm_remaster done = {.header = {.function = MSCPD_DLM_RM_RBLD_DONE}, .rebuild_sequence = 7U,
+        .partial_sequence = 10U, .name = {name, sizeof(name)}, .access_mode = 3U};
+    CHECK(mscpd_dlm_root_hash(0U, 3U, done.name, &done.hash) == MSCPD_WIRE_OK);
+    CHECK(remaster_owner(directory, &done) && !move->received); /* old partial generation */
+    done.partial_sequence = 11U;
+    done.expected_done = 2U;
+    CHECK(!remaster_owner(directory, &done) && !move->received); /* only the old master supplies the count */
+    done.expected_done = 0U;
+    move->member[4].csid = directory_csid; /* this member also made a lookup during SHUTDOWN */
+    CHECK(remaster_owner(directory, &done) && move->received == 1U && !move->expected);
+    CHECK(!remaster_owner(directory, &done) && move->received == 1U);
+    /* The old master may report before other participants. Do not complete
+     * until the advertised number of independent DONEs has arrived. */
+    done.expected_done = 3U;
+    CHECK(remaster_owner(old, &done) && move->expected == 3U && move->received == 2U);
+    move->phase = RM_RESUMING;
+    move->member[2].response_id = 81U;
+    move->member[4].response_id = 87U;
+    move->pending = 2U;
+    uint8_t bytes[MSCPD_DLM_P27_SIZE];
+    struct mscpd_mut_span out = {bytes, sizeof(bytes)};
+    struct mscpd_span in = {bytes, sizeof(bytes)};
+    CHECK(mscpd_dlm_encode_remaster_reply(2U, 1U, 87U, 7U, 11U, MSCPD_RM_ACK, out) == MSCPD_WIRE_OK);
+    CHECK(!remaster_acknowledged(old, in) && move->pending == 2U);
+    CHECK(remaster_acknowledged(directory, in) && move->pending == 1U);
+    CHECK(!remaster_acknowledged(directory, in) && move->pending == 1U);
+    CHECK(mscpd_dlm_encode_remaster_reply(3U, 2U, 81U, 7U, 12U, MSCPD_RM_ACK, out) == MSCPD_WIRE_OK);
+    CHECK(!remaster_acknowledged(old, in) && move->pending == 1U);
+    CHECK(mscpd_dlm_encode_remaster_reply(4U, 2U, 81U, 7U, 11U, MSCPD_RM_ACK, out) == MSCPD_WIRE_OK);
+    CHECK(remaster_acknowledged(old, in) && move->phase == RM_IDLE);
+}
+
 static void test_remote_process_lock(void)
 {
     struct mscpd_join join = {.phase = MSCPD_JOIN_REBUILD, .released_step = 12U, .directory_sequence = 8U};
@@ -3618,6 +3665,7 @@ int main(void)
     test_advertised_identity();
     test_incoming_member_reconnect();
     test_remote_process_lock();
+    test_remaster_participants();
     test_cluster_connect(PROBE_ACCEPT);
     test_cluster_connect(PROBE_RECEIVE_STATUS);
     test_cluster_connect(PROBE_INCOMPLETE_STATUS);

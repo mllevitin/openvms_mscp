@@ -78,6 +78,47 @@ bool mscpd_master_start(struct mscpd_dlm_master *master, uint16_t rebuild, uint1
     return mscpd_dlm_request(&master->root.locks, &master->local, MSCPD_LOCK_EX, false, false) == MSCPD_LOCK_SUCCESS;
 }
 
+bool mscpd_master_restore_local(struct mscpd_dlm_master *master, uint16_t rebuild, uint16_t directory,
+    const struct mscpd_dlm_grant *held)
+{
+    if (!master || master->next_id || master->local.resource || !held || !held->master_lock || !held->process_lock
+        || held->granted_mode > MSCPD_LOCK_EX || held->granted_start || held->granted_end != UINT32_MAX) {
+        return false;
+    }
+    struct mscpd_master_resource *root = &master->root;
+    if (mscpd_dlm_request(&root->locks, &master->local,
+            (enum mscpd_lock_mode)held->granted_mode, true, false) != MSCPD_LOCK_SUCCESS) {
+        return false;
+    }
+    root->value_sequence = held->value_sequence;
+    root->locks.value_invalid = held->value_invalid;
+    memcpy(root->locks.value, held->value, sizeof(root->locks.value));
+    master->local.use_value = true;
+    master->local.value_invalid = held->value_invalid;
+    memcpy(master->local.value, held->value, sizeof(master->local.value));
+    master->next_id = 1U;
+    master->rebuild = rebuild;
+    master->directory = directory;
+    return true;
+}
+
+bool mscpd_dlm_update_remaster_value(struct mscpd_dlm_grant *held, const struct mscpd_dlm_remaster_value *update)
+{
+    if (!held || !update || !held->master_lock || !held->process_lock
+        || held->master_lock != update->master_lock || held->process_lock != update->process_lock) {
+        return false;
+    }
+    /* Signed 32-bit sequence difference, expressed without signed overflow
+     * or an implementation-defined unsigned-to-signed conversion. */
+    uint32_t ahead = update->value_sequence - held->value_sequence;
+    if (ahead != 0U && ahead <= INT32_MAX) {
+        memcpy(held->value, update->value, sizeof(held->value));
+        held->value_invalid = update->invalid;
+        held->value_sequence = update->value_sequence;
+    }
+    return true;
+}
+
 bool mscpd_master_release(struct mscpd_dlm_master *master, const uint8_t value[16])
 {
     if (!mscpd_dlm_release(&master->local, value))

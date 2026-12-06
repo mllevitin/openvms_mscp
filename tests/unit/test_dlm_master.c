@@ -110,8 +110,51 @@ static int tree_test(void)
     return 0;
 }
 
+static int test_restore_local(void)
+{
+    struct mscpd_dlm_grant held = {.master_lock = 91U, .process_lock = 31U,
+        .granted_mode = MSCPD_LOCK_EX, .granted_end = UINT32_MAX, .value_invalid = true,
+        .value_sequence = UINT32_MAX - 1U};
+    struct mscpd_dlm_remaster_value value = {.master_lock = 91U, .process_lock = 32U,
+        .value_sequence = 1U};
+    memset(value.value, 0xa5, sizeof(value.value));
+    CHECK(!mscpd_dlm_update_remaster_value(&held, &value) && held.value_invalid);
+    value.process_lock = held.process_lock;
+    CHECK(mscpd_dlm_update_remaster_value(&held, &value) && !held.value_invalid);
+    CHECK(held.value_sequence == 1U && !memcmp(value.value, held.value, sizeof(held.value)));
+    value.invalid = true;
+    memset(value.value, 0xbc, sizeof(value.value));
+    CHECK(mscpd_dlm_update_remaster_value(&held, &value) && !held.value_invalid);
+    value.value_sequence = UINT32_MAX;
+    CHECK(mscpd_dlm_update_remaster_value(&held, &value) && held.value[0] == 0xa5U);
+    value.value_sequence = UINT32_C(0x80000001);
+    CHECK(mscpd_dlm_update_remaster_value(&held, &value) && !held.value_invalid);
+    value.value_sequence = 2U;
+    CHECK(mscpd_dlm_update_remaster_value(&held, &value) && held.value_invalid);
+    for (unsigned int mode = MSCPD_LOCK_NL; mode <= MSCPD_LOCK_EX; ++mode) {
+        struct mscpd_dlm_master master = {0};
+        held.granted_mode = (uint8_t)mode;
+        held.granted_start = 1U;
+        CHECK(!mscpd_master_restore_local(&master, 7U, 9U, &held) && !master.next_id);
+        held.granted_start = 0U;
+        CHECK(mscpd_master_restore_local(&master, 7U, 9U, &held));
+        CHECK(!mscpd_master_restore_local(&master, 7U, 9U, &held));
+        CHECK(master.local.held == mode && master.local.state == MSCPD_LOCK_GRANTED);
+        CHECK(master.root.locks.held_count[mode] == 1U && master.root.value_sequence == 2U);
+        CHECK(master.local.value_invalid && !memcmp(master.local.value, value.value, sizeof(value.value)));
+        struct mscpd_dlm_lock observer = {0};
+        CHECK(mscpd_dlm_request(&master.root.locks, &observer, MSCPD_LOCK_NL, true, false) == MSCPD_LOCK_SUCCESS);
+        CHECK(mscpd_master_release(&master, NULL) && master.root.locks.held_count[mode] == (mode == MSCPD_LOCK_NL ? 1U : 0U));
+        CHECK(master.root.value_sequence == 2U && master.root.locks.value_invalid);
+        CHECK(mscpd_dlm_release(&observer, NULL));
+        mscpd_master_destroy(&master);
+    }
+    return 0;
+}
+
 int main(void)
 {
+    if (test_restore_local()) return 1;
     const uint32_t a = 0x10001, b = 0x10002, local = 0x20003, process = 0xaabbccdd;
     const uint8_t value[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     uint8_t rx[MSCPD_DLM_P27_SIZE + 1] = {0}, tx[MSCPD_DLM_P27_SIZE + 1] = {0};
