@@ -557,6 +557,30 @@ This test exercises applications on two native OpenVMS members. Verifying a
 Unix member as an application lock owner in the cycle requires running an
 owner on that member.
 
+### Deadlock at a process with a remote master
+
+Run `DLM_CYCLE LOCK_A LOCK_B witness` on the first member. Its additional NL
+lock establishes both root resources there. Start `DLM_CYCLE LOCK_B LOCK_A`
+on the other member, and confirm that both `HELD` lines report the same
+master. Enter `ARM` on both terminals. The second member now contributes a
+held process copy and a pending process copy to the same search.
+
+For a conversion cycle, use `DLM_CYCLE --convert LOCK_C` on each member.
+Wait for both `HELD` lines, then enter `ARM` on both terminals. Each process
+starts with PR and asks to convert that same lock to EX. The victim must
+report `SS$_DEADLOCK` with its original LKID still held in PR. Once it
+releases PR the other process must report `SS$_NORMAL` with its original
+LKID held in EX. Both participants query their actual modes with `SYS$GETLKIW`.
+Repeat with the other member starting first and a fresh resource name.
+
+### Deferred Unix application interface
+
+Exposing cluster locks to external Linux and NetBSD programs is on the
+backlog. The public C API and ABI, compatibility with Linux libdlm, and any
+operating-system interface will be decided in that work. Native cluster
+membership, lock messages, recovery and internal interoperability tests
+continue independently of this decision.
+
 ### A long wait on a remote process lock
 
 The member in the first slot of the committed lock directory issues timestamps
