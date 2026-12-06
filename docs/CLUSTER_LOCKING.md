@@ -180,7 +180,7 @@ lock directory weight, and software version.
 Select `--cluster-prepare` to exercise admission of a fresh, nonvoting Unix
 candidate into an existing cluster. Configure a separate Unix identity and a
 path to each current member. Each peer receives a candidate STATUS with zero
-votes, zero lock directory weight and no saved cluster generation. Once the
+votes and no saved cluster generation. The lock directory weight defaults to zero. Once the
 members report a common formation time, the client sends ENTER to the member
 with the highest advertised protocol version and ECO.
 
@@ -212,6 +212,14 @@ The directory slot for a resource is its unsigned 16-bit directory hash
 modulo the total number of slots. `mscpd_directory_lookup` returns the full
 CSID of the responsible directory node. The member runtime must use the
 committed view and the appropriate recovery state before routing a lock.
+
+The native Unix member accepts `--lock-directory-weight N` with `--cluster-join`.
+The range is 0 through 255, as reported by SYSGEN on VAX 7.3 and Alpha 8.3.
+The member publishes the same weight in its status before and after joining
+and uses it when computing its own share of the directory. If it supplies the
+only nonzero weight, it receives the entire directory. Directory weight also
+affects the OpenVMS choice of resource master when several nodes hold locks.
+Quorum continues to depend on the cluster votes.
 
 ### Registration during directory rebuild
 

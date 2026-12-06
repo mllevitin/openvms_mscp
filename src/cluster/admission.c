@@ -204,6 +204,7 @@ enum mscpd_wire_status mscpd_cm_candidate_status(const struct mscpd_candidate_st
         (void)mscpd_wire_write_le32(output, 44U, node->highest_transaction);
     }
     (void)mscpd_wire_write_le16(output, 20U, 1U);
+    (void)mscpd_wire_write_le16(output, 26U, node->lock_directory_weight);
     (void)mscpd_wire_write_le64(output, 64U, node->reference_time);
     (void)mscpd_wire_write_le32(output, 72U, node->vc_timeout_seconds);
     (void)mscpd_wire_write_le16(output, 76U, 1U);

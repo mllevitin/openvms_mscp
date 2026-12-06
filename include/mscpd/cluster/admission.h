@@ -40,6 +40,7 @@ struct mscpd_candidate_status {
     uint8_t software_version[8];
     uint64_t reference_time, formation_time, last_transition;
     uint16_t members;
+    uint8_t lock_directory_weight;
     bool quorate;
     uint32_t highest_transaction;
     uint32_t uptime_seconds, vc_timeout_seconds;

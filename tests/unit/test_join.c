@@ -259,7 +259,10 @@ static int test_admission(void)
     }
     CHECK(mscpd_cm_candidate_status(&node, &stream, out) == MSCPD_WIRE_OK);
     CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_OK);
-    CHECK(!report.member && report.members == 0U && report.node_votes == 0U);
+    CHECK(!report.member && report.members == 0U && report.node_votes == 0U && report.lock_directory_weight == 0U);
+    node.lock_directory_weight = UINT8_MAX;
+    CHECK(mscpd_cm_candidate_status(&node, &stream, out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_OK && report.lock_directory_weight == UINT8_MAX);
     CHECK(report.node_quorum == 1U && report.expected_votes == 1U && report.formation_time == 0U);
     CHECK(report.header.sequence == 1U && report.header.acknowledged == 1U);
     CHECK(memcmp(report.software_version, node.software_version, 8U) == 0);
@@ -275,6 +278,7 @@ static int test_admission(void)
         CHECK(mscpd_cluster_decode_p27_status(input, &report) == MSCPD_WIRE_OK);
         CHECK(report.member && report.members == node.members && report.formation_time == node.formation_time);
         CHECK(report.highest_transaction == node.highest_transaction && report.node_votes == 0U);
+        CHECK(report.lock_directory_weight == node.lock_directory_weight);
         CHECK(((input.data[12] & 0x20U) != 0U) == node.quorate);
         CHECK(mscpd_wire_read_le64(input, 36U, &reference) == MSCPD_WIRE_OK && reference == node.last_transition);
     }

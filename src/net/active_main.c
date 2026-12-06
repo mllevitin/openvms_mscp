@@ -110,6 +110,7 @@ struct active_options {
     bool discover_peers;
     uint8_t allocation_class;
     uint32_t duration_ms, reconnect_seconds;
+    uint8_t lock_directory_weight;
     bool run_forever;
     bool scs_probe;
     const char *lookup_process;
@@ -894,7 +895,7 @@ static void usage(const char *program)
         "[--remote2-mac MAC --remote2-system ID --remote2-scs-system ID]) "
         "--node-name NAME --cluster-password-file /ABS/PATH "
         "(--duration-ms N | --run-forever) "
-        "[--scs-probe | --tmscp-probe | --lookup-process NAME | --cluster-connect | --cluster-status | --cluster-prepare | --cluster-join [--reconnect-seconds N] "
+        "[--scs-probe | --tmscp-probe | --lookup-process NAME | --cluster-connect | --cluster-status | --cluster-prepare | --cluster-join [--reconnect-seconds N] [--lock-directory-weight N] "
         "[--cluster-wait-ex NAME [--release-on-input] | --cluster-master-ex NAME --release-on-input [--release-value HEX32]] | "
         "--mscp-read-only (--read-only-image /ABS/PATH | "
         "(--read-only-unit N:/ABS/PATH | "
@@ -1242,6 +1243,7 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
     bool profile = false;
     bool configured_writable = false;
     bool reconnect_option = false;
+    bool weight_option = false;
     bool legacy_image = false;
     bool explicit_units = false;
     bool remote2_mac = false;
@@ -1341,6 +1343,11 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
                 &result->duration_ms)) {
                 return false;
             }
+        } else if (strcmp(argv[index], "--lock-directory-weight") == 0 && index + 1 < argc) {
+            if (weight_option || !parse_u32(argv[++index], 0U, UINT8_MAX, &value))
+                return false;
+            weight_option = true;
+            result->lock_directory_weight = (uint8_t)value;
         } else if (strcmp(argv[index], "--reconnect-seconds") == 0 && index + 1 < argc) {
             if (reconnect_option || !parse_u32(argv[++index], 1U, UINT16_MAX, &result->reconnect_seconds)) {
                 return false;
@@ -1544,7 +1551,7 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
         result->maximum_peers = result->remote_count;
     }
     return profile
-        && (!reconnect_option || result->cluster_probe == CLUSTER_JOIN)
+        && (!(reconnect_option || weight_option) || result->cluster_probe == CLUSTER_JOIN)
         && (!result->release_on_input || result->lock_name != NULL)
         && (!result->master_ex || result->release_on_input)
         && (!result->has_release_value || result->master_ex)
@@ -4382,6 +4389,7 @@ static bool send_local_status(struct active_peer *peer)
     struct active_runtime *runtime = peer->runtime;
     uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
     struct mscpd_candidate_status node = {
+        .lock_directory_weight = runtime->options.lock_directory_weight,
         .reference_time = runtime->admission_reference_time,
         .uptime_seconds = (uint32_t)((runtime->now_ms - runtime->admission_start_ms) / 1000U),
         .vc_timeout_seconds = peer->transport_config.listen_timeout_ms / 1000U
@@ -4438,7 +4446,9 @@ static bool prepare_directory(struct active_runtime *runtime, const struct mscpd
     struct mscpd_dlm_directory directory;
     for (size_t slot = 0U; slot < MSCPD_CLUSTER_SLOTS; ++slot) {
         const struct mscpd_cluster_member *m = &join->members[slot];
-        if (m->csid == 0U || memcmp(m->identity.system_id, join->local.system_id, 6U) == 0) {
+        if (m->csid == 0U) continue;
+        if (memcmp(m->identity.system_id, join->local.system_id, 6U) == 0) {
+            weights[slot] = runtime->options.lock_directory_weight;
             continue;
         }
         size_t i;
