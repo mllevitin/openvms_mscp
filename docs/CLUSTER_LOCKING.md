@@ -299,7 +299,40 @@ The candidate serves the directory while the coordinator releases the
 recovery barriers and disconnects its SCS paths after step 12. This is a
 bounded diagnostic for a node with no local lock owners or mounted volumes.
 
-Linux x86-64 completed this exchange with OpenVMS VAX 7.3 and Alpha 8.3.
-Both peers registered resource masters with Linux during recovery. The
-diagnostic does not yet acquire an application lock. A live NetBSD run
-and coverage of a proposal cancelled by another participant remain open.
+Both Linux x86-64 and NetBSD amd64 completed this exchange with OpenVMS
+VAX 7.3 and Alpha 8.3. A coordinator UNLOCK before phase two ends the
+join probe unsuccessfully even if both SCS connections close normally.
+
+### Waiting for an OpenVMS lock from Unix
+
+The active client accepts `--cluster-join --cluster-wait-ex NAME` for a
+system-wide root resource (group zero, user access mode). NAME is case
+sensitive and occupies 1 to 31 bytes. In this version the OpenVMS master
+must already have registered the resource with the Unix node's directory
+during the join. A missing registration ends the probe unsuccessfully.
+
+After the twelfth recovery barrier the Unix process asks the registered
+master for EX and the 16-byte lock value. A queued response keeps the
+process waiting. An immediate grant or a matching asynchronous GRANTED
+allows it to use the value. The diagnostic prints valid values in hexadecimal.
+It then dequeues the lock without replacing its value. Success requires a
+cumulative acknowledgement covering DEQUEUE from the master and closure
+of both SCS paths. The master sends no separate lock-level DEQUEUE reply.
+
+Add `--release-on-input` to keep EX until standard input becomes readable
+or its writer closes. This permits an independent application to observe
+the held lock while Unix continues processing cluster traffic. A timeout
+or loss of the member before confirmed release returns an unsuccessful
+result. Use the configured duration to allow for both admission and waiting.
+
+All four combinations of Linux or NetBSD with a VAX or Alpha master
+queued behind an OpenVMS PR lock, received EX with the published value,
+and released it. In a three-node test an OpenVMS contender received
+SS$_NOTQUEUED while Linux held EX, then acquired EX and read the original
+value after normal release. When the Linux VM stopped with EX held, the
+surviving OpenVMS nodes granted the waiting conversion with SS$_VALNOTVALID.
+The contender published a replacement value and read it back.
+
+This probe supports one process-owned root lock per admission. Locally
+mastered resources, general application lock conversions, and recovery
+of Unix-owned locks across a change of master require further work.

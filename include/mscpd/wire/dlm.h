@@ -89,6 +89,23 @@ enum mscpd_wire_status mscpd_dlm_encode_grant(
     uint16_t sequence, uint16_t acknowledged, uint32_t response_id,
     const struct mscpd_dlm_grant *grant, struct mscpd_mut_span output);
 
+/* A master's NEWLOCK reply identifies the remote copy even when queued.
+ * Value bytes are defined only for an immediate grant. */
+enum mscpd_dlm_lock_result { MSCPD_DLM_REPLY_GRANTED = 0xfa, MSCPD_DLM_REPLY_QUEUED = 0xfb };
+struct mscpd_dlm_lock_reply {
+    enum mscpd_dlm_lock_result result;
+    uint16_t rebuild_sequence, directory_sequence, lock_status_high;
+    uint32_t master_lock, process_lock;
+    bool value_invalid;
+    uint8_t value[16];
+};
+enum mscpd_wire_status mscpd_dlm_decode_lock_reply(struct mscpd_span input,
+    struct mscpd_dlm_lock_reply *reply);
+
+/* Release a granted remote lock without updating or invalidating its value. */
+enum mscpd_wire_status mscpd_dlm_encode_dequeue(uint16_t sequence, uint16_t acknowledged,
+    const struct mscpd_dlm_grant *lock, struct mscpd_mut_span output);
+
 /* A root resource is keyed by its group, access mode and counted binary name.
  * The sending cluster member supplies its identity through the SCS path. */
 struct mscpd_dlm_enter_dir {

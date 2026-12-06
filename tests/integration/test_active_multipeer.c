@@ -3410,6 +3410,56 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
     destroy_peer_protocols(&runtime);
 }
 
+static void test_remote_process_lock(void)
+{
+    struct mscpd_join join = {.phase = MSCPD_JOIN_REBUILD, .released_step = 12U, .directory_sequence = 8U};
+    struct active_runtime runtime = {.admission = &join, .lock_phase = LOCK_REQUESTED, .lock_response_id = 37U};
+    struct active_peer *master = &runtime.peers[0], *other = &runtime.peers[1];
+    master->runtime = other->runtime = &runtime;
+    runtime.options.release_on_input = true;
+    runtime.process_lock.process_lock = 49U;
+    runtime.lock_master = master;
+    master->cluster_link.connected = other->cluster_link.connected = true;
+    uint8_t b[MSCPD_DLM_P27_SIZE] = {
+        [4] = 37, [8] = 0x82, 1, [14] = 8, [20] = 21, [24] = 49, [34] = 0xfb
+    };
+    const struct mscpd_span in = {b, sizeof(b)};
+    struct mscpd_cluster_header h;
+    CHECK(mscpd_cluster_decode_header(in, &h) == MSCPD_WIRE_OK);
+    CHECK(!process_lock_message(other, in, &h));
+    ++h.response_id;
+    CHECK(!process_lock_message(master, in, &h));
+    --h.response_id;
+    ++b[14];
+    CHECK(!process_lock_message(master, in, &h));
+    --b[14];
+    ++b[24];
+    CHECK(!process_lock_message(master, in, &h));
+    --b[24];
+    CHECK(runtime.lock_phase == LOCK_REQUESTED && runtime.process_lock.master_lock == 0U);
+    CHECK(process_lock_message(master, in, &h) && runtime.lock_phase == LOCK_WAITING);
+    CHECK(!process_lock_message(master, in, &h));
+    b[4] = 0U; b[8] = 2U; b[9] = 2U;
+    b[30] = b[31] = 5U; memset(b + 116, 0xff, 4);
+    b[36] = 0xbb;
+    CHECK(mscpd_cluster_decode_header(in, &h) == MSCPD_WIRE_OK);
+    ++b[20];
+    CHECK(!process_lock_message(master, in, &h));
+    --b[20];
+    ++b[12];
+    CHECK(!process_lock_message(master, in, &h));
+    --b[12];
+    CHECK(!process_lock_message(other, in, &h));
+    CHECK(process_lock_message(master, in, &h) && runtime.lock_phase == LOCK_HELD);
+    CHECK(runtime.process_lock.value[0] == 0xbb && !process_lock_message(master, in, &h));
+    runtime.lock_phase = LOCK_REQUESTED;
+    b[4] = 37U; b[8] = 0x82; b[9] = 1U; b[34] = 0xfa; b[30] = 2U;
+    CHECK(mscpd_cluster_decode_header(in, &h) == MSCPD_WIRE_OK);
+    CHECK(process_lock_message(master, in, &h));
+    CHECK(runtime.lock_phase == LOCK_HELD && runtime.process_lock.value_invalid);
+    CHECK(runtime.process_lock.granted_mode == 5U && runtime.process_lock.granted_end == UINT32_MAX);
+}
+
 static void test_advertised_identity(void)
 {
     struct active_runtime runtime;
@@ -3465,6 +3515,7 @@ int main(void)
     test_runtime_file_preflight();
     test_multiunit_runtime_initialization();
     test_advertised_identity();
+    test_remote_process_lock();
     test_cluster_connect(PROBE_ACCEPT);
     test_cluster_connect(PROBE_RECEIVE_STATUS);
     test_cluster_connect(PROBE_INCOMPLETE_STATUS);

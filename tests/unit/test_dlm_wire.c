@@ -8,6 +8,52 @@
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; } } while (0)
 
+static int test_process_lock(void)
+{
+    uint8_t storage[MSCPD_DLM_P27_SIZE + 2U];
+    uint8_t *b = storage + 1U;
+    const struct mscpd_span in = {b, MSCPD_DLM_P27_SIZE};
+    const struct mscpd_mut_span out = {b, MSCPD_DLM_P27_SIZE};
+    const uint8_t expected[MSCPD_DLM_P27_SIZE] = {
+        [0] = 9, 8, 7, 6, [8] = 2, 3, [12] = 1, 2, 3, 4,
+        [20] = 5, 6, 7, 8, 9, 10, 11, 12, [31] = 5, [86] = 13, 14,
+        [116] = 0xff, 0xff, 0xff, 0xff
+    };
+    memset(storage, 0xa7, sizeof(storage));
+    struct mscpd_dlm_grant lock = {
+        .master_lock = 0x08070605, .process_lock = 0x0c0b0a09,
+        .rebuild_sequence = 0x0201, .directory_sequence = 0x0403,
+        .granted_mode = 5U, .lock_status_high = 0x0e0d, .granted_end = UINT32_MAX
+    };
+    for (size_t n = 0; n < out.size; ++n) {
+        CHECK(mscpd_dlm_encode_dequeue(1, 0, &lock, (struct mscpd_mut_span){b,n}) == MSCPD_WIRE_NO_SPACE);
+        CHECK(b[0] == 0xa7);
+    }
+    CHECK(mscpd_dlm_encode_dequeue(0x0809, 0x0607, &lock, out) == MSCPD_WIRE_OK);
+    CHECK(memcmp(b, expected, out.size) == 0 && storage[0] == 0xa7 && storage[sizeof(storage)-1U] == 0xa7);
+    b[4] = 37; b[8] = 0x82; b[9] = 1; b[34] = 0xfb; b[30] = 2;
+    memset(b + 36, 0xec, 16);
+    struct mscpd_dlm_lock_reply reply = {0};
+    for (size_t n = 0; n < in.size; ++n) {
+        CHECK(mscpd_dlm_decode_lock_reply((struct mscpd_span){b,n}, &reply) == MSCPD_WIRE_TRUNCATED);
+    }
+    CHECK(mscpd_dlm_decode_lock_reply(in, &reply) == MSCPD_WIRE_OK);
+    CHECK(reply.result == MSCPD_DLM_REPLY_QUEUED && !reply.value_invalid && reply.value[0] == 0);
+    CHECK(reply.process_lock == lock.process_lock && reply.master_lock == lock.master_lock);
+    CHECK(reply.rebuild_sequence == lock.rebuild_sequence && reply.directory_sequence == lock.directory_sequence);
+    b[34] = 0xfa;
+    CHECK(mscpd_dlm_decode_lock_reply(in, &reply) == MSCPD_WIRE_OK && reply.value_invalid);
+    CHECK(reply.result == MSCPD_DLM_REPLY_GRANTED && reply.lock_status_high == lock.lock_status_high);
+    CHECK(memcmp(reply.value, b + 36, 16) == 0);
+    b[34] = 0xf9;
+    CHECK(mscpd_dlm_decode_lock_reply(in, &reply) == MSCPD_WIRE_UNSUPPORTED);
+    b[34] = 0xfb;
+    memset(b + 20, 0, 4);
+    CHECK(mscpd_dlm_decode_lock_reply(in, &reply) == MSCPD_WIRE_INVALID);
+    CHECK(reply.result == MSCPD_DLM_REPLY_GRANTED);
+    return 0;
+}
+
 static int test_grant(void)
 {
     static const uint8_t expected[MSCPD_DLM_GRANT_SIZE] = {
@@ -246,6 +292,7 @@ int main(void)
     CHECK(mscpd_dlm_decode_new_lock(input, &lock) == MSCPD_WIRE_INVALID);
     CHECK(test_root_request() == 0);
     CHECK(test_grant() == 0);
+    CHECK(test_process_lock() == 0);
     CHECK(test_enter_dir() == 0);
     CHECK(test_directory_routing() == 0);
     puts("DLM wire tests passed");

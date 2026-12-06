@@ -190,6 +190,12 @@ static int test_admission(void)
     CHECK(bytes[0] == 0xeeU && bytes[sizeof(bytes)-1U] == 0xeeU);
     CHECK(mscpd_cm_ack(&stream, out) == MSCPD_WIRE_OK && out.data[8] == 4U && out.data[4] == 0U);
     CHECK(!mscpd_cm_ack_due(&stream, 3U));
+    CHECK(mscpd_cm_ack_covers(0U, 1U, 1U));
+    CHECK(!mscpd_cm_ack_covers(7U, 7U, 7U));
+    CHECK(!mscpd_cm_ack_covers(7U, 10U, 11U));
+    CHECK(mscpd_cm_ack_covers(UINT16_MAX - 1U, 1U, UINT16_MAX));
+    CHECK(mscpd_cm_ack_covers(UINT16_MAX, 2U, 1U));
+    CHECK(!mscpd_cm_ack_covers(UINT16_MAX, 2U, 0U));
     stream.received = UINT16_MAX;
     stream.sent = 1U;
     stream.peer_ack = UINT16_MAX;

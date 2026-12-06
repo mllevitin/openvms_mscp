@@ -28,6 +28,12 @@ bool mscpd_cm_received(struct mscpd_cm_stream *stream, const struct mscpd_cluste
     return true;
 }
 
+bool mscpd_cm_ack_covers(uint16_t previous, uint16_t acknowledged, uint16_t sequence)
+{
+    return sequence != 0U && acknowledged != 0U && sequence != previous
+        && distance(previous, sequence) <= distance(previous, acknowledged);
+}
+
 bool mscpd_cm_ack_due(const struct mscpd_cm_stream *stream, uint8_t peer_limit)
 {
     return stream != NULL && peer_limit != 0U && distance(stream->last_ack_sent, stream->received) >= peer_limit;

@@ -14,6 +14,8 @@ struct mscpd_cm_stream {
  * Commit the transmit sequence only after SCS takes the outbound buffer. */
 uint16_t mscpd_cm_next(uint16_t sequence);
 bool mscpd_cm_received(struct mscpd_cm_stream *stream, const struct mscpd_cluster_header *header);
+/* Whether an accepted cumulative ACK newly covers this sequence. */
+bool mscpd_cm_ack_covers(uint16_t previous, uint16_t acknowledged, uint16_t sequence);
 bool mscpd_cm_ack_due(const struct mscpd_cm_stream *stream, uint8_t peer_limit);
 
 struct mscpd_candidate_status {
