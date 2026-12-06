@@ -548,3 +548,24 @@ waiter received the lock with an invalid value block, published a replacement
 and verified all 16 bytes. The restarted Unix executable kept its PID, joined
 under a different incarnation and obtained a fresh exclusive lock with the
 published bytes. Fault injection is confined to the test build.
+
+### Acknowledged CM messages
+
+Each CM peer owns a FIFO of transmitted P27 messages. A cumulative CM
+acknowledgement frees the corresponding transport copies. A DLM request
+that expects a reply keeps its response ID and lock state until the DLM
+operation completes. The send sequence skips zero. The sender keeps the
+unacknowledged span within the positive range of a signed 16-bit sequence
+difference, including wrap.
+
+For a short reconnect to the same member incarnation, the stream accepts
+the peer's last received sequence and selects the remaining messages in
+order. Replay preserves their request IDs and send sequences and refreshes
+the cumulative acknowledgement in each header. If the transport stops
+accepting data, replay retains the first unsent entry. Another reconnect
+uses the peer's newly confirmed position. A fresh CM incarnation starts
+with an empty stream.
+
+The stream tests cover these replay rules. Recovery of a running Unix lock
+holder across a path break also requires reconnect negotiation in the
+membership runtime.

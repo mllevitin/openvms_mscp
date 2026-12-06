@@ -3,6 +3,7 @@
  */
 #include "mscpd/cluster/admission.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 uint16_t mscpd_cm_next(uint16_t sequence)
@@ -16,15 +17,107 @@ static unsigned int distance(uint16_t from, uint16_t to)
     return to >= from ? (unsigned int)to - from : (unsigned int)UINT16_MAX - from + to;
 }
 
+void mscpd_cm_stream_clear(struct mscpd_cm_stream *stream)
+{
+    free(stream->saved);
+    *stream = (struct mscpd_cm_stream){0};
+}
+
+static bool reserve_message(struct mscpd_cm_stream *stream)
+{
+    if (stream->count < stream->capacity) {
+        return true;
+    }
+    /* The signed 16-bit ordering bound in mscpd_cm_send also bounds capacity. */
+    size_t capacity = stream->capacity ? 2U * stream->capacity : 1U;
+    uint8_t (*saved)[MSCPD_CLUSTER_P27_MESSAGE_SIZE] = malloc(capacity * sizeof(*saved));
+    if (saved == NULL) {
+        return false;
+    }
+    if (stream->count != 0U) {
+        size_t first = stream->capacity - stream->head;
+        memcpy(saved, stream->saved + stream->head, first * sizeof(*saved));
+        memcpy(saved + first, stream->saved, stream->head * sizeof(*saved));
+    }
+    free(stream->saved);
+    stream->saved = saved;
+    stream->capacity = capacity;
+    stream->head = 0U;
+    return true;
+}
+
+bool mscpd_cm_send(struct mscpd_cm_stream *stream, struct mscpd_span message,
+    mscpd_cm_emit emit, void *context)
+{
+    uint16_t sequence, ack;
+    if (stream == NULL || emit == NULL || message.size != MSCPD_CLUSTER_P27_MESSAGE_SIZE
+        || mscpd_wire_read_le16(message, 0U, &sequence) != MSCPD_WIRE_OK
+        || mscpd_wire_read_le16(message, 2U, &ack) != MSCPD_WIRE_OK
+        || sequence != mscpd_cm_next(stream->sent) || ack != stream->received
+        || (uint16_t)(sequence - stream->peer_ack) > INT16_MAX
+        || stream->replay_remaining != 0U || !reserve_message(stream)) {
+        return false;
+    }
+    size_t slot = (stream->head + stream->count) % stream->capacity;
+    memcpy(stream->saved[slot], message.data, message.size);
+    if (!emit(context, message)) {
+        return false;
+    }
+    ++stream->count;
+    stream->sent = sequence;
+    stream->last_ack_sent = ack;
+    return true;
+}
+
+static bool acknowledge(struct mscpd_cm_stream *stream, uint16_t ack)
+{
+    size_t advance = distance(stream->peer_ack, ack);
+    if ((ack == 0U && stream->peer_ack != 0U)
+        || advance > stream->count - stream->replay_remaining) {
+        return false;
+    }
+    if (advance != 0U) {
+        stream->head = (stream->head + advance) % stream->capacity;
+        stream->count -= advance;
+        stream->peer_ack = ack;
+    }
+    return true;
+}
+
+bool mscpd_cm_resume(struct mscpd_cm_stream *stream, uint16_t last_received)
+{
+    if (stream == NULL || !acknowledge(stream, last_received)) {
+        return false;
+    }
+    stream->replay_remaining = stream->count;
+    return true;
+}
+
+bool mscpd_cm_replay(struct mscpd_cm_stream *stream, mscpd_cm_emit emit, void *context)
+{
+    if (stream == NULL || emit == NULL) {
+        return false;
+    }
+    while (stream->replay_remaining != 0U) {
+        size_t slot = (stream->head + stream->count - stream->replay_remaining) % stream->capacity;
+        struct mscpd_mut_span message = {stream->saved[slot], sizeof(stream->saved[slot])};
+        (void)mscpd_wire_write_le16(message, 2U, stream->received);
+        if (!emit(context, (struct mscpd_span){message.data, message.size})) {
+            return false;
+        }
+        stream->last_ack_sent = stream->received;
+        --stream->replay_remaining;
+    }
+    return true;
+}
+
 bool mscpd_cm_received(struct mscpd_cm_stream *stream, const struct mscpd_cluster_header *header)
 {
     if (stream == NULL || header == NULL || header->sequence != mscpd_cm_next(stream->received)
-        || (header->acknowledged == 0U && stream->peer_ack != 0U)
-        || distance(stream->peer_ack, header->acknowledged) > distance(stream->peer_ack, stream->sent)) {
+        || !acknowledge(stream, header->acknowledged)) {
         return false;
     }
     stream->received = header->sequence;
-    stream->peer_ack = header->acknowledged;
     return true;
 }
 

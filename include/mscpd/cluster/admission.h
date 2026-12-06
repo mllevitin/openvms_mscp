@@ -6,13 +6,26 @@
 
 #include "mscpd/cluster/join.h"
 
+typedef bool (*mscpd_cm_emit)(void *context, struct mscpd_span message);
+
+/* Owned by one pair of CM incarnations. Zero-initialize, never shallow-copy. */
 struct mscpd_cm_stream {
     uint16_t sent, received, peer_ack, last_ack_sent;
+    uint8_t (*saved)[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
+    size_t capacity, head, count, replay_remaining;
 };
 
 /* Each direction on a fresh SCS connection starts at one, skipping zero on wrap.
  * Commit the transmit sequence only after SCS takes the outbound buffer. */
 uint16_t mscpd_cm_next(uint16_t sequence);
+void mscpd_cm_stream_clear(struct mscpd_cm_stream *stream);
+bool mscpd_cm_send(struct mscpd_cm_stream *stream, struct mscpd_span message,
+    mscpd_cm_emit emit, void *context);
+/* Call only after a short reconnect to the same committed member incarnation.
+ * This cumulative ACK retires transport copies, independent of DLM replies. */
+bool mscpd_cm_resume(struct mscpd_cm_stream *stream, uint16_t last_received);
+/* Retry from the first unsent copy if the transport stops accepting data. */
+bool mscpd_cm_replay(struct mscpd_cm_stream *stream, mscpd_cm_emit emit, void *context);
 bool mscpd_cm_received(struct mscpd_cm_stream *stream, const struct mscpd_cluster_header *header);
 /* Whether an accepted cumulative ACK newly covers this sequence. */
 bool mscpd_cm_ack_covers(uint16_t previous, uint16_t acknowledged, uint16_t sequence);

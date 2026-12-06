@@ -128,6 +128,101 @@ static int test_barriers(struct mscpd_join *view)
     return 0;
 }
 
+static bool accept_message(void *context, struct mscpd_span message)
+{
+    (void)context;
+    return message.size == MSCPD_CLUSTER_P27_MESSAGE_SIZE;
+}
+
+struct cm_capture {
+    uint32_t first_id;
+    uint16_t sequence, ack;
+    unsigned int budget;
+};
+
+static bool check_retransmission(void *context, struct mscpd_span input)
+{
+    struct cm_capture *capture = context;
+    struct mscpd_cluster_header header;
+    if (capture->budget == 0U || mscpd_cluster_decode_header(input, &header) != MSCPD_WIRE_OK
+        || header.sequence != capture->sequence || header.acknowledged != capture->ack
+        || header.response_id != capture->first_id || input.data[24] != (uint8_t)header.response_id) {
+        return false;
+    }
+    --capture->budget;
+    capture->sequence = mscpd_cm_next(capture->sequence);
+    ++capture->first_id;
+    return true;
+}
+
+static bool send_numbered(struct mscpd_cm_stream *stream, uint32_t id)
+{
+    uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
+    struct mscpd_mut_span output = {bytes, sizeof(bytes)};
+    if (mscpd_cm_ack(stream, output) != MSCPD_WIRE_OK) {
+        return false;
+    }
+    (void)mscpd_wire_write_le32(output, 4U, id);
+    bytes[8] = MSCPD_CLUSTER_LOCK_MANAGER;
+    bytes[24] = (uint8_t)id;
+    return mscpd_cm_send(stream, (struct mscpd_span){bytes, sizeof(bytes)}, accept_message, NULL);
+}
+
+static int test_replay(void)
+{
+    struct mscpd_cm_stream stream = {.sent = 65529U, .peer_ack = 65529U, .received = 140U};
+    struct mscpd_cluster_header header = {.sequence = 141U, .acknowledged = 65532U};
+    struct cm_capture capture = {UINT32_C(0xac000007), 2U, 141U, 1U};
+    uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
+    struct mscpd_mut_span output = {bytes, sizeof(bytes)};
+    struct mscpd_span input = {bytes, sizeof(bytes)};
+    CHECK(mscpd_cm_ack(&stream, output) == MSCPD_WIRE_OK);
+    struct cm_capture reject = {0};
+    CHECK(!mscpd_cm_send(&stream, input, check_retransmission, &reject));
+    CHECK(stream.count == 0U && stream.sent == 65529U);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        CHECK(send_numbered(&stream, UINT32_C(0xac000000) + i));
+    }
+    CHECK(mscpd_cm_received(&stream, &header) && stream.count == 1U);
+    /* Grow a wrapped FIFO: the surviving entry is at the old final slot. */
+    for (uint32_t i = 4U; i < 11U; ++i) {
+        CHECK(send_numbered(&stream, UINT32_C(0xac000000) + i));
+    }
+    CHECK(stream.sent == 5U && stream.count == 8U);
+    CHECK(!mscpd_cm_resume(&stream, 0U) && !mscpd_cm_resume(&stream, 6U));
+    CHECK(!mscpd_cm_resume(&stream, 65531U) && stream.count == 8U);
+    CHECK(mscpd_cm_resume(&stream, 1U) && stream.count == 4U);
+    CHECK(!send_numbered(&stream, 123U));
+    CHECK(!mscpd_cm_replay(&stream, check_retransmission, &capture));
+    CHECK(stream.sent == 5U && stream.replay_remaining == 3U);
+    header.sequence = 142U;
+    header.acknowledged = 3U;
+    CHECK(!mscpd_cm_received(&stream, &header));
+    CHECK(!mscpd_cm_resume(&stream, 3U));
+    header.acknowledged = 2U;
+    CHECK(mscpd_cm_received(&stream, &header) && stream.count == 3U);
+    CHECK(mscpd_cm_resume(&stream, 2U));
+    capture.ack = 142U;
+    capture.budget = 3U;
+    CHECK(mscpd_cm_replay(&stream, check_retransmission, &capture));
+    CHECK(capture.budget == 0U && stream.last_ack_sent == 142U && stream.replay_remaining == 0U);
+    CHECK(mscpd_cm_replay(&stream, check_retransmission, &capture));
+    CHECK(mscpd_cm_resume(&stream, 5U) && stream.count == 0U && stream.sent == 5U);
+    CHECK(send_numbered(&stream, 123U) && stream.sent == 6U);
+    mscpd_cm_stream_clear(&stream);
+    CHECK(stream.saved == NULL && stream.sent == 0U && stream.count == 0U);
+    /* Signed word comparisons must remain unambiguous across zero. */
+    stream.sent = stream.peer_ack = 65534U;
+    for (uint32_t i = 0U; i < INT16_MAX - 1U; ++i) {
+        CHECK(send_numbered(&stream, i));
+    }
+    CHECK(!send_numbered(&stream, 0U));
+    CHECK(mscpd_cm_resume(&stream, stream.sent) && stream.count == 0U);
+    CHECK(send_numbered(&stream, 0U));
+    mscpd_cm_stream_clear(&stream);
+    return 0;
+}
+
 static int test_admission(void)
 {
     struct mscpd_cm_stream stream = {0};
@@ -161,7 +256,7 @@ static int test_admission(void)
     CHECK(memcmp(report.software_version, node.software_version, 8U) == 0);
     uint64_t reference;
     CHECK(mscpd_wire_read_le64(input, 64U, &reference) == MSCPD_WIRE_OK && reference == node.reference_time);
-    stream.sent = 1U;
+    CHECK(mscpd_cm_send(&stream, input, accept_message, NULL));
     CHECK(mscpd_cm_received(&stream, &incoming));
     CHECK(mscpd_cm_first_enter(&stream, out) == MSCPD_WIRE_OK);
     CHECK(mscpd_cluster_decode_header(input, &h) == MSCPD_WIRE_OK);
@@ -198,14 +293,17 @@ static int test_admission(void)
     CHECK(mscpd_cm_ack_covers(UINT16_MAX, 2U, 1U));
     CHECK(!mscpd_cm_ack_covers(UINT16_MAX, 2U, 0U));
     stream.received = UINT16_MAX;
-    stream.sent = 1U;
+    stream.sent = UINT16_MAX;
     stream.peer_ack = UINT16_MAX;
+    CHECK(mscpd_cm_ack(&stream, out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cm_send(&stream, input, accept_message, NULL));
     stream.last_ack_sent = UINT16_MAX;
     incoming.sequence = 1U;
     incoming.acknowledged = 0U;
     CHECK(!mscpd_cm_received(&stream, &incoming));
     incoming.acknowledged = 1U;
     CHECK(mscpd_cm_received(&stream, &incoming) && mscpd_cm_ack_due(&stream, 1U));
+    mscpd_cm_stream_clear(&stream);
     return 0;
 }
 
@@ -475,6 +573,7 @@ int main(void)
     CHECK(test_reconfig(4, false) == 0);
     CHECK(test_reconfig(3, true) == 0);
     CHECK(test_admission() == 0);
+    CHECK(test_replay() == 0);
     CHECK(test_directory() == 0);
     CHECK(test_directory_store() == 0);
     CHECK(test_directory_routing() == 0);

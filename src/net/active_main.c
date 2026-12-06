@@ -3714,7 +3714,7 @@ static bool open_remote_service(struct active_peer *peer)
         memcpy(open.local_process, "SCS$DIR_LOOKUP  ", sizeof(open.local_process));
         memcpy(open.remote_process, "SCS$DIRECTORY   ", sizeof(open.remote_process));
     }
-    peer->cm_stream = (struct mscpd_cm_stream){0};
+    mscpd_cm_stream_clear(&peer->cm_stream);
     peer->cm_has_status = false;
     peer->outbound_verified = false;
     peer->outbound_closed = false;
@@ -4113,22 +4113,23 @@ static void process_tmscp_action(
     }
 }
 
-static bool send_cm_message(struct active_peer *peer, const uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE])
+static bool transmit_cm_message(void *context, struct mscpd_span message)
 {
-    if (!member_path_consistent(peer)) {
-        return false;
-    }
+    struct active_peer *peer = context;
     enum mscpd_scs_session_status sent = mscpd_scs_session_send_application(peer->scs,
-        peer->outbound_connection, (struct mscpd_span){bytes, MSCPD_CLUSTER_P27_MESSAGE_SIZE},
-        peer->runtime->now_ms, process_scs_action, peer);
+        peer->outbound_connection, message, peer->runtime->now_ms, process_scs_action, peer);
     if (sent != MSCPD_SCS_SESSION_OK || peer->runtime->failed) {
         (void)fprintf(stderr, "layer=cluster node=%s action=send_failed scs=%s\n",
             peer->remote_node_name, mscpd_scs_session_status_name(sent));
         return false;
     }
-    peer->cm_stream.sent = mscpd_cm_next(peer->cm_stream.sent);
-    peer->cm_stream.last_ack_sent = peer->cm_stream.received;
     return true;
+}
+
+static bool send_cm_message(struct active_peer *peer, const uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE])
+{
+    return member_path_consistent(peer) && mscpd_cm_send(&peer->cm_stream,
+        (struct mscpd_span){bytes, MSCPD_CLUSTER_P27_MESSAGE_SIZE}, transmit_cm_message, peer);
 }
 
 /* Every configured path must have exchanged status before the candidate can
@@ -6269,6 +6270,7 @@ static void destroy_peer_protocols(struct active_runtime *runtime)
 
     for (index = 0U; index < runtime->peer_count; ++index) {
         discard_disk_output(&runtime->peers[index]);
+        mscpd_cm_stream_clear(&runtime->peers[index].cm_stream);
         mscpd_scs_session_destroy(runtime->peers[index].scs);
         runtime->peers[index].scs = NULL;
         mscpd_nisca_peer_destroy(runtime->peers[index].peer);
