@@ -26,6 +26,7 @@ struct mscpd_dlm_lock {
     struct mscpd_dlm_lock *next, *previous;
     enum mscpd_lock_state state;
     enum mscpd_lock_mode held, requested;
+    uint16_t priority, request_sequence;
     bool use_value;
     bool value_invalid;
     uint8_t value[16];
@@ -35,6 +36,7 @@ struct mscpd_dlm_queue {
 };
 struct mscpd_dlm_resource {
     size_t held_count[6];
+    uint16_t next_sequence;
     struct mscpd_dlm_queue waiting, converting;
     bool value_invalid;
     uint8_t value[16];
@@ -52,6 +54,11 @@ enum mscpd_lock_result mscpd_dlm_request(struct mscpd_dlm_resource *resource,
     struct mscpd_dlm_lock *lock, enum mscpd_lock_mode mode, bool no_queue, bool use_value);
 enum mscpd_lock_result mscpd_dlm_convert(struct mscpd_dlm_lock *lock,
     enum mscpd_lock_mode mode, bool no_queue, bool use_value);
+/* Reinsert a process copy during a rebuild. Incoming copies may arrive in
+ * any order. Defer next_grant until all participants finish the tree. */
+bool mscpd_dlm_restore(struct mscpd_dlm_resource *resource, struct mscpd_dlm_lock *lock,
+    enum mscpd_lock_state state, enum mscpd_lock_mode held, enum mscpd_lock_mode requested,
+    uint16_t priority, uint16_t sequence, bool bypass, bool use_value);
 bool mscpd_dlm_cancel_conversion(struct mscpd_dlm_lock *lock);
 bool mscpd_dlm_release(struct mscpd_dlm_lock *lock, const uint8_t value[16]);
 /* Run down one owner lock. Losing PW or EX invalidates the resource value. */

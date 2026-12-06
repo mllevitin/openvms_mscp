@@ -110,9 +110,34 @@ static bool lost_writer_value(void)
     return mscpd_dlm_release(&writer, NULL);
 }
 
+static bool restored_queue_order(void)
+{
+    struct mscpd_dlm_resource r = {0};
+    struct mscpd_dlm_lock writer = {0}, converting = {0}, older = {0}, newer = {0}, high = {0}, bypass = {0};
+    /* Rebuild in an order different from grant, conversion and request order. */
+    CHECK(mscpd_dlm_restore(&r, &newer, MSCPD_LOCK_WAITING, MSCPD_LOCK_NL, MSCPD_LOCK_EX, 4, 1, false, false));
+    CHECK(mscpd_dlm_restore(&r, &older, MSCPD_LOCK_WAITING, MSCPD_LOCK_NL, MSCPD_LOCK_EX, 4, 65534, false, false));
+    CHECK(mscpd_dlm_restore(&r, &high, MSCPD_LOCK_WAITING, MSCPD_LOCK_NL, MSCPD_LOCK_EX, 9, 2, false, false));
+    CHECK(mscpd_dlm_restore(&r, &bypass, MSCPD_LOCK_WAITING, MSCPD_LOCK_NL, MSCPD_LOCK_EX, 4, 200, true, false));
+    CHECK(r.next_sequence == 2); /* BYPASS does not advance the queue sequence. */
+    CHECK(mscpd_dlm_restore(&r, &writer, MSCPD_LOCK_GRANTED, MSCPD_LOCK_EX, MSCPD_LOCK_NL, 0, 0, false, false));
+    CHECK(writer.held == MSCPD_LOCK_EX && writer.requested == MSCPD_LOCK_NL);
+    CHECK(!mscpd_dlm_restore(&r, &converting, MSCPD_LOCK_CONVERTING, MSCPD_LOCK_PR, MSCPD_LOCK_EX, 1, 2, false, false));
+    CHECK(!converting.resource && !r.held_count[MSCPD_LOCK_PR]);
+    CHECK(mscpd_dlm_restore(&r, &converting, MSCPD_LOCK_CONVERTING, MSCPD_LOCK_NL, MSCPD_LOCK_EX, 1, 2, false, false));
+    CHECK(!mscpd_dlm_next_grant(&r) && mscpd_dlm_release(&writer, NULL));
+    struct mscpd_dlm_lock *order[] = {&converting, &high, &bypass, &older, &newer};
+    for (size_t i = 0; i < sizeof(order) / sizeof(order[0]); ++i) {
+        CHECK(mscpd_dlm_next_grant(&r) == order[i]);
+        CHECK(order[i]->held == MSCPD_LOCK_EX && !mscpd_dlm_next_grant(&r));
+        CHECK(mscpd_dlm_release(order[i], NULL));
+    }
+    return true;
+}
+
 int main(void)
 {
-    if (!mode_pairs() || !named_conversion() || !queue_order() || !lost_writer_value()) {
+    if (!mode_pairs() || !named_conversion() || !queue_order() || !lost_writer_value() || !restored_queue_order()) {
         return 1;
     }
     puts("DLM resource tests passed");

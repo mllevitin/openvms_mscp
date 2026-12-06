@@ -17,14 +17,14 @@ struct mscpd_master_resource {
     struct mscpd_master_copy *copies;
     uint32_t children, value_sequence;
     uint8_t length, name[31];
-    bool scheduled;
+    bool scheduled, rebuilt_value_current;
 };
 struct mscpd_dlm_master {
     struct mscpd_master_resource root, *ready;
     struct mscpd_dlm_lock local;
     struct mscpd_master_copy *copies;
     uint32_t next_id;
-    uint16_t rebuild, directory, request_sequence;
+    uint16_t rebuild, directory;
     bool pending_notifications;
 };
 
@@ -34,6 +34,13 @@ bool mscpd_master_start(struct mscpd_dlm_master *master, uint16_t rebuild, uint1
 bool mscpd_master_restore_local(struct mscpd_dlm_master *master, uint16_t rebuild, uint16_t directory,
     const struct mscpd_dlm_grant *held);
 bool mscpd_dlm_update_remaster_value(struct mscpd_dlm_grant *held, const struct mscpd_dlm_remaster_value *update);
+/* Rebuild a received process copy at the elected master. The caller checks
+ * tree identity and both generations before entering this path. */
+bool mscpd_master_restore_remote(struct mscpd_dlm_master *master, uint32_t sender,
+    const struct mscpd_dlm_rebuild_lock *request, uint16_t sequence, uint16_t ack,
+    uint32_t response_id, uint16_t partial, struct mscpd_mut_span output);
+/* Run tree fixup after all copies have arrived, before resuming peers. */
+void mscpd_master_finish_remaster(struct mscpd_dlm_master *master, bool local_value_current);
 bool mscpd_master_release(struct mscpd_dlm_master *master, const uint8_t value[16]);
 void mscpd_master_destroy(struct mscpd_dlm_master *master);
 

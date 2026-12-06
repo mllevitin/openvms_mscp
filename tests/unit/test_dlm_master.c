@@ -152,9 +152,58 @@ static int test_restore_local(void)
     return 0;
 }
 
+static int test_remote_rebuild(void)
+{
+    struct mscpd_dlm_master master = {0};
+    const uint8_t name[] = "copy";
+    struct mscpd_dlm_rebuild_lock copy = {
+        .request = {.name = {name, sizeof(name)-1}, .access_mode = 3, .process_id = 75,
+            .process_lock = 12, .requested_mode = MSCPD_LOCK_EX, .requested_end = UINT32_MAX},
+        .state = MSCPD_REBUILT_GRANTED, .granted_mode = MSCPD_LOCK_NL,
+        .granted_end = UINT32_MAX, .value_sequence = 17, .value = {0xf1}, .rebuild_flags = 4
+    };
+    uint8_t bytes[MSCPD_DLM_P27_SIZE+1];
+    struct mscpd_mut_span out = {bytes+1, sizeof(bytes)-1};
+    struct mscpd_span in = {out.data, out.size};
+    struct mscpd_dlm_rebuild_reply reply;
+    CHECK(mscpd_master_start(&master, 8, 2));
+    CHECK(mscpd_master_restore_remote(&master, 101, &copy, 1, 0, 9, 3, out));
+    CHECK(mscpd_dlm_decode_rebuilt_grant(in, 9, 12, &reply) == MSCPD_WIRE_OK);
+    CHECK(reply.rebuild_sequence == 8 && reply.partial_sequence == 3 && reply.master_lock);
+    CHECK(master.root.value_sequence == 17 && master.root.locks.value[0] == 0xf1);
+    CHECK(!mscpd_master_restore_remote(&master, 101, &copy, 2, 0, 10, 3, out));
+    copy.parent_process_lock = 12;
+    copy.parent_master_lock = reply.master_lock;
+    copy.request.process_lock = 13;
+    copy.granted_mode = MSCPD_LOCK_CR;
+    copy.rebuild_flags = 0;
+    CHECK(!mscpd_master_restore_remote(&master, 102, &copy, 2, 0, 10, 3, out));
+    CHECK(mscpd_master_restore_remote(&master, 101, &copy, 2, 0, 10, 3, out));
+    CHECK(master.root.children == 1 && master.root.first_child->value_sequence == 17);
+    copy.parent_process_lock = 0;
+    copy.parent_master_lock = 0;
+    copy.state = MSCPD_REBUILT_WAITING;
+    copy.value_sequence = 200;
+    copy.value[0] = 0;
+    CHECK(mscpd_master_restore_remote(&master, 102, &copy, 3, 0, 11, 3, out));
+    CHECK(master.root.value_sequence == 17 && master.root.locks.value[0] == 0xf1);
+    uint32_t recipient;
+    struct mscpd_dlm_grant grant;
+    CHECK(!mscpd_master_next(&master, &recipient, &grant));
+    mscpd_master_finish_remaster(&master, false);
+    CHECK(!master.root.locks.value_invalid && master.root.value_sequence == 17);
+    CHECK(master.root.first_child->locks.value_invalid && master.root.first_child->value_sequence == 18);
+    CHECK(!mscpd_master_next(&master, &recipient, &grant));
+    CHECK(mscpd_master_release(&master, NULL));
+    CHECK(mscpd_master_next(&master, &recipient, &grant) && recipient == 102 && grant.process_lock == 13);
+    CHECK(grant.value_sequence == 17 && !grant.value_invalid && grant.value[0] == 0xf1);
+    mscpd_master_destroy(&master);
+    return 0;
+}
+
 int main(void)
 {
-    if (test_restore_local()) return 1;
+    if (test_restore_local() || test_remote_rebuild()) return 1;
     const uint32_t a = 0x10001, b = 0x10002, local = 0x20003, process = 0xaabbccdd;
     const uint8_t value[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     uint8_t rx[MSCPD_DLM_P27_SIZE + 1] = {0}, tx[MSCPD_DLM_P27_SIZE + 1] = {0};

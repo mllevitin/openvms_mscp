@@ -264,11 +264,24 @@ from the old master and all expected DONEs, it serves remote requests and
 sends COMPLETE to the participating members. The local application resumes
 after their correlated replies.
 
-OpenVMS Alpha verified the Unix master CSID via GETLKI after its own EX waited
-for the original Unix holder to release. The exercised tree had a single
-granted lock during transfer. Rebuilding additional remote process copies
-already on the tree and recovering it after the old master's departure require
-separate protocol paths.
+An elected Unix master rebuilds granted, waiting and converting full-range
+process copies, including children. The process CSID and process LKID identify
+each copy. A child must name its parent's new master LKID as well as that
+parent's process LKID. Conversions retain their grant. Both pending queues are
+rebuilt by priority and 16-bit request sequence, including sequence wrap.
+The new master runs grant processing after all expected DONEs, before sending
+COMPLETE. For a resource without a current value report and with no holder
+above CR, fixup invalidates the value and advances its sequence.
+
+In three-member trials VAX transferred a tree to Linux and to NetBSD. Alpha
+received an EX conversion that was already waiting before the move. In a
+second pair of trials Alpha submitted two fresh EX requests, kept an NL on
+the root and PR on a child, and verified the original parent and child LKIDs
+afterward. The first EX completed while the second remained pending. The
+root and the child retained their distinct 16-byte values. A separate test
+of the same tree with Alpha 8.3 as the initial master did not start a
+transfer within the observation period. Crash recovery and byte-range
+locks are outside the coverage of these elective transfers.
 
 A process that retains a lock while two other members exchange the master
 role must rebuild its copy at the new master. In two native reference runs,

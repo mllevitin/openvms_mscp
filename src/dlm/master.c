@@ -11,6 +11,16 @@ enum {
     DEQ_CANCEL = 2, DEQ_INVALIDATE = 4, MASTER_COPY = 16, RSP_NOT_QUEUED = 0xfc, SS_NOTQUEUED = 0x09b8, SS_NOLOCKID = 0x0e12
 };
 
+/* LKB status low byte, rebuild status byte and the two status words have
+ * different bit assignments. LSTAT2 is the upper word of LKB status. */
+enum {
+    COPY_ASYNC = 4U, COPY_BLKAST_QUEUED = 8U, VALUE_INVALID = 2U,
+    REBUILD_BLOCKING_AST = 1U, REBUILD_OLD_BLOCKING_AST = 2U, REBUILD_VALUE_CURRENT = 4U,
+    REQUEST_BYPASS = 1U << 13,
+    HIGH_BYTE_RANGE = 1U, HIGH_NEW_RANGE = 2U, HIGH_CONVERT_RANGE = 4U,
+    HIGH_TWO_PHASE_ACTIVE = 16U, HIGH_TWO_PHASE_PENDING = 32U, HIGH_GRANTED_RANGE = 128U
+};
+
 enum ast_state { AST_DISABLED, AST_ARMED, AST_PENDING, AST_DELIVERED };
 
 struct mscpd_master_copy {
@@ -102,16 +112,20 @@ bool mscpd_master_restore_local(struct mscpd_dlm_master *master, uint16_t rebuil
     return true;
 }
 
+/* A positive signed longword difference; valid across sequence wrap. */
+static bool newer_value(uint32_t candidate, uint32_t current)
+{
+    uint32_t ahead = candidate - current;
+    return ahead != 0U && ahead <= INT32_MAX;
+}
+
 bool mscpd_dlm_update_remaster_value(struct mscpd_dlm_grant *held, const struct mscpd_dlm_remaster_value *update)
 {
     if (!held || !update || !held->master_lock || !held->process_lock
         || held->master_lock != update->master_lock || held->process_lock != update->process_lock) {
         return false;
     }
-    /* Signed 32-bit sequence difference, expressed without signed overflow
-     * or an implementation-defined unsigned-to-signed conversion. */
-    uint32_t ahead = update->value_sequence - held->value_sequence;
-    if (ahead != 0U && ahead <= INT32_MAX) {
+    if (newer_value(update->value_sequence, held->value_sequence)) {
         memcpy(held->value, update->value, sizeof(held->value));
         held->value_invalid = update->invalid;
         held->value_sequence = update->value_sequence;
@@ -156,6 +170,130 @@ static struct mscpd_master_copy **find_copy(struct mscpd_dlm_master *master, uin
     while (*link && ((*link)->member != member || (*link)->process_lock != process))
         link = &(*link)->next;
     return link;
+}
+
+static void register_copy(struct mscpd_dlm_master *master, struct mscpd_master_copy **link,
+    struct mscpd_master_copy *copy, struct mscpd_master_copy *parent, struct mscpd_master_resource *node,
+    uint32_t sender, uint32_t process, uint32_t epid)
+{
+    copy->node = node;
+    copy->parent = parent;
+    if (parent)
+        ++parent->children;
+    copy->resource_next = node->copies;
+    copy->resource_link = &node->copies;
+    if (node->copies)
+        node->copies->resource_link = &copy->resource_next;
+    node->copies = copy;
+    copy->member = sender;
+    copy->process_lock = process;
+    copy->epid = epid;
+    copy->id = UINT32_C(0x10000) | master->next_id++;
+    *link = copy;
+}
+
+bool mscpd_master_restore_remote(struct mscpd_dlm_master *master, uint32_t sender,
+    const struct mscpd_dlm_rebuild_lock *r, uint16_t sequence, uint16_t ack,
+    uint32_t response_id, uint16_t partial, struct mscpd_mut_span output)
+{
+    const unsigned int supported_flags = REBUILD_BLOCKING_AST | REBUILD_OLD_BLOCKING_AST | REBUILD_VALUE_CURRENT;
+    const unsigned int unsupported_status = HIGH_BYTE_RANGE | HIGH_NEW_RANGE | HIGH_CONVERT_RANGE
+        | HIGH_GRANTED_RANGE | HIGH_TWO_PHASE_ACTIVE | HIGH_TWO_PHASE_PENDING;
+    if (!master || !master->next_id || master->next_id > UINT16_MAX || !r || !sender || !response_id
+        || !sequence || !output.data || output.size < MSCPD_DLM_P27_SIZE || !r->request.process_lock
+        || !r->request.name.data || !r->request.name.size || r->request.name.size > 31U
+        || r->request.group || r->request.access_mode != 3U || r->request.requested_start
+        || r->request.requested_end != UINT32_MAX || (r->rebuild_flags & ~supported_flags)
+        || (r->request.lock_status_high & unsupported_status))
+        return false;
+    enum mscpd_lock_state state;
+    switch (r->state) {
+    case MSCPD_REBUILT_GRANTED: state = MSCPD_LOCK_GRANTED; break;
+    case MSCPD_REBUILT_CONVERTING: state = MSCPD_LOCK_CONVERTING; break;
+    case MSCPD_REBUILT_WAITING: state = MSCPD_LOCK_WAITING; break;
+    default: return false;
+    }
+    if (state != MSCPD_LOCK_WAITING && (r->granted_start || r->granted_end != UINT32_MAX))
+        return false;
+    struct mscpd_master_copy **link = find_copy(master, sender, r->request.process_lock);
+    if (*link) return false;
+    struct mscpd_master_copy *parent = NULL;
+    if (r->parent_process_lock || r->parent_master_lock) {
+        parent = *find_copy(master, sender, r->parent_process_lock);
+        if (!parent || parent->id != r->parent_master_lock || parent->lock.state == MSCPD_LOCK_WAITING)
+            return false;
+    }
+    struct mscpd_master_copy *copy = calloc(1, sizeof(*copy));
+    if (!copy) return false;
+    struct mscpd_master_resource *node = parent ? child_resource(parent->node, r->request.name) : &master->root;
+    if (!node || !mscpd_dlm_restore(&node->locks, &copy->lock, state,
+            (enum mscpd_lock_mode)r->granted_mode, (enum mscpd_lock_mode)r->request.requested_mode,
+            r->request.priority, r->request_sequence, (r->request.flags & REQUEST_BYPASS) != 0U, false)) {
+        free(copy);
+        if (node) discard_empty_resource(node);
+        return false;
+    }
+    register_copy(master, link, copy, parent, node, sender, r->request.process_lock, r->request.process_id);
+    if (r->request.blocking_ast)
+        copy->ast = (r->lock_status & COPY_BLKAST_QUEUED) ? AST_DELIVERED : AST_ARMED;
+    if (state == MSCPD_LOCK_CONVERTING) {
+        copy->has_prior_grant = true;
+        copy->prior_mode = copy->lock.held;
+        copy->prior_ast = (r->rebuild_flags & REBUILD_OLD_BLOCKING_AST) ? AST_ARMED : AST_DISABLED;
+    }
+    /* Hold notifications and grants until the old master and every other
+     * participant have finished rebuilding. A waiter's value is unused. */
+    if (r->rebuild_flags & REBUILD_VALUE_CURRENT) node->rebuilt_value_current = true;
+    if (state != MSCPD_LOCK_WAITING && newer_value(r->value_sequence, node->value_sequence)) {
+        node->value_sequence = r->value_sequence;
+        node->locks.value_invalid = (r->resource_status & VALUE_INVALID) != 0U;
+        memcpy(node->locks.value, r->value, sizeof(node->locks.value));
+    }
+    memset(output.data, 0, MSCPD_DLM_P27_SIZE);
+    (void)mscpd_wire_write_le16(output, 0U, sequence);
+    (void)mscpd_wire_write_le16(output, 2U, ack);
+    (void)mscpd_wire_write_le32(output, 4U, response_id);
+    output.data[8] = 0x80U | MSCPD_CLUSTER_LOCK_MANAGER;
+    output.data[9] = MSCPD_DLM_NEW_LOCK;
+    (void)mscpd_wire_write_le16(output, 12U, master->rebuild);
+    (void)mscpd_wire_write_le16(output, 14U, partial);
+    (void)mscpd_wire_write_le32(output, 20U, copy->id);
+    (void)mscpd_wire_write_le32(output, 24U, copy->process_lock);
+    (void)mscpd_wire_write_le16(output, 28U, (uint16_t)(MASTER_COPY | (r->lock_status & (COPY_ASYNC | COPY_BLKAST_QUEUED))));
+    output.data[34] = MSCPD_DLM_REPLY_GRANTED;
+    if (state == MSCPD_LOCK_GRANTED) {
+        output.data[30] = node->locks.value_invalid ? 2U : 0U;
+        memcpy(output.data + 36U, node->locks.value, sizeof(node->locks.value));
+        (void)mscpd_wire_write_le32(output, 52U, node->value_sequence);
+    } else {
+        (void)mscpd_wire_write_le16(output, 52U, copy->lock.request_sequence);
+    }
+    return true;
+}
+
+void mscpd_master_finish_remaster(struct mscpd_dlm_master *master, bool local_value_current)
+{
+    struct mscpd_master_resource *node = &master->root;
+    node->rebuilt_value_current |= local_value_current;
+    for (;;) {
+        if (!node->rebuilt_value_current && !node->locks.held_count[MSCPD_LOCK_CW]
+            && !node->locks.held_count[MSCPD_LOCK_PR] && !node->locks.held_count[MSCPD_LOCK_PW]
+            && !node->locks.held_count[MSCPD_LOCK_EX]) {
+            node->locks.value_invalid = true;
+            ++node->value_sequence;
+        }
+        node->rebuilt_value_current = false;
+        schedule_grants(master, node);
+        if (node->first_child) {
+            node = node->first_child;
+            continue;
+        }
+        while (!node->sibling) {
+            if (!node->parent) return;
+            node = node->parent;
+        }
+        node = node->sibling;
+    }
 }
 
 static void notify_blocker(struct mscpd_dlm_master *master, struct mscpd_master_copy *holder,
@@ -350,20 +488,7 @@ bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, stru
                 copy = NULL;
                 discard_empty_resource(node);
             } else {
-                copy->node = node;
-                copy->parent = parent;
-                if (parent)
-                    ++parent->children;
-                copy->resource_next = node->copies;
-                copy->resource_link = &node->copies;
-                if (node->copies)
-                    node->copies->resource_link = &copy->resource_next;
-                node->copies = copy;
-                copy->member = sender;
-                copy->process_lock = process;
-                copy->epid = id;
-                copy->id = UINT32_C(0x10000) | master->next_id++;
-                *link = copy;
+                register_copy(master, link, copy, parent, node, sender, process, id);
             }
         }
     } else {
@@ -416,7 +541,7 @@ bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, stru
     }
     if (result == MSCPD_LOCK_PENDING) {
         output.data[34] = MSCPD_DLM_REPLY_QUEUED;
-        (void)mscpd_wire_write_le16(output, 52, ++master->request_sequence);
+        (void)mscpd_wire_write_le16(output, 52, copy->lock.request_sequence);
     } else if (result == MSCPD_LOCK_NOT_QUEUED) {
         output.data[34] = RSP_NOT_QUEUED;
         (void)mscpd_wire_write_le16(output, 32, condition == SS_NOLOCKID ? condition : SS_NOTQUEUED);

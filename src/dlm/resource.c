@@ -102,6 +102,7 @@ enum mscpd_lock_result mscpd_dlm_request(struct mscpd_dlm_resource *resource,
         return grant(lock, false);
     }
     lock->state = MSCPD_LOCK_WAITING;
+    lock->request_sequence = resource->next_sequence++;
     append(&resource->waiting, lock);
     return MSCPD_LOCK_PENDING;
 }
@@ -122,8 +123,58 @@ enum mscpd_lock_result mscpd_dlm_convert(struct mscpd_dlm_lock *lock,
         return grant(lock, true);
     }
     lock->state = MSCPD_LOCK_CONVERTING;
+    lock->request_sequence = lock->resource->next_sequence++;
     append(&lock->resource->converting, lock);
     return MSCPD_LOCK_PENDING;
+}
+
+/* Compare 16-bit queue sequence numbers with the sign bit of their
+ * difference, including at wrap, without signed overflow. */
+static bool sequence_before(uint16_t left, uint16_t right)
+{
+    return (uint16_t)(left - right) >= UINT16_C(0x8000);
+}
+
+bool mscpd_dlm_restore(struct mscpd_dlm_resource *resource, struct mscpd_dlm_lock *lock,
+    enum mscpd_lock_state state, enum mscpd_lock_mode held, enum mscpd_lock_mode requested,
+    uint16_t priority, uint16_t sequence, bool bypass, bool use_value)
+{
+    if (!resource || !lock || lock->resource || lock->state != MSCPD_LOCK_FREE || !valid_mode(requested)
+        || (state != MSCPD_LOCK_GRANTED && state != MSCPD_LOCK_WAITING && state != MSCPD_LOCK_CONVERTING))
+        return false;
+    if (state != MSCPD_LOCK_WAITING) {
+        if (!valid_mode(held) || !compatible(resource, held, NULL) || resource->held_count[held] == SIZE_MAX)
+            return false;
+        ++resource->held_count[held];
+        lock->held = held;
+    }
+    lock->resource = resource;
+    lock->state = state;
+    lock->requested = requested;
+    lock->priority = priority;
+    lock->request_sequence = sequence;
+    lock->use_value = use_value;
+    if (state == MSCPD_LOCK_GRANTED)
+        return true;
+
+    struct mscpd_dlm_queue *queue = state == MSCPD_LOCK_WAITING ? &resource->waiting : &resource->converting;
+    struct mscpd_dlm_lock *prior = queue->last;
+    while (prior && (prior->priority < priority ||
+        (prior->priority == priority && (bypass || !sequence_before(prior->request_sequence, sequence)))))
+        prior = prior->previous;
+    lock->previous = prior;
+    lock->next = prior ? prior->next : queue->first;
+    if (prior)
+        prior->next = lock;
+    else
+        queue->first = lock;
+    if (lock->next)
+        lock->next->previous = lock;
+    else
+        queue->last = lock;
+    if (!bypass && sequence_before(resource->next_sequence, sequence))
+        resource->next_sequence = (uint16_t)(sequence + 1U);
+    return true;
 }
 
 bool mscpd_dlm_cancel_conversion(struct mscpd_dlm_lock *lock)
