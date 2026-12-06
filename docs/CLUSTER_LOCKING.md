@@ -721,3 +721,11 @@ before requesting entry. With `--run-forever` and no lock probe, it
 continues serving the directory after joining. A Unix node with a locally
 mastered root or an outstanding lock request currently declines the
 coordination lock for an additional member.
+
+The Unix member links each remote process copy to its local owner until dequeue.
+An asynchronous grant addresses a copy by its process LKID and carries the LKID
+assigned by its master. The member checks both IDs and the sending master's
+CSID before changing that copy. A grant arriving after removal of its process
+copy is consumed without waking another waiter. The command-line lock client
+currently holds one root. The in-process tests register multiple outstanding
+copies and give two masters the same numeric master LKID.

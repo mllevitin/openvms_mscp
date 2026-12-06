@@ -109,7 +109,7 @@ target_link_libraries(mscpd_cluster PUBLIC mscpd_wire)
 mscpd_set_warnings(mscpd_cluster)
 mscpd_set_sanitizers(mscpd_cluster)
 
-add_library(mscpd_dlm STATIC src/dlm/resource.c src/dlm/master.c src/dlm/search.c)
+add_library(mscpd_dlm STATIC src/dlm/resource.c src/dlm/master.c src/dlm/search.c src/dlm/process.c)
 target_link_libraries(mscpd_dlm PUBLIC mscpd_wire)
 target_include_directories(mscpd_dlm PUBLIC include)
 mscpd_set_warnings(mscpd_dlm)

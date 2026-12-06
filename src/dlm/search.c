@@ -28,14 +28,13 @@ bool mscpd_dlm_timestamp_request(uint64_t *expiration, uint64_t now, uint32_t se
 }
 
 bool mscpd_dlm_search_process(uint64_t *latest, struct mscpd_dlm_search_owner *owner,
-    uint32_t local, const struct mscpd_dlm_process_copy *copies, const struct mscpd_dlm_search *search,
+    uint32_t local, const struct mscpd_dlm_search *search,
     mscpd_dlm_search_send send, void *context)
 {
     if (!latest || !owner || !local || !search || !send || !search->next_lock || !search->expiration
         || !search->origin_csid || !search->origin_lock) return false;
 
-    const struct mscpd_dlm_process_copy *start = copies;
-    while (start && start->lock_id != search->next_lock) start = start->next;
+    const struct mscpd_dlm_process_copy *start = mscpd_dlm_find_copy(owner, search->next_lock);
     if (!start || start->state == MSCPD_LOCK_FREE) return true; /* Raced a dequeue. */
     if (start->remastering) return send(context, search->origin_csid, true, search);
     if (search->expiration < *latest) {
@@ -48,21 +47,21 @@ bool mscpd_dlm_search_process(uint64_t *latest, struct mscpd_dlm_search_owner *o
     owner->visited_expiration = *latest;
 
     bool incomplete = false;
-    for (const struct mscpd_dlm_process_copy *copy = copies; copy; copy = copy->next) {
-        if (copy == start || copy->no_deadlock_wait
+    for (const struct mscpd_dlm_process_copy *copy = owner->copies; copy; copy = copy->next) {
+        if (copy == start || (copy->request.flags & MSCPD_LOCK_FLAG_NO_DEADLOCK_WAIT)
             || (copy->state != MSCPD_LOCK_WAITING && copy->state != MSCPD_LOCK_CONVERTING)) continue;
         if (copy->remastering) {
             incomplete = true;
             continue;
         }
-        if (!copy->master_csid || !copy->master_lock || !copy->lock_id) return false;
+        if (!copy->master_csid || !copy->grant.master_lock || !copy->grant.process_lock) return false;
         struct mscpd_dlm_search next = *search;
-        next.next_lock = copy->master_lock;
+        next.next_lock = copy->grant.master_lock;
         /* An existing zero-priority victim is final. Equal nonzero priorities
          * select the current waiting frame over the candidate in the message. */
         if (next.victim_priority && owner->priority <= next.victim_priority) {
             next.victim_priority = owner->priority;
-            next.victim_lock = copy->lock_id;
+            next.victim_lock = copy->grant.process_lock;
             next.victim_csid = local;
         }
         if (!send(context, copy->master_csid, false, &next)) return false;

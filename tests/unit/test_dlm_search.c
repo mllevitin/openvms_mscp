@@ -30,19 +30,25 @@ static bool emit(void *context, uint32_t destination, bool redo, const struct ms
 static int test_process_search(void)
 {
     struct mscpd_dlm_search_owner owner = {.priority = 17};
-    struct mscpd_dlm_process_copy granted = {.lock_id=101, .state=MSCPD_LOCK_GRANTED};
-    struct mscpd_dlm_process_copy waiting = {.next=&granted, .lock_id=102, .master_csid=21, .master_lock=11,
-        .state=MSCPD_LOCK_WAITING};
-    struct mscpd_dlm_process_copy converting = {.next=&waiting, .lock_id=103, .master_csid=22, .master_lock=11,
-        .state=MSCPD_LOCK_CONVERTING};
-    struct mscpd_dlm_process_copy ignored = {.next=&converting, .lock_id=104, .state=MSCPD_LOCK_WAITING,
-        .no_deadlock_wait=true};
+    struct mscpd_dlm_process_copy granted = {0}, waiting = {0}, converting = {0}, ignored = {0};
+    CHECK(mscpd_dlm_attach_copy(&owner, &granted, 101));
+    CHECK(mscpd_dlm_attach_copy(&owner, &waiting, 102));
+    CHECK(mscpd_dlm_attach_copy(&owner, &converting, 103));
+    CHECK(mscpd_dlm_attach_copy(&owner, &ignored, 104));
+    granted.state = MSCPD_LOCK_GRANTED;
+    waiting.state = MSCPD_LOCK_WAITING;
+    converting.state = MSCPD_LOCK_CONVERTING;
+    waiting.master_csid = 21;
+    converting.master_csid = 22;
+    waiting.grant.master_lock = converting.grant.master_lock = 11;
+    ignored.state = MSCPD_LOCK_WAITING;
+    ignored.request.flags = MSCPD_LOCK_FLAG_NO_DEADLOCK_WAIT;
     struct mscpd_dlm_search search = {.next_lock=101, .origin_lock=301, .origin_csid=9, .origin_pid=41,
         .task_pid=42, .expiration=900, .victim_priority=17, .victim_lock=401, .victim_csid=12};
     uint64_t latest = 0;
     struct output_log log = {0};
 
-    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&ignored,&search,emit,&log));
+    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&search,emit,&log));
     CHECK(latest==900 && owner.visited_expiration==900 && log.count==2);
     CHECK(log.rows[0].destination==22 && log.rows[1].destination==21);
     for (size_t i=0; i<log.count; ++i) {
@@ -53,28 +59,39 @@ static int test_process_search(void)
         CHECK(next->expiration==900);
     }
     search.next_lock=102;
-    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&ignored,&search,emit,&log) && log.count==2);
+    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&search,emit,&log) && log.count==2);
     search.expiration=901;
     search.victim_priority=0;
-    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&ignored,&search,emit,&log));
+    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&search,emit,&log));
     CHECK(log.count==3 && log.rows[2].message.victim_csid==12 && log.rows[2].message.victim_lock==401);
     search.next_lock=101;
     search.expiration=902;
     converting.remastering=true;
-    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&ignored,&search,emit,&log));
+    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&search,emit,&log));
     CHECK(log.count==5 && !log.rows[3].redo && log.rows[3].destination==21);
     CHECK(log.rows[4].redo && log.rows[4].destination==9 && log.rows[4].message.lifetime==0);
     search.expiration=800;
     search.lifetime=2;
-    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&ignored,&search,emit,&log));
+    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&search,emit,&log));
     CHECK(log.count==6 && log.rows[5].redo && log.rows[5].destination==9 && log.rows[5].message.lifetime==3);
     CHECK(latest==902 && owner.visited_expiration==902);
     granted.remastering=true;
-    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&ignored,&search,emit,&log));
+    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&search,emit,&log));
     CHECK(log.count==7 && log.rows[6].redo && log.rows[6].message.lifetime==2);
     search.next_lock=999;
-    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&ignored,&search,emit,&log) && log.count==7);
+    CHECK(mscpd_dlm_search_process(&latest,&owner,15,&search,emit,&log) && log.count==7);
     CHECK(search.victim_lock==401 && search.origin_lock==301 && search.lifetime==2);
+    struct mscpd_dlm_search_owner other = {0};
+    struct mscpd_dlm_process_copy spare = {0};
+    CHECK(!mscpd_dlm_attach_copy(&other, &waiting, 201));
+    CHECK(!mscpd_dlm_attach_copy(&owner, &spare, 102));
+    CHECK(mscpd_dlm_find_copy(&owner, 102) == &waiting && !mscpd_dlm_find_copy(&other, 102));
+    CHECK(mscpd_dlm_detach_copy(&waiting) && !mscpd_dlm_find_copy(&owner, 102));
+    CHECK(converting.next == &granted && !mscpd_dlm_detach_copy(&waiting));
+    CHECK(mscpd_dlm_attach_copy(&other, &waiting, 201) && !waiting.grant.master_lock);
+    CHECK(mscpd_dlm_detach_copy(&waiting) && !other.copies);
+    CHECK(mscpd_dlm_detach_copy(&ignored) && mscpd_dlm_detach_copy(&granted));
+    CHECK(mscpd_dlm_detach_copy(&converting) && !owner.copies);
     return 0;
 }
 

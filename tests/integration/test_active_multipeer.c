@@ -3434,6 +3434,7 @@ static void test_remaster_participants(void)
     struct mscpd_join join = {.rebuild_sequence = 7U, .directory_sequence = 8U, .partial_sequence = 11U};
     struct active_runtime runtime = {.admission = &join, .lock_phase = LOCK_HELD};
     struct active_peer *old = &runtime.peers[0], *directory = &runtime.peers[1];
+    CHECK(mscpd_dlm_attach_copy(&runtime.search_owner, &runtime.process_copy, 49U));
     old->runtime = directory->runtime = &runtime;
     runtime.peer_count = 2;
     old->remote_ppd_incarnation = join.members[2].identity.incarnation = 7U;
@@ -3473,7 +3474,7 @@ static void test_remaster_participants(void)
     CHECK(mscpd_dlm_encode_remaster_reply(3U, 2U, 81U, 7U, 12U, MSCPD_RM_ACK, out) == MSCPD_WIRE_OK);
     CHECK(!remaster_acknowledged(old, in) && move->pending == 1U);
     CHECK(mscpd_dlm_encode_remaster_reply(4U, 2U, 81U, 7U, 11U, MSCPD_RM_ACK, out) == MSCPD_WIRE_OK);
-    CHECK(remaster_acknowledged(old, in) && move->phase == RM_IDLE);
+    CHECK(remaster_acknowledged(old, in) && move->phase == RM_IDLE && !runtime.search_owner.copies);
 }
 
 static void test_remote_process_lock(void)
@@ -3483,7 +3484,14 @@ static void test_remote_process_lock(void)
     struct active_peer *master = &runtime.peers[0], *other = &runtime.peers[1];
     master->runtime = other->runtime = &runtime;
     runtime.options.release_on_input = true;
-    runtime.process_lock.process_lock = 49U;
+    CHECK(mscpd_dlm_attach_copy(&runtime.search_owner, &runtime.process_copy, 49U));
+    join.members[2].csid = 0x10002U;
+    join.members[3].csid = 0x10003U;
+    master->remote_ppd_incarnation = join.members[2].identity.incarnation = 7U;
+    other->remote_ppd_incarnation = join.members[3].identity.incarnation = 9U;
+    runtime.process_copy.master_csid = join.members[2].csid;
+    runtime.process_copy.request.requested_mode = 5U;
+    runtime.process_copy.request.requested_end = UINT32_MAX;
     runtime.lock_master = master;
     master->cluster_link.connected = other->cluster_link.connected = true;
     uint8_t b[MSCPD_DLM_P27_SIZE] = {
@@ -3502,7 +3510,7 @@ static void test_remote_process_lock(void)
     ++b[24];
     CHECK(!process_lock_message(master, in, &h));
     --b[24];
-    CHECK(runtime.lock_phase == LOCK_REQUESTED && runtime.process_lock.master_lock == 0U);
+    CHECK(runtime.lock_phase == LOCK_REQUESTED && runtime.process_copy.grant.master_lock == 0U);
     CHECK(process_lock_message(master, in, &h) && runtime.lock_phase == LOCK_WAITING);
     CHECK(!process_lock_message(master, in, &h));
     b[4] = 0U; b[8] = 2U; b[9] = 2U;
@@ -3516,14 +3524,27 @@ static void test_remote_process_lock(void)
     CHECK(!process_lock_message(master, in, &h));
     --b[12];
     CHECK(!process_lock_message(other, in, &h));
+    struct mscpd_dlm_process_copy second = {0};
+    CHECK(mscpd_dlm_attach_copy(&runtime.search_owner, &second, 52U));
+    second.master_csid = join.members[3].csid;
+    second.grant.master_lock = runtime.process_copy.grant.master_lock;
+    second.request = runtime.process_copy.request;
+    second.state = MSCPD_LOCK_WAITING;
+    b[24] = 52U;
+    CHECK(!process_lock_message(master, in, &h));
+    CHECK(process_lock_message(other, in, &h) && second.state == MSCPD_LOCK_GRANTED);
+    CHECK(runtime.lock_phase == LOCK_WAITING && runtime.process_copy.state == MSCPD_LOCK_WAITING);
+    CHECK(mscpd_dlm_detach_copy(&second));
+    CHECK(process_lock_message(other, in, &h) && !second.owner);
+    b[24] = 49U;
     CHECK(process_lock_message(master, in, &h) && runtime.lock_phase == LOCK_HELD);
-    CHECK(runtime.process_lock.value[0] == 0xbb && !process_lock_message(master, in, &h));
+    CHECK(runtime.process_copy.grant.value[0] == 0xbb && !process_lock_message(master, in, &h));
     runtime.lock_phase = LOCK_REQUESTED;
     b[4] = 37U; b[8] = 0x82; b[9] = 1U; b[34] = 0xfa; b[30] = 2U;
     CHECK(mscpd_cluster_decode_header(in, &h) == MSCPD_WIRE_OK);
     CHECK(process_lock_message(master, in, &h));
-    CHECK(runtime.lock_phase == LOCK_HELD && runtime.process_lock.value_invalid);
-    CHECK(runtime.process_lock.granted_mode == 5U && runtime.process_lock.granted_end == UINT32_MAX);
+    CHECK(runtime.lock_phase == LOCK_HELD && runtime.process_copy.grant.value_invalid);
+    CHECK(runtime.process_copy.grant.granted_mode == 5U && runtime.process_copy.grant.granted_end == UINT32_MAX);
 
     /* A directory may decline or redirect a request, including after the
      * resource changed master. Neither outcome grants this process a lock. */
@@ -3535,7 +3556,8 @@ static void test_remote_process_lock(void)
     CHECK(!process_lock_message(master, in, &h));
     --b[14];
     CHECK(process_lock_message(master, in, &h) && runtime.lock_phase == LOCK_UNAVAILABLE);
-    CHECK(runtime.admission_released);
+    CHECK(runtime.admission_released && !runtime.search_owner.copies);
+    CHECK(mscpd_dlm_attach_copy(&runtime.search_owner, &runtime.process_copy, 50U));
     runtime.lock_phase = LOCK_REQUESTED;
     runtime.admission_released = false;
     b[34] = MSCPD_ROUTE_RESEND;
