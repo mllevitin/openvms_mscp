@@ -148,7 +148,12 @@ its reply, and DOSTEP for inspection.
 On Linux x86-64 and NetBSD amd64, a directory client can select
 `--node-profile unix-x86-64` together with `--lookup-process NAME`. Use a
 distinct SCS system ID and node name for this client. Its LAN channel advertises
-hardware byte 4. In PPD START and STACK it publishes the local identifiers
+the value 4 in `NISCA$B_NODE_HW_TYPE` at byte offset 97 from the start of
+the HELLO CC body. A packet capture reported for OpenVMS x86-64 V9.2-3
+showed 4 in that field. In the same capture, VAX/VMS 7.3 sent 0 and
+VSI OpenVMS Alpha 8.4-2L2 sent 1.
+
+In PPD START and STACK the Unix client publishes the local identifiers
 `LNUX` or `NBSD`, hardware string `X64 `, and the first four characters of the
 running kernel release, padded with spaces. All paths to one running process
 advertise the same software incarnation. The directory lookup closes after it
