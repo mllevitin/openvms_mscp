@@ -37,6 +37,9 @@ bool mscpd_cm_ack_covers(uint16_t previous, uint16_t acknowledged, uint16_t sequ
 bool mscpd_cm_ack_due(const struct mscpd_cm_stream *stream, uint8_t peer_limit);
 
 struct mscpd_candidate_status {
+    uint8_t quorum_disk_name[16];
+    uint16_t quorum_disk_votes;
+    bool quorum_direct, quorum_active, quorum_watcher;
     uint8_t software_version[8];
     uint64_t reference_time, formation_time, last_transition;
     uint16_t members;
@@ -50,6 +53,10 @@ struct mscpd_candidate_status {
 enum mscpd_wire_status mscpd_cm_candidate_status(const struct mscpd_candidate_status *node,
     const struct mscpd_cm_stream *stream, struct mscpd_mut_span output);
 /* A first-time candidate has no previous cluster incarnation on disk. */
+/* Reply to a quorum disk inquiry on the requesting member's CM stream. */
+enum mscpd_wire_status mscpd_cm_quorum_reply(const struct mscpd_cm_stream *stream,
+    const struct mscpd_cluster_header *request, uint16_t membership_sequence,
+    bool trusted, struct mscpd_mut_span output);
 enum mscpd_wire_status mscpd_cm_first_enter(const struct mscpd_cm_stream *stream,
     struct mscpd_mut_span output);
 enum mscpd_wire_status mscpd_cm_ack(const struct mscpd_cm_stream *stream, struct mscpd_mut_span output);

@@ -104,9 +104,9 @@ target_link_libraries(mscpd_nisca PUBLIC mscpd_wire mscpd_net)
 mscpd_set_warnings(mscpd_nisca)
 mscpd_set_sanitizers(mscpd_nisca)
 
-add_library(mscpd_cluster STATIC src/cluster/initial.c src/cluster/join.c src/cluster/reconfig.c src/cluster/admission.c src/cluster/directory.c src/cluster/directory_store.c)
+add_library(mscpd_cluster STATIC src/cluster/initial.c src/cluster/join.c src/cluster/quorum.c src/cluster/quorum_io.c src/cluster/reconfig.c src/cluster/admission.c src/cluster/directory.c src/cluster/directory_store.c)
 target_include_directories(mscpd_cluster PUBLIC include)
-target_link_libraries(mscpd_cluster PUBLIC mscpd_wire)
+target_link_libraries(mscpd_cluster PUBLIC mscpd_wire Threads::Threads)
 mscpd_set_warnings(mscpd_cluster)
 mscpd_set_sanitizers(mscpd_cluster)
 
@@ -254,6 +254,12 @@ install(FILES README.md LICENSE NOTICE docs/ARCHITECTURE.md docs/CONFIGURATION.m
   DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
 if(BUILD_TESTING)
+  add_executable(mscpd-quorum-io-tests tests/unit/test_quorum_io.c)
+  target_link_libraries(mscpd-quorum-io-tests PRIVATE mscpd_cluster)
+  mscpd_set_warnings(mscpd-quorum-io-tests)
+  mscpd_set_sanitizers(mscpd-quorum-io-tests)
+  add_test(NAME quorum-disk-io COMMAND mscpd-quorum-io-tests)
+
   add_executable(mscpd-cluster-join-tests tests/unit/test_join.c)
   target_link_libraries(mscpd-cluster-join-tests PRIVATE mscpd_cluster)
   mscpd_set_warnings(mscpd-cluster-join-tests)

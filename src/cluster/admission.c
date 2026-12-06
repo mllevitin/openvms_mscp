@@ -184,7 +184,11 @@ static enum mscpd_wire_status begin_message(const struct mscpd_cm_stream *stream
 enum mscpd_wire_status mscpd_cm_candidate_status(const struct mscpd_candidate_status *node,
     const struct mscpd_cm_stream *stream, struct mscpd_mut_span output)
 {
-    if (node == NULL || node->reference_time == 0U || node->vc_timeout_seconds == 0U) {
+    if (node == NULL || node->reference_time == 0U || node->vc_timeout_seconds == 0U
+        || node->quorum_disk_name[0] >= sizeof(node->quorum_disk_name)
+        || (node->quorum_direct && !node->quorum_disk_name[0])
+        || (node->quorum_active && !node->quorum_direct)
+        || (node->quorum_watcher && (!node->quorum_active || !node->members))) {
         return MSCPD_WIRE_INVALID;
     }
     enum mscpd_wire_status status = begin_message(stream, 1U, 1U, 0U, output);
@@ -192,7 +196,11 @@ enum mscpd_wire_status mscpd_cm_candidate_status(const struct mscpd_candidate_st
         return status;
     }
     const uint16_t expected = node->expected_votes ? node->expected_votes : 1U;
-    output.data[12] = MSCPD_CM_STATUS_QF_NOACCESS;
+    output.data[12] = node->quorum_direct ? 0U : MSCPD_CM_STATUS_QF_NOACCESS;
+    if (node->quorum_active) output.data[12] |= MSCPD_CM_STATUS_QF_ACTIVE;
+    if (node->quorum_watcher) output.data[12] |= MSCPD_CM_STATUS_QF_WATCHER;
+    memcpy(output.data + 48U, node->quorum_disk_name, 1U + node->quorum_disk_name[0]);
+    (void)mscpd_wire_write_le16(output, 24U, node->quorum_disk_votes);
     if (node->members) {
         output.data[12] |= MSCPD_CM_STATUS_MEMBER;
         if (node->quorate) {
@@ -212,6 +220,18 @@ enum mscpd_wire_status mscpd_cm_candidate_status(const struct mscpd_candidate_st
     (void)mscpd_wire_write_le32(output, 84U, node->uptime_seconds);
     memcpy(output.data + 88U, node->software_version, sizeof(node->software_version));
     return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_cm_quorum_reply(const struct mscpd_cm_stream *stream,
+    const struct mscpd_cluster_header *request, uint16_t membership_sequence,
+    bool trusted, struct mscpd_mut_span output)
+{
+    if (!request || request->facility != 1U || request->function != 16U
+        || request->response || !request->response_id) return MSCPD_WIRE_INVALID;
+    enum mscpd_wire_status status = begin_message(stream, 0x81U, 16U, request->response_id, output);
+    if (status != MSCPD_WIRE_OK) return status;
+    (void)mscpd_wire_write_le16(output, 12U, membership_sequence);
+    return mscpd_wire_write_le16(output, 14U, trusted ? 1U : 0U);
 }
 
 enum mscpd_wire_status mscpd_cm_first_enter(const struct mscpd_cm_stream *stream,

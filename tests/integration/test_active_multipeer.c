@@ -3683,7 +3683,7 @@ static void test_incoming_member_reconnect(void)
     runtime->peer_count = 1U;
     runtime->now_ms = 1000U;
     runtime->admission = &view;
-    view.proposal.quorum = 1U;
+    view.quorum = 1U;
     view.members[1].csid = UINT32_C(0x00010001);
     view.members[1].identity.incarnation = 27U;
     view.members[1].identity.system_id[0] = 1U;

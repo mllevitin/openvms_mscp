@@ -6,6 +6,7 @@
 #include "mscpd/dlm/search.h"
 #include "mscpd/net/packet.h"
 #include "mscpd/cluster/initial.h"
+#include "mscpd/cluster/quorum_io.h"
 #include "mscpd/cluster/admission.h"
 #include "mscpd/cluster/directory.h"
 #include "mscpd/config/yaml.h"
@@ -112,7 +113,10 @@ struct active_options {
     uint8_t allocation_class;
     uint32_t duration_ms, reconnect_seconds;
     uint8_t lock_directory_weight;
-    uint16_t node_votes, expected_votes;
+    uint16_t node_votes, expected_votes, quorum_disk_votes;
+    const char *quorum_disk;
+    uint8_t quorum_name[16];
+    uint32_t quorum_lbn, quorum_interval_ms;
     bool run_forever;
     bool scs_probe;
     const char *lookup_process;
@@ -309,6 +313,9 @@ struct active_runtime {
     struct mscpd_tmscp_target *tmscp;
     struct active_options options;
     struct mscpd_join *admission;
+    struct mscpd_quorum_io disk_io;
+    int disk_error;
+    struct mscpd_quorum_change quorum_change;
     struct mscpd_join_addition *addition;
     bool incumbent_rebuild, addition_prepared;
     struct active_peer *admission_coordinator;
@@ -898,7 +905,7 @@ static void usage(const char *program)
         "[--remote2-mac MAC --remote2-system ID --remote2-scs-system ID]) "
         "--node-name NAME --cluster-password-file /ABS/PATH "
         "(--duration-ms N | --run-forever) "
-        "[--scs-probe | --tmscp-probe | --lookup-process NAME | --cluster-connect | --cluster-status | --cluster-prepare | --cluster-join [--reconnect-seconds N] [--lock-directory-weight N] [--node-votes N] [--expected-votes N] "
+        "[--scs-probe | --tmscp-probe | --lookup-process NAME | --cluster-connect | --cluster-status | --cluster-prepare | --cluster-join [--reconnect-seconds N] [--lock-directory-weight N] [--node-votes N] [--expected-votes N] [--quorum-disk RAW_DEVICE --quorum-lbn N --quorum-name VMS_DEVICE [--quorum-disk-votes N] [--quorum-interval SECONDS]] "
         "[--cluster-wait-ex NAME [--release-on-input] | --cluster-convert-ex NAME --release-on-input | --cluster-master-ex NAME --release-on-input [--release-value HEX32]] | "
         "--mscp-read-only (--read-only-image /ABS/PATH | "
         "(--read-only-unit N:/ABS/PATH | "
@@ -1246,6 +1253,7 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
     bool profile = false;
     bool configured_writable = false;
     bool reconnect_option = false;
+    bool quorum_lbn_set = false, quorum_votes_set = false;
     bool weight_option = false, node_votes_option = false, expected_votes_option = false;
     bool legacy_image = false;
     bool explicit_units = false;
@@ -1260,6 +1268,7 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
     int index;
 
     memset(result, 0, sizeof(*result));
+    result->quorum_disk_votes = 1U;
     result->expected_votes = 1U;
     result->reconnect_seconds = 20U; /* OpenVMS RECNXINTERVAL default. */
     if (argc >= 2 && strcmp(argv[1], "--config") == 0) {
@@ -1352,6 +1361,25 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
                 return false;
             weight_option = true;
             result->lock_directory_weight = (uint8_t)value;
+        } else if (strcmp(argv[index], "--quorum-disk") == 0 && index + 1 < argc) {
+            if (result->quorum_disk || !argv[index + 1][0]) return false;
+            result->quorum_disk = argv[++index];
+        } else if (strcmp(argv[index], "--quorum-name") == 0 && index + 1 < argc) {
+            const char *name = argv[++index];
+            size_t length = strlen(name);
+            if (!length || length >= sizeof(result->quorum_name) || result->quorum_name[0]) return false;
+            result->quorum_name[0] = (uint8_t)length;
+            memcpy(result->quorum_name + 1, name, length);
+        } else if (strcmp(argv[index], "--quorum-lbn") == 0 && index + 1 < argc) {
+            if (quorum_lbn_set || !parse_u32(argv[++index], 0U, UINT32_MAX - 1U, &result->quorum_lbn)) return false;
+            quorum_lbn_set = true;
+        } else if (strcmp(argv[index], "--quorum-interval") == 0 && index + 1 < argc) {
+            if (result->quorum_interval_ms || !parse_u32(argv[++index], 1U, 32767U, &value)) return false;
+            result->quorum_interval_ms = value * 1000U;
+        } else if (strcmp(argv[index], "--quorum-disk-votes") == 0 && index + 1 < argc) {
+            if (quorum_votes_set || !parse_u32(argv[++index], 0U, 127U, &value)) return false;
+            result->quorum_disk_votes = (uint16_t)value;
+            quorum_votes_set = true;
         } else if (strcmp(argv[index], "--node-votes") == 0 && index + 1 < argc) {
             if (node_votes_option || !parse_u32(argv[++index], 0U, 127U, &value)) return false;
             result->node_votes = (uint16_t)value;
@@ -1565,6 +1593,10 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
         result->maximum_peers = result->remote_count;
     }
     return profile
+        && ((result->quorum_disk != NULL) == quorum_lbn_set)
+        && ((result->quorum_disk != NULL) == (result->quorum_name[0] != 0U))
+        && (!(result->quorum_disk || quorum_votes_set || result->quorum_interval_ms) || result->cluster_probe == CLUSTER_JOIN)
+        && (!(quorum_votes_set || result->quorum_interval_ms) || result->quorum_disk)
         && (!(reconnect_option || weight_option || node_votes_option || expected_votes_option) || result->cluster_probe == CLUSTER_JOIN)
         && (!result->release_on_input || result->lock_name != NULL)
         && (!(result->master_ex || result->convert_ex) || result->release_on_input)
@@ -3755,7 +3787,7 @@ static bool member_votes(const struct active_runtime *runtime, bool only_open, u
 {
     uint32_t total = runtime->options.node_votes;
     uint16_t members = 1U;
-    if (!only_open && runtime->admission) total += runtime->admission->disk_votes;
+    if (runtime->admission && (!only_open || runtime->disk_io.watcher)) total += runtime->admission->disk_votes;
     for (size_t i = 0U; i < runtime->peer_count; ++i) {
         const struct active_peer *p = &runtime->peers[i];
         if (!member_csid(p)) {
@@ -3788,7 +3820,7 @@ static bool local_reconnect(const struct active_peer *peer, struct mscpd_cluster
     offer->cluster_flags = MSCPD_CM_CLUSTER_MEMBER;
     offer->connection_flags = MSCPD_CM_PEER_MEMBER;
     offer->last_received = peer->cm_stream.received;
-    offer->quorum = peer->runtime->admission->proposal.quorum;
+    offer->quorum = peer->runtime->admission->quorum;
     return member_votes(peer->runtime, false, &offer->votes, &offer->members);
 }
 
@@ -4410,6 +4442,13 @@ static bool send_local_status(struct active_peer *peer)
         .vc_timeout_seconds = peer->transport_config.listen_timeout_ms / 1000U
             + (peer->transport_config.listen_timeout_ms % 1000U != 0U)
     };
+    if (runtime->options.quorum_disk) {
+        node.quorum_direct = true;
+        node.quorum_active = runtime->disk_io.active;
+        node.quorum_watcher = runtime->disk_io.watcher;
+        node.quorum_disk_votes = runtime->options.quorum_disk_votes;
+        memcpy(node.quorum_disk_name, runtime->options.quorum_name, sizeof(node.quorum_disk_name));
+    }
     memcpy(node.software_version, runtime->options.unix_release, sizeof(node.software_version));
     if (runtime->admission->phase == MSCPD_JOIN_REBUILD) {
         const struct mscpd_join *join = runtime->admission;
@@ -4458,6 +4497,10 @@ static void collect_active_disk_paths(const struct active_runtime *runtime, stru
         struct mscpd_cluster_member *m = &join->members[slot];
         m->quorum_file_active = false;
         if (!m->csid) continue;
+        if (!memcmp(m->identity.system_id, join->local.system_id, sizeof(join->local.system_id))) {
+            m->quorum_file_active = runtime->disk_io.active;
+            continue;
+        }
         for (size_t i = 0; i < runtime->peer_count; ++i) {
             const struct active_peer *p = &runtime->peers[i];
             if (p->cluster_link.connected && p->cm_has_status && p->remote_ppd_incarnation_known
@@ -4538,7 +4581,7 @@ static bool stage_admission_request(struct active_peer *peer, struct mscpd_span 
         case 3U: {
             /* No local root can require re-registration in these two states.
              * A pending or locally mastered request must finish first. */
-            bool ready = runtime->remaster.phase == RM_IDLE && !mscpd_directory_moving(runtime->directory_store)
+            bool ready = runtime->remaster.phase == RM_IDLE && !runtime->quorum_change.phase && !mscpd_directory_moving(runtime->directory_store)
                 && (runtime->lock_phase == LOCK_IDLE || runtime->lock_phase == LOCK_HELD);
             for (size_t i = 0U; ready && i < runtime->peer_count; ++i) {
                 const struct active_peer *p = &runtime->peers[i];
@@ -4860,10 +4903,10 @@ static bool release_process_lock(struct active_runtime *runtime)
     if (!member_votes(runtime, true, &votes, &members)) {
         return false;
     }
-    if (votes < runtime->admission->proposal.quorum) {
+    if (votes < runtime->admission->quorum) {
         if (!runtime->release_deferred) {
             (void)printf("layer=dlm action=release_wait_quorum votes=%u required=%u\n",
-                (unsigned int)votes, (unsigned int)runtime->admission->proposal.quorum);
+                (unsigned int)votes, (unsigned int)runtime->admission->quorum);
         }
         runtime->release_deferred = true;
         return true;
@@ -4906,7 +4949,7 @@ static bool lock_input(struct active_runtime *runtime)
     const struct mscpd_join *view = runtime->admission;
     uint16_t votes, members;
     if (!member_votes(runtime, true, &votes, &members)) return false;
-    if (votes < view->proposal.quorum || runtime->remaster.phase != RM_IDLE || view->released_step < 12U
+    if (votes < view->quorum || runtime->remaster.phase != RM_IDLE || view->released_step < 12U
         || (runtime->addition && runtime->addition->staged.phase != MSCPD_JOIN_IDLE)) return true;
     char trigger;
     ssize_t count = read(STDIN_FILENO, &trigger, 1U);
@@ -5678,7 +5721,29 @@ static bool receive_candidate_message(struct active_peer *peer, struct mscpd_spa
     /* The stream already validated monotonic ACK advancement inside its sent
      * window. Check whether that advancement crossed our release, including wrap. */
     bool ok;
-    if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && !header.response
+    if (header.facility == 1U && !header.response && input.size == MSCPD_CLUSTER_P27_MESSAGE_SIZE
+        && input.data[17] == 4U && (header.function == 3U || header.function == 4U
+            || header.function == 10U || header.function == 13U)) {
+        uint8_t reply[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
+        bool send_reply = false;
+        if (header.function == 13U) collect_active_disk_paths(runtime, runtime->admission);
+        bool ready = !runtime->addition || runtime->addition->staged.phase == MSCPD_JOIN_IDLE;
+        ok = mscpd_quorum_change_receive(&runtime->quorum_change, runtime->admission, member_csid(peer),
+            &runtime->admission_highest, ready, &peer->cm_stream, input, (struct mscpd_mut_span){reply, sizeof(reply)},
+            &send_reply) == MSCPD_WIRE_OK && (!send_reply || send_cm_message(peer, reply));
+        if (ok && header.function == 10U)
+            (void)printf("layer=cluster action=quorum_commit quorum=%u disk_votes=%u\n",
+                (unsigned int)runtime->admission->quorum, (unsigned int)runtime->admission->disk_votes);
+    } else if (header.facility == 1U && header.function == 16U && !header.response) {
+        uint8_t reply[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
+        const uint8_t *remote = peer->cm_status.quorum_disk_name;
+        const uint8_t *local = runtime->options.quorum_name;
+        bool same = local[0] && local[0] == remote[0] && !memcmp(local + 1, remote + 1, local[0]);
+        bool trusted = member_csid(peer) && same && runtime->disk_io.watcher;
+        ok = input.size == sizeof(reply) && mscpd_cm_quorum_reply(&peer->cm_stream, &header,
+            (uint16_t)runtime->admission->membership_sequence, trusted,
+            (struct mscpd_mut_span){reply, sizeof(reply)}) == MSCPD_WIRE_OK && send_cm_message(peer, reply);
+    } else if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && !header.response
         && header.function == MSCPD_DLM_TIMESTAMP_REQUEST) {
         ok = issue_search_timestamp(peer, input);
     } else if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && header.response && header.function == MSCPD_DLM_RM_RESP) {
@@ -5787,6 +5852,52 @@ static bool finish_reconnect(struct active_peer *peer, const struct mscpd_scs_ac
         (unsigned int)peer->cm_stream.received, (unsigned int)offer.last_received, peer->cm_stream.count);
     complete_release_ack(peer, previous, offer.last_received);
     return drain_cm_stream(peer);
+}
+
+static bool tick_quorum_disk(struct active_runtime *runtime)
+{
+    if (!runtime->options.quorum_disk) return true;
+    struct mscpd_quorum_io *io = &runtime->disk_io;
+    struct mscpd_join *view = runtime->admission;
+    bool active = io->active, watcher = io->watcher;
+    struct mscpd_quorum_record record = {0};
+    uint16_t open_votes = 0U, members = 0U;
+    if (!runtime->shutting_down && !runtime->admission_released && view && view->released_step == 12U
+        && runtime->directory_store && (record.owner_csid = mscpd_directory_local(runtime->directory_store)) != 0U
+        && member_votes(runtime, true, &open_votes, &members) && member_votes(runtime, false, &record.votes, &members)) {
+        record.flags = open_votes >= view->quorum ? 1U : 0U;
+        record.quorum = view->quorum;
+        record.formation_time = view->proposal.formation_time;
+        record.last_transition_time = view->timestamp;
+        record.software_incarnation = view->local.incarnation;
+        memcpy(record.owner_system_id, view->local.system_id, sizeof(record.owner_system_id));
+        memcpy(record.founder_system_id, view->proposal.founder, sizeof(record.founder_system_id));
+        if (!absolute_vms_time(&record.write_time)) return false;
+    } else {
+        view = NULL;
+    }
+    /* The member currently participates in established formations. Suspend
+     * disk arbitration while a committed peer's incarnation or path is
+     * unresolved. Resume only from the resulting verified member view. */
+    for (size_t i = 0; view && i < runtime->peer_count; ++i) {
+        const struct active_peer *peer = &runtime->peers[i];
+        if (member_csid(peer) && !peer->cluster_link.connected) view = NULL;
+    }
+    uint32_t interval = runtime->options.quorum_interval_ms ? runtime->options.quorum_interval_ms : 3000U;
+    int error = mscpd_quorum_io_poll(io, runtime->options.quorum_disk, runtime->options.quorum_lbn,
+        runtime->now_ms, interval, view, &record);
+    if (error && error != runtime->disk_error) {
+        (void)fprintf(stderr, "layer=cluster action=quorum_disk_io error=%d (%s)\n", error, strerror(error));
+    }
+    if (error || io->active) runtime->disk_error = error;
+    if (active == io->active && watcher == io->watcher) return true;
+    (void)printf("layer=cluster action=quorum_disk_state active=%u watcher=%u\n",
+        (unsigned int)io->active, (unsigned int)io->watcher);
+    for (size_t i = 0; i < runtime->peer_count; ++i) {
+        struct active_peer *peer = &runtime->peers[i];
+        if (peer->cluster_link.connected && peer->cm_has_status && !send_local_status(peer)) return false;
+    }
+    return true;
 }
 
 static bool tick_member(struct active_peer *peer)
@@ -7544,6 +7655,10 @@ int main(int argc, char **argv)
                 break;
             }
         }
+        if (!tick_quorum_disk(&runtime)) {
+            runtime.failed = true;
+            break;
+        }
         if (packet_pending || (ready > 0 && (descriptors[0].revents & POLLIN) != 0)) {
             for (size_t received = 0U; received < 64U; ++received) {
                 struct mscpd_packet_rx rx;
@@ -7807,6 +7922,10 @@ int main(int argc, char **argv)
     }
 
 cleanup:
+    if (mscpd_quorum_io_stop(&runtime.disk_io)) {
+        (void)fprintf(stderr, "Failed to join quorum disk worker\n");
+        runtime.failed = true;
+    }
     mscpd_master_destroy(&runtime.master);
     mscpd_directory_store_destroy(runtime.directory_store);
     free(runtime.addition);

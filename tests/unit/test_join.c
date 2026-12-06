@@ -2,6 +2,7 @@
  * Created by mlevitin & Codex.
  */
 #include "mscpd/cluster/directory.h"
+#include "mscpd/cluster/quorum.h"
 #include "mscpd/cluster/initial.h"
 #include "mscpd/cluster/admission.h"
 #include "mscpd/cluster/join.h"
@@ -713,8 +714,131 @@ static int test_directory_remaster(void)
     return 0;
 }
 
+static int test_quorum_messages(void)
+{
+    struct mscpd_cm_stream stream = {.sent = 6, .received = 8};
+    struct mscpd_candidate_status node = {.reference_time = 1, .vc_timeout_seconds = 3,
+        .quorum_direct = true, .quorum_disk_votes = 3, .quorum_disk_name = {3, 'D', 'U', '1'}};
+    struct mscpd_cluster_status report;
+    uint8_t buffer[MSCPD_CLUSTER_P27_MESSAGE_SIZE + 2];
+    memset(buffer, 0xa6, sizeof(buffer));
+    struct mscpd_mut_span out = {buffer + 1U, MSCPD_CLUSTER_P27_MESSAGE_SIZE};
+    struct mscpd_span in = {out.data, out.size};
+    CHECK(mscpd_cm_candidate_status(&node, &stream, out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cluster_decode_p27_status(in, &report) == MSCPD_WIRE_OK);
+    CHECK(!report.quorum_file_noaccess && !report.quorum_file_active && !report.quorum_file_watcher);
+    CHECK(report.quorum_disk_votes == 3U && !memcmp(report.quorum_disk_name, node.quorum_disk_name, 16));
+    node.quorum_watcher = true;
+    CHECK(mscpd_cm_candidate_status(&node, &stream, out) == MSCPD_WIRE_INVALID);
+    node.quorum_active = true;
+    CHECK(mscpd_cm_candidate_status(&node, &stream, out) == MSCPD_WIRE_INVALID);
+    node.members = 3U;
+    CHECK(mscpd_cm_candidate_status(&node, &stream, out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cluster_decode_p27_status(in, &report) == MSCPD_WIRE_OK);
+    CHECK(report.quorum_file_watcher && report.quorum_file_active && !report.quorum_file_noaccess);
+    node.quorum_disk_name[0] = 16U;
+    CHECK(mscpd_cm_candidate_status(&node, &stream, out) == MSCPD_WIRE_INVALID);
+    struct mscpd_cluster_header request = {.facility = 1U, .function = 16U, .response_id = UINT32_C(0x44332211)};
+    for (unsigned trusted = 0; trusted < 2; ++trusted) {
+        CHECK(mscpd_cm_quorum_reply(&stream, &request, 0x1234U, trusted != 0U, out) == MSCPD_WIRE_OK);
+        CHECK(!memcmp(out.data, "\x07\x00\x08\x00\x11\x22\x33\x44\x81\x10\x00\x00\x34\x12",14));
+        CHECK(out.data[14] == trusted && !out.data[15]);
+        CHECK(buffer[0] == 0xa6 && buffer[sizeof(buffer)-1] == 0xa6);
+    }
+    request.response = true;
+    CHECK(mscpd_cm_quorum_reply(&stream, &request, 0, true, out) == MSCPD_WIRE_INVALID);
+    request.response = false;
+    request.response_id = 0U;
+    CHECK(mscpd_cm_quorum_reply(&stream, &request, 0, false, out) == MSCPD_WIRE_INVALID);
+    return 0;
+}
+
+static int test_quorum_transition(void)
+{
+    struct mscpd_join view = {.phase = MSCPD_JOIN_REBUILD, .released_step = 12, .transaction = 8,
+        .quorum = 2, .expected_votes = 3, .membership_sequence = 31, .directory_sequence = 45};
+    view.members[1].csid = UINT32_C(0x80001);
+    view.members[2].csid = UINT32_C(0x70002);
+    struct mscpd_quorum_change change = {0};
+    struct mscpd_cm_stream stream = {.sent = 9, .received = 12};
+    uint8_t packet[MSCPD_CLUSTER_P27_MESSAGE_SIZE] = {0}, answer[sizeof(packet)];
+    struct mscpd_span input = {packet, sizeof(packet)};
+    struct mscpd_mut_span output = {answer, sizeof(answer)};
+    uint32_t sender = view.members[1].csid, high = 8;
+    bool reply;
+    packet[8] = 1; packet[17] = 4;
+    for (uint8_t round = 0; round < 3; ++round) {
+        packet[9] = 3; packet[16] = 0x20; packet[12] = (uint8_t)(9U + round);
+        packet[4] = 11;
+        CHECK(mscpd_quorum_change_receive(&change, &view, sender, &high, true, &stream, input, output, &reply) == MSCPD_WIRE_OK);
+        CHECK(reply && answer[8] == 0x81 && answer[16] == 0x20 && answer[17] == 4 && answer[18] == 1);
+        packet[9] = 13; packet[16] = 0x40; packet[22] = 2; packet[26] = 3; packet[91] = 5;
+        packet[48] = round == 2U ? 0 : 1;
+        CHECK(mscpd_quorum_change_receive(&change, &view, view.members[2].csid, &high, true, &stream, input, output, &reply) == MSCPD_WIRE_INVALID);
+        CHECK(mscpd_quorum_change_receive(&change, &view, sender, &high, true, &stream, input, output, &reply) == MSCPD_WIRE_OK);
+        CHECK(reply && answer[18] == (round != 0U));
+        packet[4] = 0;
+        if (!round) {
+            packet[9] = 4; packet[16] = 0x50;
+            CHECK(mscpd_quorum_change_receive(&change, &view, sender, &high, true, &stream, input, output, &reply) == MSCPD_WIRE_OK);
+            CHECK(!reply && !change.phase && !view.disk_votes && view.expected_votes == 3U);
+            view.members[2].quorum_file_active = true;
+            continue;
+        }
+        CHECK(view.disk_votes == (round == 1U ? 0U : 3U));
+        packet[9] = 10; packet[16] = 0x60;
+        CHECK(mscpd_quorum_change_receive(&change, &view, sender, &high, true, &stream, input, output, &reply) == MSCPD_WIRE_OK);
+        CHECK(!reply && !change.phase && view.expected_votes == 5U && view.disk_votes == (round == 1U ? 3U : 0U));
+        CHECK(view.membership_sequence == 31U && view.directory_sequence == 45U);
+        view.members[2].quorum_file_active = false;
+    }
+    return 0;
+}
+
+static int test_disk_owner(void)
+{
+    struct mscpd_join view = {.phase = MSCPD_JOIN_REBUILD};
+    struct mscpd_cluster_member *member = &view.members[2];
+    struct mscpd_quorum_record record = {.owner_csid = UINT32_C(0xa0000002),
+        .formation_time = UINT64_C(0xabcd0123456789ef), .founder_system_id = {8, 7, 6, 5, 4, 3},
+        .software_incarnation = UINT64_C(0x1122334455667788)};
+    view.proposal.formation_time = record.formation_time;
+    memcpy(view.proposal.founder, record.founder_system_id, 6U);
+    member->csid = record.owner_csid;
+    member->identity.incarnation = record.software_incarnation ^ (UINT64_C(1) << 63);
+    CHECK(mscpd_quorum_owner(&view, &record, NULL, 0) == MSCPD_QOWNER_CURRENT);
+    struct mscpd_cluster_member old = *member;
+    ++member->identity.incarnation;
+    CHECK(mscpd_quorum_owner(&view, &record, NULL, 0) == MSCPD_QOWNER_FOREIGN);
+    CHECK(mscpd_quorum_owner(&view, &record, &old, 1) == MSCPD_QOWNER_REFRESH_PENDING);
+    member->identity = old.identity;
+    member->csid ^= UINT32_C(0x10000);
+    CHECK(mscpd_quorum_owner(&view, &record, NULL, 0) == MSCPD_QOWNER_FOREIGN);
+    CHECK(mscpd_quorum_owner(&view, &record, &old, 1) == MSCPD_QOWNER_REFRESH_PENDING);
+    for (size_t i = 0; i < 6U; ++i) {
+        record.founder_system_id[i] ^= 1U;
+        CHECK(mscpd_quorum_owner(&view, &record, &old, 1) == MSCPD_QOWNER_FOREIGN);
+        record.founder_system_id[i] ^= 1U;
+    }
+    for (unsigned int bit = 0; bit < 64U; ++bit) {
+        record.formation_time ^= UINT64_C(1) << bit;
+        CHECK(mscpd_quorum_owner(&view, &record, &old, 1) == MSCPD_QOWNER_FOREIGN);
+        record.formation_time ^= UINT64_C(1) << bit;
+    }
+    record.owner_csid = UINT32_MAX;
+    CHECK(mscpd_quorum_owner(&view, &record, &old, 1) == MSCPD_QOWNER_FOREIGN);
+    record.ignore_owner = true;
+    CHECK(mscpd_quorum_owner(&view, &record, NULL, 0) == MSCPD_QOWNER_STALE);
+    view.phase = MSCPD_JOIN_PREPARED;
+    CHECK(mscpd_quorum_owner(&view, &record, NULL, 0) == MSCPD_QOWNER_FOREIGN);
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_quorum_transition() == 0);
+    CHECK(test_quorum_messages() == 0);
+    CHECK(test_disk_owner() == 0);
     CHECK(test_partition_merit() == 0);
     CHECK(test_reconfig(2, false) == 0);
     CHECK(test_reconfig(3, false) == 0);

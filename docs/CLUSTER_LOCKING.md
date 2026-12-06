@@ -109,7 +109,7 @@ This exchange discovers a SYSAP. Cluster membership additionally requires the Co
 
 The staging component in `src/cluster/join.c` handles node descriptions, empty cluster vector entries, a phase-one membership proposal and the coordinator's phase-two message. Give all candidate coordinator connections access to one local transition object and one high-water mark for transaction numbers. Process the coordination LOCK arriving on an established cluster connection. A fresh request records the coordinator's identity, transaction number and timestamp when local initialization is complete and no transition is running. Decline an old request or a conflicting change. A newer request observed while busy still advances the high-water mark. Preserve that mark if the coordinator connection is lost. Each described node must match an independently established system ID and software incarnation. Store the full CSID for each occupied slot. Empty-slot sequence numbers preserve the distinction between successive holders of a CSID index.
 
-For a new member, the proposed membership bitmap must agree with the described systems, including the coordinator and the local node. A phase-one proposal prepares the view. Phase two moves it into recovery. The component currently covers joins without a voting quorum disk. Quorum decisions, coordinator election, reservation locks, recovery steps and permission to grant distributed locks belong to the subsequent member runtime.
+For a new member, the proposed membership bitmap must agree with the described systems, including the coordinator and the local node. A phase-one proposal prepares the view. Phase two moves it into recovery. When the proposal includes a voting quorum disk, admission also checks that a selected member of the same incarnation has reported an active disk path. Quorum decisions, coordinator election, reservation locks, recovery steps and permission to grant distributed locks belong to the subsequent member runtime.
 
 Tests on Linux and NetBSD replayed a mixed VAX/Alpha membership change. They matched the identities against independently observed PPD starts, processed the repeated description of the joining node and all 255 transmitted empty-slot descriptions, and found the same two CSIDs as OpenVMS. This was replay of an OpenVMS membership change. Both Unix platforms also performed live directory queries on both OpenVMS platforms.
 
@@ -675,7 +675,7 @@ fully connected group that includes itself. Links must be present in both
 directions. The group score is 256 times its total votes plus its member count.
 A strictly higher attainable score causes the receiver to decline the proposal.
 An equal score leaves the proposal eligible. Slot zero is reserved for the
-quorum disk. Voting quorum disks require a separate calculation.
+quorum disk. An active voting disk contributes its votes once for a group with a verified path.
 
 Tests cover every directed four-node topology with the coordinator link
 present. On both Unix platforms, replaying an OpenVMS exchange accepted the
@@ -818,13 +818,38 @@ record retained the vote count from the last owner write while the second
 block's activity counter advanced. Query the Connection Manager for the
 current vote count and watcher status.
 
-Watcher qualification requires a dedicated disk and a verified direct path,
-stable identification of the quorum file's allocated blocks, native acquisition,
-activity updates, withdrawal after I/O failure and reacquisition. Check the
-reported watcher and disk vote from both OpenVMS clients. Exercise loss of a
-member, a disk path and the storage service separately, including recovery
-with a surviving direct watcher. The Unix member currently performs no active
-quorum-file I/O.
+The Unix member can watch the same quorum file through a direct block path.
+Use the following options with `mscpd-nisca-active --cluster-join --run-forever`.
+The standalone storage controller keeps its existing operating mode.
+
+| Option | Meaning |
+| --- | --- |
+| `--quorum-disk PATH` | Direct Linux block device or NetBSD raw character disk for the same volume that OpenVMS selected. |
+| `--quorum-name NAME` | Counted OpenVMS disk name as shown in the cluster block. Match its spelling exactly. Quote dollar signs in shell commands. |
+| `--quorum-lbn N` | First of the two consecutive 512-byte blocks allocated to the quorum file. Confirm the allocation on OpenVMS before enabling the watcher and after a volume or file replacement. |
+| `--quorum-disk-votes N` | Proposed vote count for this disk, 0 through 127, default 1. Every observer of one disk refers to the same contribution. |
+| `--quorum-interval SECONDS` | Poll interval, 1 through 32767 seconds, default 3. |
+
+Supply the path, name, and LBN together. The member writes a current owner
+record and confirms four consecutive activity updates before it answers a
+same-disk inquiry as a trusted watcher. Disk I/O runs outside the network
+event loop. A failed transfer or flush withdraws the local role. A quorum
+change from the coordinator stages the disk contribution in phase one and
+installs it in phase two. A quorum-only transaction preserves the membership
+sequence and lock directory. Other members can still supply an active path.
+
+This implementation covers a member joining an established cluster. Supply
+a storage path whose identity and block mapping remain stable. Maintaining
+a pending owner refresh across member eviction, arbitrating two independent
+formations, and forming a new cluster from Unix remain separate scenarios.
+An unresolved connection to a committed member suspends local disk arbitration.
+A foreign owner leaves this watcher inactive.
+
+In virtual-cluster tests, OpenVMS observed Linux x86-64 and NetBSD amd64 as
+active watchers. Removing the only direct disk path dropped the vote total
+from three to two while the Unix member stayed in the cluster. OpenVMS VAX
+7.3 and Alpha 8.3 both observed the NetBSD path loss and restoration. The
+quorum threshold stayed at two throughout.
 
 A CM STATUS request reports whether each peer has a quorum file path
 (`qf_noaccess`), is active on that path (`qf_active`), or currently verifies
