@@ -72,4 +72,23 @@ enum mscpd_wire_status mscpd_join_ready(struct mscpd_join *join, uint32_t transa
  * A READY reply acknowledges the request. Only DOSTEP releases the barrier. */
 enum mscpd_wire_status mscpd_join_receive_step(struct mscpd_join *join, struct mscpd_span input);
 
+/* One coordinator transaction while this node is already a member. Keep
+ * the last committed view available until phase two succeeds. */
+struct mscpd_join_addition {
+    struct mscpd_join staged;
+    uint32_t base_transaction, coordinator;
+};
+
+enum mscpd_wire_status mscpd_addition_lock(struct mscpd_join_addition *change,
+    const struct mscpd_join *view, uint32_t sender, uint32_t *highest_seen,
+    bool ready, struct mscpd_span input, bool *accepted);
+enum mscpd_wire_status mscpd_addition_description(struct mscpd_join_addition *change,
+    uint32_t sender, const struct mscpd_cluster_identity *endpoint, struct mscpd_span input);
+enum mscpd_wire_status mscpd_addition_prepare(struct mscpd_join_addition *change,
+    const struct mscpd_join *view, uint32_t sender, struct mscpd_span input);
+enum mscpd_wire_status mscpd_addition_commit(struct mscpd_join_addition *change,
+    struct mscpd_join *view, uint32_t sender, struct mscpd_span input);
+enum mscpd_wire_status mscpd_addition_cancel(struct mscpd_join_addition *change,
+    uint32_t sender, struct mscpd_span input);
+
 #endif

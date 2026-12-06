@@ -574,6 +574,63 @@ static int test_partition_merit(void)
     return 0;
 }
 
+static int test_add_member(void)
+{
+    struct mscpd_join view = {.phase = MSCPD_JOIN_REBUILD, .transaction = 41U,
+        .released_step = 12U, .rebuild_sequence = 2U, .directory_sequence = 5U, .partial_sequence = 7U,
+        .local = {.system_id = {4}, .incarnation = 8U}};
+    struct mscpd_join_addition change = {0};
+    view.members[4] = (struct mscpd_cluster_member){.identity = view.local, .csid = 0x10004U};
+    view.members[9] = (struct mscpd_cluster_member){.identity = {.system_id = {9}, .incarnation = 9U}, .csid = 0x20009U};
+    view.proposal.formation_time = 123U;
+    view.proposal.founder[0] = 9U;
+    view.previous_sequence[12] = 1U;
+    const struct mscpd_cluster_identity newcomer = {.system_id = {12}, .incarnation = 15U};
+    struct mscpd_join before = view;
+    uint32_t highest = 41U, sender = view.members[9].csid;
+    bool accepted = false;
+    uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE] = {[4]=1, [8]=1, [9]=3, [12]=42, [16]=0x20, [17]=2};
+    struct mscpd_span input = {bytes, sizeof(bytes)};
+    CHECK(mscpd_addition_lock(&change, &view, 0x10009U, &highest, true, input, &accepted) == MSCPD_WIRE_INVALID);
+    CHECK(highest == 41U && !change.coordinator);
+    CHECK(mscpd_addition_lock(&change, &view, sender, &highest, true, input, &accepted) == MSCPD_WIRE_OK && accepted);
+    CHECK(mscpd_addition_lock(&change, &view, sender, &highest, true, input, &accepted) == MSCPD_WIRE_OK && !accepted);
+    bytes[9] = 5U; bytes[20] = 12U; bytes[28] = 15U; bytes[36] = 12U; bytes[38] = 2U;
+    CHECK(mscpd_addition_description(&change, sender, &view.local, input) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_addition_description(&change, sender, &newcomer, input) == MSCPD_WIRE_OK);
+    CHECK(mscpd_addition_description(&change, sender, &newcomer, input) == MSCPD_WIRE_OK);
+    memset(bytes + 20U, 0, sizeof(bytes)-20U);
+    bytes[9] = 9U; bytes[16] = 0x40U; bytes[24] = 3U;
+    bytes[55] = 0x10U; bytes[56] = 0x12U;
+    bytes[98] = 2U; bytes[100] = 5U; bytes[102] = 7U;
+    for (size_t i = 98U; i <= 102U; i += 2U) {
+        ++bytes[i];
+        CHECK(mscpd_addition_prepare(&change, &view, sender, input) == MSCPD_WIRE_INVALID);
+        --bytes[i];
+    }
+    bytes[56] = 0x10U;
+    CHECK(mscpd_addition_prepare(&change, &view, sender, input) == MSCPD_WIRE_INVALID);
+    bytes[56] = 0x12U;
+    CHECK(mscpd_addition_prepare(&change, &view, sender, input) == MSCPD_WIRE_OK);
+    CHECK(memcmp(&view, &before, sizeof(view)) == 0);
+    struct mscpd_join_addition cancelled = change;
+    bytes[9] = 4U; bytes[16] = 0x50U; bytes[4] = 0U;
+    CHECK(mscpd_addition_cancel(&cancelled, sender, input) == MSCPD_WIRE_OK && !cancelled.coordinator);
+    bytes[9] = 10U; bytes[16] = 0x60U;
+    CHECK(mscpd_addition_commit(&change, &view, sender+1U, input) == MSCPD_WIRE_INVALID);
+    ++view.transaction;
+    CHECK(mscpd_addition_commit(&change, &view, sender, input) == MSCPD_WIRE_INVALID);
+    --view.transaction;
+    CHECK(mscpd_addition_commit(&change, &view, sender, input) == MSCPD_WIRE_OK);
+    CHECK(view.transaction == 42U && view.released_step == 0U && view.barrier == MSCPD_JOIN_LOCAL_WORK);
+    CHECK(view.members[12].csid == 0x2000cU && view.members[9].csid == sender && view.members[4].csid == 0x10004U);
+    CHECK(view.rebuild_sequence == 2U && view.directory_sequence == 6U && view.partial_sequence == 8U);
+    CHECK(view.proposal.formation_time == 123U && view.proposal.founder[0] == 9U);
+    CHECK(!change.coordinator && change.staged.phase == MSCPD_JOIN_IDLE);
+    CHECK(mscpd_addition_commit(&change, &view, sender, input) == MSCPD_WIRE_INVALID);
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_partition_merit() == 0);
@@ -581,6 +638,7 @@ int main(void)
     CHECK(test_reconfig(3, false) == 0);
     CHECK(test_reconfig(4, false) == 0);
     CHECK(test_reconfig(3, true) == 0);
+    CHECK(test_add_member() == 0);
     CHECK(test_admission() == 0);
     CHECK(test_replay() == 0);
     CHECK(test_directory() == 0);

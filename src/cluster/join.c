@@ -154,28 +154,21 @@ enum mscpd_wire_status mscpd_join_description(struct mscpd_join *join,
     return MSCPD_WIRE_OK;
 }
 
-enum mscpd_wire_status mscpd_join_prepare(struct mscpd_join *join, struct mscpd_span input)
+static enum mscpd_wire_status prepare_proposal(struct mscpd_join *join,
+    const struct mscpd_cluster_join *proposal)
 {
-    struct mscpd_cluster_join proposal;
     bool local = false, coordinator = false;
-    if (join == NULL || join->phase != MSCPD_JOIN_COLLECTING) {
-        return MSCPD_WIRE_INVALID;
-    }
-    enum mscpd_wire_status status = mscpd_cluster_decode_join(input, &proposal);
-    if (status != MSCPD_WIRE_OK) {
-        return status;
-    }
-    if (proposal.transaction != join->transaction) {
+    if (proposal->transaction != join->transaction) {
         return MSCPD_WIRE_INVALID;
     }
     /* A voting quorum disk needs its own validated membership record. */
-    if ((proposal.flags & 1U) != 0U) {
+    if ((proposal->flags & 1U) != 0U) {
         return MSCPD_WIRE_UNSUPPORTED;
     }
     for (size_t i = 0; i < MSCPD_CLUSTER_SLOTS; ++i) {
         const struct mscpd_cluster_member *member = &join->members[i];
         uint8_t bit = (uint8_t)(1U << (i % 8U));
-        bool proposed = (proposal.member_map[i / 8U] & bit) != 0U;
+        bool proposed = (proposal->member_map[i / 8U] & bit) != 0U;
         if (proposed != (member->csid != 0U)) {
             return MSCPD_WIRE_INVALID;
         }
@@ -187,9 +180,22 @@ enum mscpd_wire_status mscpd_join_prepare(struct mscpd_join *join, struct mscpd_
     if (!local || !coordinator) {
         return MSCPD_WIRE_INVALID;
     }
-    join->proposal = proposal;
+    join->proposal = *proposal;
     join->phase = MSCPD_JOIN_PREPARED;
     return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_join_prepare(struct mscpd_join *join, struct mscpd_span input)
+{
+    struct mscpd_cluster_join proposal;
+    if (join == NULL || join->phase != MSCPD_JOIN_COLLECTING) {
+        return MSCPD_WIRE_INVALID;
+    }
+    enum mscpd_wire_status status = mscpd_cluster_decode_join(input, &proposal);
+    if (status != MSCPD_WIRE_OK) {
+        return status;
+    }
+    return prepare_proposal(join, &proposal);
 }
 
 enum mscpd_wire_status mscpd_join_phase_two(struct mscpd_join *join, struct mscpd_span input)
@@ -286,5 +292,121 @@ enum mscpd_wire_status mscpd_join_receive_step(struct mscpd_join *join, struct m
     } else {
         return MSCPD_WIRE_UNSUPPORTED;
     }
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_addition_lock(struct mscpd_join_addition *change,
+    const struct mscpd_join *view, uint32_t sender, uint32_t *highest_seen,
+    bool ready, struct mscpd_span input, bool *accepted)
+{
+    size_t slot = sender & UINT16_MAX;
+    if (!change || !view || view == &change->staged || !slot || slot >= MSCPD_CLUSTER_SLOTS
+        || view->phase != MSCPD_JOIN_REBUILD || view->members[slot].csid != sender) {
+        return MSCPD_WIRE_INVALID;
+    }
+    struct mscpd_cluster_header header;
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(input, &header);
+    if (status != MSCPD_WIRE_OK || !header.response_id) {
+        return status == MSCPD_WIRE_OK ? MSCPD_WIRE_INVALID : status;
+    }
+    status = mscpd_join_receive_lock(&change->staged, highest_seen, ready && view->released_step == 12U,
+        &view->local, &view->members[slot].identity, input, accepted);
+    if (status == MSCPD_WIRE_OK && *accepted) {
+        struct mscpd_join *stage = &change->staged;
+        change->base_transaction = view->transaction;
+        change->coordinator = sender;
+        memcpy(stage->members, view->members, sizeof(stage->members));
+        memcpy(stage->previous_sequence, view->previous_sequence, sizeof(stage->previous_sequence));
+        memcpy(stage->vector_received, view->vector_received, sizeof(stage->vector_received));
+    }
+    return status;
+}
+
+enum mscpd_wire_status mscpd_addition_description(struct mscpd_join_addition *change,
+    uint32_t sender, const struct mscpd_cluster_identity *endpoint, struct mscpd_span input)
+{
+    if (!change || !sender || change->coordinator != sender) {
+        return MSCPD_WIRE_INVALID;
+    }
+    struct mscpd_cluster_header header;
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(input, &header);
+    if (status != MSCPD_WIRE_OK) {
+        return status;
+    }
+    if (header.function != 5U || !header.response_id) {
+        return MSCPD_WIRE_INVALID;
+    }
+    return mscpd_join_description(&change->staged, input, endpoint);
+}
+
+static bool addition_matches(const struct mscpd_join_addition *change, const struct mscpd_join *view,
+    uint32_t sender)
+{
+    return change && view && view != &change->staged && sender && change->coordinator == sender
+        && view->transaction == change->base_transaction && view->phase == MSCPD_JOIN_REBUILD
+        && view->released_step == 12U;
+}
+
+enum mscpd_wire_status mscpd_addition_prepare(struct mscpd_join_addition *change,
+    const struct mscpd_join *view, uint32_t sender, struct mscpd_span input)
+{
+    if (!addition_matches(change, view, sender) || change->staged.phase != MSCPD_JOIN_COLLECTING) {
+        return MSCPD_WIRE_INVALID;
+    }
+    struct mscpd_cluster_join proposal;
+    enum mscpd_wire_status status = mscpd_cluster_decode_join(input, &proposal);
+    if (status != MSCPD_WIRE_OK) {
+        return status;
+    }
+    if (!proposal.header.response_id || proposal.rebuild_sequence != view->rebuild_sequence
+        || proposal.directory_sequence != view->directory_sequence || proposal.partial_sequence != view->partial_sequence) {
+        return MSCPD_WIRE_INVALID;
+    }
+    size_t added = 0U;
+    for (size_t slot = 1U; slot < MSCPD_CLUSTER_SLOTS; ++slot) {
+        if (!view->members[slot].csid && change->staged.members[slot].csid) {
+            ++added;
+        }
+    }
+    if (added != 1U) {
+        return MSCPD_WIRE_INVALID;
+    }
+    return prepare_proposal(&change->staged, &proposal);
+}
+
+enum mscpd_wire_status mscpd_addition_commit(struct mscpd_join_addition *change,
+    struct mscpd_join *view, uint32_t sender, struct mscpd_span input)
+{
+    if (!addition_matches(change, view, sender)) {
+        return MSCPD_WIRE_INVALID;
+    }
+    enum mscpd_wire_status status = mscpd_join_phase_two(&change->staged, input);
+    if (status == MSCPD_WIRE_OK) {
+        /* Only a newcomer installs the founding identity from a JOIN. An
+         * incumbent keeps the foundation of its existing cluster. */
+        change->staged.proposal.formation_time = view->proposal.formation_time;
+        memcpy(change->staged.proposal.founder, view->proposal.founder, sizeof(view->proposal.founder));
+        *view = change->staged;
+        *change = (struct mscpd_join_addition){0};
+    }
+    return status;
+}
+
+enum mscpd_wire_status mscpd_addition_cancel(struct mscpd_join_addition *change,
+    uint32_t sender, struct mscpd_span input)
+{
+    if (!change || !sender || change->coordinator != sender
+        || (change->staged.phase != MSCPD_JOIN_COLLECTING && change->staged.phase != MSCPD_JOIN_PREPARED)) {
+        return MSCPD_WIRE_INVALID;
+    }
+    struct mscpd_cluster_header header;
+    enum mscpd_wire_status status = join_request(&change->staged, input, 0x50U, &header);
+    if (status != MSCPD_WIRE_OK) {
+        return status;
+    }
+    if (header.function != 4U || header.response_id != 0U) {
+        return MSCPD_WIRE_INVALID;
+    }
+    *change = (struct mscpd_join_addition){0};
     return MSCPD_WIRE_OK;
 }
