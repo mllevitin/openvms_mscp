@@ -36,6 +36,20 @@ bool mscpd_cm_received(struct mscpd_cm_stream *stream, const struct mscpd_cluste
 bool mscpd_cm_ack_covers(uint16_t previous, uint16_t acknowledged, uint16_t sequence);
 bool mscpd_cm_ack_due(const struct mscpd_cm_stream *stream, uint8_t peer_limit);
 
+/* The last finished transition remains visible in standard CM replies, even
+ * after a canceled JOIN leaves the committed membership unchanged. */
+struct mscpd_cm_transition {
+    uint32_t transaction;
+    uint8_t phase, code;
+};
+
+#define MSCPD_CM_IDLE_PHASE 0x10U
+#define MSCPD_CM_RESLOCK 18U
+
+enum mscpd_wire_status mscpd_cm_reserve_transition(const struct mscpd_cm_stream *stream,
+    struct mscpd_span request, const struct mscpd_cm_transition *current, uint32_t highest_seen,
+    uint64_t now_ms, uint64_t *reserved_until_ms, struct mscpd_mut_span reply);
+
 struct mscpd_candidate_status {
     uint8_t quorum_disk_name[16];
     uint16_t quorum_disk_votes;

@@ -181,6 +181,36 @@ static enum mscpd_wire_status begin_message(const struct mscpd_cm_stream *stream
     return MSCPD_WIRE_OK;
 }
 
+enum mscpd_wire_status mscpd_cm_reserve_transition(const struct mscpd_cm_stream *stream,
+    struct mscpd_span request, const struct mscpd_cm_transition *current, uint32_t highest_seen,
+    uint64_t now_ms, uint64_t *reserved_until_ms, struct mscpd_mut_span reply)
+{
+    struct mscpd_cluster_header header;
+    if (!current || !reserved_until_ms || request.size != MSCPD_CLUSTER_P27_MESSAGE_SIZE) {
+        return MSCPD_WIRE_INVALID;
+    }
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(request, &header);
+    if (status != MSCPD_WIRE_OK) return status;
+    if (header.facility != 1U || header.function != MSCPD_CM_RESLOCK
+        || header.response || !header.response_id) {
+        return MSCPD_WIRE_INVALID;
+    }
+    status = begin_message(stream, 0x81U, MSCPD_CM_RESLOCK, header.response_id, reply);
+    if (status != MSCPD_WIRE_OK) return status;
+
+    bool granted = current->phase == MSCPD_CM_IDLE_PHASE && now_ms >= *reserved_until_ms;
+    (void)mscpd_wire_write_le32(reply, 12U, current->transaction);
+    reply.data[16] = current->phase;
+    reply.data[17] = current->code;
+    reply.data[18] = granted ? 1U : 0U;
+    (void)mscpd_wire_write_le32(reply, 20U, highest_seen);
+    if (granted) {
+        const uint64_t duration_ms = 600U;
+        *reserved_until_ms = now_ms > UINT64_MAX - duration_ms ? UINT64_MAX : now_ms + duration_ms;
+    }
+    return MSCPD_WIRE_OK;
+}
+
 enum mscpd_wire_status mscpd_cm_candidate_status(const struct mscpd_candidate_status *node,
     const struct mscpd_cm_stream *stream, struct mscpd_mut_span output)
 {

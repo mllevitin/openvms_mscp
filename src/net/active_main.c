@@ -328,7 +328,8 @@ struct active_runtime {
     uint16_t release_sequence;
     bool conversion_submitted, initial_lock_deadlocked;
     uint32_t admission_highest;
-    uint64_t admission_retry_at_ms;
+    uint64_t admission_retry_at_ms, reservation_until_ms;
+    struct mscpd_cm_transition idle_transition;
     uint64_t admission_start_ms, admission_reference_time, search_expiration;
     bool proposal_seen, admission_released;
     uint16_t directory_weights[MSCPD_CLUSTER_SLOTS];
@@ -4532,6 +4533,27 @@ static bool candidate_status(struct active_peer *peer, struct mscpd_span input)
     return request_admission(runtime);
 }
 
+static bool answer_transition_reservation(struct active_peer *peer, struct mscpd_span input)
+{
+    struct active_runtime *runtime = peer->runtime;
+    struct mscpd_cm_transition current = runtime->idle_transition;
+    if (runtime->admission->phase != MSCPD_JOIN_REBUILD || !member_csid(peer)) {
+        return false;
+    }
+    const struct mscpd_quorum_change *quorum = &runtime->quorum_change;
+    if (quorum->phase) {
+        current = (struct mscpd_cm_transition){quorum->transaction, quorum->phase, 4U};
+    } else if (runtime->addition && runtime->addition->staged.phase != MSCPD_JOIN_IDLE) {
+        const struct mscpd_join *staged = &runtime->addition->staged;
+        current = (struct mscpd_cm_transition){staged->transaction,
+            staged->phase == MSCPD_JOIN_PREPARED ? 0x40U : 0x20U, 2U};
+    }
+    uint8_t reply[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
+    return mscpd_cm_reserve_transition(&peer->cm_stream, input, &current, runtime->admission_highest,
+        runtime->now_ms, &runtime->reservation_until_ms, (struct mscpd_mut_span){reply, sizeof(reply)})
+        == MSCPD_WIRE_OK && send_cm_message(peer, reply);
+}
+
 /* Refresh at phase one: a peer can lose disk access between DESC and JOIN.
  * Only a STATUS from the connection that established this incarnation counts. */
 static void collect_active_disk_paths(const struct active_runtime *runtime, struct mscpd_join *join)
@@ -5789,6 +5811,8 @@ static bool receive_candidate_message(struct active_peer *peer, struct mscpd_spa
         if (ok && header.function == 10U)
             (void)printf("layer=cluster action=quorum_commit quorum=%u disk_votes=%u\n",
                 (unsigned int)runtime->admission->quorum, (unsigned int)runtime->admission->disk_votes);
+    } else if (header.facility == 1U && header.function == MSCPD_CM_RESLOCK && !header.response) {
+        ok = answer_transition_reservation(peer, input);
     } else if (header.facility == 1U && header.function == 16U && !header.response) {
         uint8_t reply[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
         const uint8_t *remote = peer->cm_status.quorum_disk_name;
@@ -5851,6 +5875,13 @@ static bool receive_candidate_message(struct active_peer *peer, struct mscpd_spa
             (unsigned int)header.facility, (unsigned int)header.function, (unsigned int)header.sequence,
             (unsigned int)runtime->admission->phase);
         return false;
+    }
+    if (header.facility == 1U && !header.response && (header.function == 4U || header.function == 10U)) {
+        /* Both an accepted PH2 and an explicit UNLOCK finish CM coordination. */
+        (void)mscpd_wire_read_le32(input, 12U, &runtime->idle_transition.transaction);
+        runtime->idle_transition.code = input.data[17];
+        runtime->idle_transition.phase = MSCPD_CM_IDLE_PHASE;
+        runtime->reservation_until_ms = 0U;
     }
     complete_release_ack(peer, previous_ack, header.acknowledged);
     if (mscpd_cm_ack_due(&peer->cm_stream, peer->cm_offer.ack_limit) || runtime->admission_released) {

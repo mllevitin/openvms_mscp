@@ -868,8 +868,42 @@ static int test_disk_owner(void)
     return 0;
 }
 
+static int test_transition_reservation(void)
+{
+    uint8_t request[MSCPD_CLUSTER_P27_MESSAGE_SIZE] = {0}, bytes[sizeof(request)];
+    struct mscpd_span input = {request, sizeof(request)};
+    struct mscpd_mut_span reply = {bytes, sizeof(bytes)};
+    struct mscpd_cm_stream stream = {.sent = 11U, .received = 15U};
+    struct mscpd_cm_transition current = {39U, MSCPD_CM_IDLE_PHASE, 2U};
+    uint64_t expiry = 0U;
+    request[4] = 0x4aU;
+    request[8] = 1U;
+    request[9] = MSCPD_CM_RESLOCK;
+    CHECK(mscpd_cm_reserve_transition(&stream, input, &current, 49U, 8U, &expiry, reply) == MSCPD_WIRE_OK);
+    CHECK(expiry == 608U && bytes[0] == 12U && bytes[2] == 15U && bytes[4] == 0x4aU);
+    CHECK(bytes[8] == 0x81U && bytes[9] == 18U && bytes[12] == 39U && bytes[16] == 0x10U
+        && bytes[17] == 2U && bytes[18] == 1U && bytes[20] == 49U);
+    /* A second valid request, even from the holder, may not extend the lease. */
+    CHECK(mscpd_cm_reserve_transition(&stream, input, &current, 50U, 607U, &expiry, reply) == MSCPD_WIRE_OK);
+    CHECK(bytes[18] == 0U && bytes[20] == 50U && expiry == 608U);
+    current.phase = 0x40U;
+    CHECK(mscpd_cm_reserve_transition(&stream, input, &current, 50U, 608U, &expiry, reply) == MSCPD_WIRE_OK);
+    CHECK(bytes[16] == 0x40U && bytes[18] == 0U && expiry == 608U);
+    current.phase = MSCPD_CM_IDLE_PHASE;
+    struct mscpd_mut_span short_reply = {bytes, sizeof(bytes) - 1U};
+    CHECK(mscpd_cm_reserve_transition(&stream, input, &current, 50U, 608U, &expiry, short_reply) != MSCPD_WIRE_OK);
+    CHECK(expiry == 608U);
+    request[4] = 0U;
+    CHECK(mscpd_cm_reserve_transition(&stream, input, &current, 50U, 608U, &expiry, reply) != MSCPD_WIRE_OK);
+    request[4] = 3U;
+    CHECK(mscpd_cm_reserve_transition(&stream, input, &current, 50U, 608U, &expiry, reply) == MSCPD_WIRE_OK);
+    CHECK(bytes[18] == 1U && expiry == 1208U);
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_transition_reservation() == 0);
     CHECK(test_quorum_transition() == 0);
     CHECK(test_cwlnm_inactive_reply() == 0);
     CHECK(test_quorum_messages() == 0);

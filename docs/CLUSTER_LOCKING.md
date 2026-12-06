@@ -111,6 +111,14 @@ The staging component in `src/cluster/join.c` handles node descriptions, empty c
 
 For a new member, the proposed membership bitmap must agree with the described systems, including the coordinator and the local node. A phase-one proposal prepares the view. Phase two moves it into recovery. When the proposal includes a voting quorum disk, admission also checks that a selected member of the same incarnation has reported an active disk path. Quorum decisions, coordinator election, reservation locks, recovery steps and permission to grant distributed locks belong to the subsequent member runtime.
 
+A committed Unix member can answer a Connection Manager transition reservation
+(`RESLOCK`) from another member. The coordinator uses this reservation before
+starting a membership change. The reply echoes the request ID and reports the
+highest transaction number the responder has seen. A grant lasts 600 ms.
+A second request during that interval receives a negative reply, including a
+repeat from the same member. The node that grants the reservation can differ
+from the coordinator of the two-phase JOIN.
+
 Tests on Linux and NetBSD replayed a mixed VAX/Alpha membership change. They matched the identities against independently observed PPD starts, processed the repeated description of the joining node and all 255 transmitted empty-slot descriptions, and found the same two CSIDs as OpenVMS. This was replay of an OpenVMS membership change. Both Unix platforms also performed live directory queries on both OpenVMS platforms.
 
 The SCS session library supports an optional incoming `VMS$VAXcluster` listener. The member supplies the 16 bytes published by the SCS directory and a callback to examine each request before acceptance. The callback returns its current connection data or a SYSAP rejection reason. An accepted connection delivers the peer's original offer after the SCS handshake. A rejected request completes the SCS reject exchange and releases its connection slot. Standalone storage servers use their existing listeners. The member runtime must separately validate identities, coordinate simultaneous connections, and complete membership and recovery.
