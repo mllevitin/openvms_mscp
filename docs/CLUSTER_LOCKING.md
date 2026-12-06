@@ -440,8 +440,31 @@ restores the previous mode on the same lock. It checks both lock IDs, the
 sending member, the previous mode, the full range and the recovery generations.
 The crossed-message case is covered by a deterministic master-state test.
 
-The master currently serves ordinary full-range system root locks in one
-committed membership view. Remaining work includes child resources
-and reconstruction of Unix master and process copies across
-membership changes. RMS on a shared disk exercises additional resources
-and operations beyond these tests.
+### Child locks and resource names
+
+A child request goes to the master of its parent resource. The request
+identifies the process and master copies of the parent lock. Unix checks
+those IDs against the sending member and resolves the counted child name
+under the parent's resource. Two members can have different parent lock IDs
+for the same parent resource. Their requests for the same child share its
+queues and value block. Equal names under different parents are independent.
+
+The master tracks the immediate children of each lock and resource separately
+for GETLKI. Dequeueing a parent requires releasing its child locks first.
+Once the last lock on a child resource goes away, the master can retire it
+and its value independently of the other branches.
+
+Build `tests/openvms/dlm_tree.c` on both OpenVMS members. With Unix holding
+the root EX, run `DLM_TREE holder name master-csid` on one node, then
+`DLM_TREE waiter name master-csid` on the other. Each process takes its own
+NL parent locks. The holder takes EX on a counted binary name under LEFT.
+The waiter takes EX on that same binary name under RIGHT, checks the
+parent-dequeue restriction and the immediate conflict under LEFT, and prints
+QUEUED LEFT. Enter RELEASE on the holder. The waiter must acquire LEFT
+and verify the 16 bytes written by the holder. Release the Unix EX after
+both processes print PASS.
+
+The Unix master handles one system root tree per admission in a committed
+membership view. Recovery of live Unix process and master copies across
+membership changes and general-purpose application access remain separate
+from these application-level checks on OpenVMS.

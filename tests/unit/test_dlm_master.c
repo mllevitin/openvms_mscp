@@ -26,6 +26,90 @@ static bool record_notice(void *context, uint32_t member, const struct mscpd_dlm
     return true;
 }
 
+struct tree_test {
+    struct mscpd_dlm_master master;
+    uint8_t rx[MSCPD_DLM_P27_SIZE], tx[MSCPD_DLM_P27_SIZE];
+};
+
+static bool tree_request(struct tree_test *t, uint32_t member, uint32_t process, uint32_t parent_process,
+    uint32_t parent_master, struct mscpd_span name, enum mscpd_lock_mode mode, unsigned int *state, uint32_t *id)
+{
+    struct mscpd_dlm_root_request r = {.rebuild_sequence = 1, .directory_sequence = 2, .access_mode = 3,
+        .process_id = 88, .process_lock = process, .requested_mode = (uint8_t)mode, .requested_end = UINT32_MAX,
+        .flags = parent_process ? 0U : 16U, .name = name};
+    struct mscpd_mut_span rx = {t->rx, sizeof(t->rx)}, tx = {t->tx, sizeof(t->tx)};
+    bool reply;
+    if (mscpd_dlm_encode_root_request(1, 1, 77, &r, rx) != MSCPD_WIRE_OK)
+        return false;
+    (void)mscpd_wire_write_le32(rx, 36, parent_process);
+    (void)mscpd_wire_write_le32(rx, 40, parent_master);
+    if (!mscpd_master_receive(&t->master, member, (struct mscpd_span){rx.data, rx.size}, 1, 1, tx, &reply) || !reply)
+        return false;
+    *state = tx.data[34];
+    return mscpd_wire_read_le32((struct mscpd_span){tx.data, tx.size}, 20, id) == MSCPD_WIRE_OK;
+}
+
+static bool tree_release(struct tree_test *t, uint32_t member, uint32_t process, uint32_t id)
+{
+    struct mscpd_dlm_grant g = {.rebuild_sequence = 1, .directory_sequence = 2, .master_lock = id,
+        .process_lock = process, .granted_end = UINT32_MAX};
+    bool reply;
+    return mscpd_dlm_encode_dequeue(2, 2, &g, (struct mscpd_mut_span){t->rx, sizeof(t->rx)}) == MSCPD_WIRE_OK
+        && mscpd_master_receive(&t->master, member, (struct mscpd_span){t->rx, sizeof(t->rx)},
+                2, 2, (struct mscpd_mut_span){t->tx, sizeof(t->tx)}, &reply) && !reply;
+}
+
+static bool tree_counts(struct tree_test *t, uint32_t member, uint32_t process, uint32_t id,
+    uint32_t locks, uint32_t resources)
+{
+    struct mscpd_mut_span rx = {t->rx, sizeof(t->rx)}, tx = {t->tx, sizeof(t->tx)};
+    struct mscpd_span info = {tx.data, tx.size};
+    uint32_t l, r;
+    memset(t->rx, 0, sizeof(t->rx));
+    rx.data[8] = MSCPD_CLUSTER_LOCK_INFO;
+    rx.data[9] = 1;
+    (void)mscpd_wire_write_le32(rx, 4, 31);
+    (void)mscpd_wire_write_le32(rx, 24, id);
+    (void)mscpd_wire_write_le32(rx, 28, process);
+    (void)mscpd_wire_write_le16(rx, 80, 1);
+    return mscpd_master_info(&t->master, 3, member, (struct mscpd_span){rx.data, rx.size}, 3, 3, tx)
+        && tx.data[32] == 1 && mscpd_wire_read_le32(info, 40, &r) == MSCPD_WIRE_OK
+        && mscpd_wire_read_le32(info, 120, &l) == MSCPD_WIRE_OK && l == locks && r == resources;
+}
+
+static int tree_test(void)
+{
+    const struct mscpd_span root = {(const uint8_t *)"root",4}, left = {(const uint8_t *)"LEFT",4},
+        right = {(const uint8_t *)"RIGHT",5}, leaf = {(const uint8_t *)"X\0Z",3};
+    uint32_t ar, br, al, bl, b_right, a_leaf, b_leaf, b_other, ignored, recipient;
+    unsigned int state;
+    struct tree_test t = {0};
+    struct mscpd_dlm_grant grant;
+    CHECK(mscpd_master_start(&t.master,1,2));
+    CHECK(tree_request(&t,1,10,0,0,root,MSCPD_LOCK_NL,&state,&ar));
+    CHECK(tree_request(&t,2,10,0,0,root,MSCPD_LOCK_NL,&state,&br));
+    CHECK(!tree_request(&t,2,11,10,ar,left,MSCPD_LOCK_NL,&state,&ignored));
+    CHECK(tree_request(&t,1,11,10,ar,left,MSCPD_LOCK_NL,&state,&al));
+    CHECK(tree_request(&t,2,11,10,br,left,MSCPD_LOCK_NL,&state,&bl));
+    CHECK(tree_request(&t,2,12,10,br,right,MSCPD_LOCK_NL,&state,&b_right) && t.master.root.children == 2);
+    CHECK(tree_request(&t,1,13,11,al,leaf,MSCPD_LOCK_EX,&state,&a_leaf) && state == 0xfa);
+    CHECK(tree_request(&t,2,13,12,b_right,leaf,MSCPD_LOCK_EX,&state,&b_other) && state == 0xfa);
+    CHECK(tree_request(&t,2,14,11,bl,leaf,MSCPD_LOCK_EX,&state,&b_leaf) && state == 0xfb);
+    CHECK(tree_counts(&t,1,10,ar,1,2) && tree_counts(&t,2,10,br,2,2));
+    CHECK(tree_counts(&t,1,11,al,1,1) && tree_counts(&t,2,11,bl,1,1));
+    CHECK(!tree_release(&t,1,11,al) && !tree_release(&t,2,10,br));
+    CHECK(!mscpd_master_next(&t.master,&recipient,&grant));
+    CHECK(tree_release(&t,1,13,a_leaf));
+    CHECK(mscpd_master_next(&t.master,&recipient,&grant) && recipient == 2 && grant.master_lock == b_leaf);
+    CHECK(tree_release(&t,2,14,b_leaf));
+    CHECK(!mscpd_master_next(&t.master,&recipient,&grant));
+    CHECK(tree_release(&t,2,13,b_other) && tree_release(&t,1,11,al) && tree_release(&t,2,11,bl));
+    CHECK(t.master.root.children == 1 && tree_release(&t,2,12,b_right) && !t.master.root.first_child);
+    CHECK(tree_release(&t,1,10,ar) && tree_release(&t,2,10,br) && !t.master.copies);
+    mscpd_master_destroy(&t.master);
+    return 0;
+}
+
 int main(void)
 {
     const uint32_t a = 0x10001, b = 0x10002, local = 0x20003, process = 0xaabbccdd;
@@ -129,8 +213,8 @@ int main(void)
     CHECK(!mscpd_master_receive(&master, a, input, 8, 7, output, &reply));
     CHECK(mscpd_master_receive(&master, b, input, 8, 7, output, &reply) && !reply);
     CHECK(!mscpd_master_receive(&master, b, input, 8, 7, output, &reply));
-    CHECK(master.resource.held_count[MSCPD_LOCK_NL] == 2 && !master.resource.held_count[MSCPD_LOCK_EX]);
-    CHECK(master.value_sequence == 2 && master.resource.value[0] == 0xa5);
+    CHECK(master.root.locks.held_count[MSCPD_LOCK_NL] == 2 && !master.root.locks.held_count[MSCPD_LOCK_EX]);
+    CHECK(master.root.value_sequence == 2 && master.root.locks.value[0] == 0xa5);
     /* Cancel another conversion before it is granted. The holder keeps its ID. */
     CHECK(mscpd_dlm_encode_root_request(9, 8, 333, &request, message) == MSCPD_WIRE_OK);
     message.data[9] = MSCPD_DLM_CONVERT_REQUEST;
@@ -144,7 +228,7 @@ int main(void)
     message.data[28] = 2;
     message.data[31] = MSCPD_LOCK_NL;
     CHECK(mscpd_master_receive(&master, b, input, 10, 9, output, &reply) && !reply);
-    CHECK(!master.resource.converting.first && master.resource.held_count[MSCPD_LOCK_NL] == 1);
+    CHECK(!master.root.locks.converting.first && master.root.locks.held_count[MSCPD_LOCK_NL] == 1);
     CHECK(!mscpd_dlm_is_down_conversion(MSCPD_LOCK_PR, MSCPD_LOCK_CW));
     CHECK(!mscpd_dlm_is_down_conversion(MSCPD_LOCK_CW, MSCPD_LOCK_PR));
     grant.master_lock = aid;
@@ -155,11 +239,11 @@ int main(void)
     (void)mscpd_wire_write_le16(message, 14, 9);
     message.data[28] = 4; /* Process rundown of EX invalidates the value. */
     CHECK(mscpd_master_receive(&master, a, input, 5, 5, output, &reply) && !reply);
-    CHECK(master.resource.value_invalid && master.value_sequence == 3);
+    CHECK(master.root.locks.value_invalid && master.root.value_sequence == 3);
     CHECK(!mscpd_master_receive(&master, a, input, 5, 5, output, &reply));
     (void)mscpd_wire_write_le32(message, 20, bid);
     CHECK(mscpd_master_receive(&master, b, input, 5, 5, output, &reply) && !reply && !master.copies);
     mscpd_master_destroy(&master);
     puts("Root master arbitration and distributed lock information passed");
-    return 0;
+    return tree_test();
 }

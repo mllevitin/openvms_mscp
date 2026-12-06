@@ -7,15 +7,23 @@
 #include "mscpd/dlm/resource.h"
 #include "mscpd/wire/dlm.h"
 
-/* One named, full-range root in a committed membership view. The caller
+/* A tree of full-range resources under one named root in a committed membership view. The caller
  * routes NEWLOCK by key and dispatches all messages on authenticated SCS paths.
  * The local EX and remote master copies have stable addresses until release. */
 struct mscpd_master_copy;
+struct mscpd_master_resource {
+    struct mscpd_dlm_resource locks;
+    struct mscpd_master_resource *parent, *first_child, *sibling, *next_ready;
+    struct mscpd_master_copy *copies;
+    uint32_t children, value_sequence;
+    uint8_t length, name[31];
+    bool scheduled;
+};
 struct mscpd_dlm_master {
-    struct mscpd_dlm_resource resource;
+    struct mscpd_master_resource root, *ready;
     struct mscpd_dlm_lock local;
     struct mscpd_master_copy *copies;
-    uint32_t next_id, value_sequence;
+    uint32_t next_id;
     uint16_t rebuild, directory, request_sequence;
     bool pending_notifications;
 };

@@ -4639,12 +4639,19 @@ static bool directory_message(struct active_peer *peer, struct mscpd_span input,
     enum mscpd_wire_status status;
     bool serving = runtime->lock_phase == LOCK_MASTER_HELD || runtime->lock_phase == LOCK_MASTER_DRAINING;
     bool matching_key = false;
-    if (serving && (header->function == MSCPD_DLM_NEW_LOCK || header->function == MSCPD_DLM_ENTER_DIR)) {
-        status = header->function == MSCPD_DLM_NEW_LOCK
-            ? mscpd_dlm_decode_root_lookup(input, &record) : mscpd_dlm_decode_enter_dir(input, &record);
-        if (status != MSCPD_WIRE_OK) {
+    if (serving && header->function == MSCPD_DLM_NEW_LOCK) {
+        struct mscpd_dlm_new_lock request;
+        if (mscpd_dlm_decode_new_lock(input, &request) != MSCPD_WIRE_OK)
             return false;
-        }
+        struct mscpd_span key = probe_lock_name(runtime);
+        /* Child locks resolve by their two peer-qualified parent IDs at the
+         * root's master. Their names do not pass through the root directory. */
+        matching_key = request.parent_master_lock || request.parent_process_lock
+            || (!request.group && request.access_mode == 3U && request.name.size == key.size
+                && memcmp(request.name.data, key.data, key.size) == 0);
+    } else if (serving && header->function == MSCPD_DLM_ENTER_DIR) {
+        if (mscpd_dlm_decode_enter_dir(input, &record) != MSCPD_WIRE_OK)
+            return false;
         struct mscpd_span key = probe_lock_name(runtime);
         matching_key = !record.group && record.access_mode == 3U && record.name.size == key.size
             && memcmp(record.name.data, key.data, key.size) == 0;
