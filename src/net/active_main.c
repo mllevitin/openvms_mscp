@@ -116,7 +116,7 @@ struct active_options {
     bool scs_probe;
     const char *lookup_process;
     const char *lock_name;
-    bool release_on_input, master_ex, has_release_value;
+    bool release_on_input, master_ex, convert_ex, has_release_value;
     uint8_t release_value[16];
     bool unix_node;
     enum cluster_probe_mode cluster_probe;
@@ -312,12 +312,13 @@ struct active_runtime {
     bool incumbent_rebuild, addition_prepared;
     struct active_peer *admission_coordinator;
     struct active_peer *lock_master;
-    enum { LOCK_IDLE, LOCK_MASTER_HELD, LOCK_MASTER_DRAINING, LOCK_REQUESTED, LOCK_WAITING, LOCK_HELD, LOCK_DEQUEUING, LOCK_RETURNING_DIRECTORY, LOCK_DONE, LOCK_UNAVAILABLE } lock_phase;
+    enum { LOCK_IDLE, LOCK_MASTER_HELD, LOCK_MASTER_WAITING, LOCK_MASTER_DRAINING, LOCK_REQUESTED, LOCK_WAITING, LOCK_HELD, LOCK_DEQUEUING, LOCK_RETURNING_DIRECTORY, LOCK_DONE, LOCK_UNAVAILABLE } lock_phase;
     uint32_t lock_response_id, lock_directory_csid;
     bool lock_queried[ACTIVE_MAX_PEERS];
     struct mscpd_dlm_process_copy process_copy;
     struct mscpd_dlm_master master;
     uint16_t release_sequence;
+    bool conversion_submitted, initial_lock_deadlocked;
     uint32_t admission_highest;
     uint64_t admission_start_ms, admission_reference_time, search_expiration;
     bool proposal_seen, admission_released;
@@ -897,7 +898,7 @@ static void usage(const char *program)
         "--node-name NAME --cluster-password-file /ABS/PATH "
         "(--duration-ms N | --run-forever) "
         "[--scs-probe | --tmscp-probe | --lookup-process NAME | --cluster-connect | --cluster-status | --cluster-prepare | --cluster-join [--reconnect-seconds N] [--lock-directory-weight N] "
-        "[--cluster-wait-ex NAME [--release-on-input] | --cluster-master-ex NAME --release-on-input [--release-value HEX32]] | "
+        "[--cluster-wait-ex NAME [--release-on-input] | --cluster-convert-ex NAME --release-on-input | --cluster-master-ex NAME --release-on-input [--release-value HEX32]] | "
         "--mscp-read-only (--read-only-image /ABS/PATH | "
         "(--read-only-unit N:/ABS/PATH | "
         "--read-only-block-unit N:/ABS/DEVICE | "
@@ -1385,9 +1386,11 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
                 result->release_value[i] = (uint8_t)(hi * 16 + lo);
             }
             result->has_release_value = true;
-        } else if ((strcmp(argv[index], "--cluster-wait-ex") == 0 || strcmp(argv[index], "--cluster-master-ex") == 0)
+        } else if ((strcmp(argv[index], "--cluster-wait-ex") == 0 || strcmp(argv[index], "--cluster-master-ex") == 0
+                       || strcmp(argv[index], "--cluster-convert-ex") == 0)
             && index + 1 < argc) {
             result->master_ex = strcmp(argv[index], "--cluster-master-ex") == 0;
+            result->convert_ex = strcmp(argv[index], "--cluster-convert-ex") == 0;
             const char *name = argv[++index];
             if (result->lock_name != NULL || !*name || strlen(name) > 31U) {
                 return false;
@@ -1554,7 +1557,7 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
     return profile
         && (!(reconnect_option || weight_option) || result->cluster_probe == CLUSTER_JOIN)
         && (!result->release_on_input || result->lock_name != NULL)
-        && (!result->master_ex || result->release_on_input)
+        && (!(result->master_ex || result->convert_ex) || result->release_on_input)
         && (!result->has_release_value || result->master_ex)
         && (!result->lock_name || result->cluster_probe == CLUSTER_JOIN)
         && (result->cluster_probe == CLUSTER_NONE || result->unix_node)
@@ -4663,7 +4666,8 @@ static bool send_lock_request(struct active_runtime *runtime, uint32_t csid)
         struct mscpd_dlm_root_request request = {
             .rebuild_sequence = join->rebuild_sequence, .directory_sequence = join->directory_sequence,
             .process_id = (uint32_t)getpid(), .task_pid = (uint32_t)getpid(),
-            .process_lock = runtime->process_copy.grant.process_lock, .requested_mode = 5U, .access_mode = 3U,
+            .process_lock = runtime->process_copy.grant.process_lock,
+            .requested_mode = runtime->options.convert_ex ? MSCPD_LOCK_PR : MSCPD_LOCK_EX, .access_mode = 3U,
             .flags = runtime->options.master_ex ? 0x14U : 0x11U, /* SYSTEM plus NOQUEUE or VALBLK */
             .requested_end = UINT32_MAX, .name = probe_lock_name(runtime)
         };
@@ -4678,8 +4682,8 @@ static bool send_lock_request(struct active_runtime *runtime, uint32_t csid)
         runtime->process_copy.master_csid = csid;
         runtime->lock_phase = LOCK_REQUESTED;
         runtime->lock_queried[i] = true;
-        (void)printf("layer=dlm action=request_ex peer=%s process_lock=%08" PRIx32 "\n",
-            peer->remote_node_name, request.process_lock);
+        (void)printf("layer=dlm action=request_%s peer=%s process_lock=%08" PRIx32 "\n",
+            runtime->options.convert_ex ? "pr" : "ex", peer->remote_node_name, request.process_lock);
         return true;
     }
     return finish_without_lock(runtime, "no_connected_master");
@@ -4788,6 +4792,17 @@ static bool drain_master(struct active_runtime *runtime)
             return false;
         }
     }
+    if (runtime->lock_phase == LOCK_MASTER_WAITING && runtime->master.local.state == MSCPD_LOCK_GRANTED) {
+        struct mscpd_dlm_process_copy *copy = &runtime->process_copy;
+        copy->grant.granted_mode = (uint8_t)runtime->master.local.held;
+        copy->grant.requested_mode = copy->grant.granted_mode;
+        copy->grant.granted_start = copy->request.requested_start;
+        copy->grant.granted_end = copy->request.requested_end;
+        copy->state = MSCPD_LOCK_GRANTED;
+        runtime->lock_phase = LOCK_MASTER_HELD;
+        (void)printf("layer=dlm action=granted_local process_lock=%08" PRIx32 " mode=%u\n",
+            copy->grant.process_lock, (unsigned int)copy->grant.granted_mode);
+    }
     if (!mscpd_master_notify(&runtime->master, send_blocking, runtime))
         return false;
     if (runtime->lock_phase == LOCK_MASTER_DRAINING && !runtime->master.copies) {
@@ -4824,6 +4839,7 @@ static bool release_process_lock(struct active_runtime *runtime)
         if (!mscpd_master_release(&runtime->master, runtime->options.has_release_value ? runtime->options.release_value : NULL)) {
             return false;
         }
+        if (runtime->process_copy.owner && !mscpd_dlm_detach_copy(&runtime->process_copy)) return false;
         runtime->lock_phase = LOCK_MASTER_DRAINING;
         return drain_master(runtime);
     }
@@ -4845,6 +4861,56 @@ static bool release_process_lock(struct active_runtime *runtime)
     return true;
 }
 
+/* The qualification client starts with PR and asks for EX on the first input.
+ * Consume that trigger so that retaining PR after a canceled conversion needs
+ * a separate, explicit release. */
+static bool lock_input(struct active_runtime *runtime)
+{
+    if (!runtime->options.convert_ex || runtime->conversion_submitted) return release_process_lock(runtime);
+    if ((runtime->lock_phase != LOCK_HELD && runtime->lock_phase != LOCK_MASTER_HELD)
+        || runtime->process_copy.grant.granted_mode != MSCPD_LOCK_PR) return false;
+    const struct mscpd_join *view = runtime->admission;
+    uint16_t votes, members;
+    if (!member_votes(runtime, true, &votes, &members)) return false;
+    if (votes < view->proposal.quorum || runtime->remaster.phase != RM_IDLE || view->released_step < 12U
+        || (runtime->addition && runtime->addition->staged.phase != MSCPD_JOIN_IDLE)) return true;
+    char trigger;
+    ssize_t count = read(STDIN_FILENO, &trigger, 1U);
+    if (count < 0 && (errno == EINTR || errno == EAGAIN)) return true;
+    if (count != 1) return false;
+    struct mscpd_dlm_process_copy *copy = &runtime->process_copy;
+    if (runtime->lock_phase == LOCK_MASTER_HELD) {
+        enum mscpd_lock_result result = mscpd_dlm_convert(&runtime->master.local, MSCPD_LOCK_EX, false, false);
+        if (result != MSCPD_LOCK_PENDING && result != MSCPD_LOCK_SUCCESS) return false;
+        runtime->conversion_submitted = true;
+        copy->request.flags = MSCPD_DLM_ENQ_CONVERT;
+        copy->request.requested_mode = MSCPD_LOCK_EX;
+        copy->request_sequence = runtime->master.local.request_sequence;
+        copy->state = runtime->master.local.state;
+        runtime->lock_phase = LOCK_MASTER_WAITING;
+        return drain_master(runtime);
+    }
+    struct active_peer *peer = runtime->lock_master;
+    if (!peer || !can_send_to_member(peer)) return false;
+    struct mscpd_dlm_root_request conversion = copy->request;
+    conversion.rebuild_sequence = view->rebuild_sequence;
+    conversion.directory_sequence = view->directory_sequence;
+    conversion.requested_mode = MSCPD_LOCK_EX;
+    conversion.flags = MSCPD_DLM_ENQ_CONVERT;
+    uint8_t bytes[MSCPD_DLM_P27_SIZE];
+    uint32_t id = next_response_id(runtime);
+    if (mscpd_dlm_encode_conversion(mscpd_cm_next(peer->cm_stream.sent), peer->cm_stream.received, id,
+            &conversion, &copy->grant, (struct mscpd_span){0}, (struct mscpd_mut_span){bytes, sizeof(bytes)}) != MSCPD_WIRE_OK
+        || !send_cm_message(peer, bytes)) return false;
+    copy->request = conversion;
+    runtime->lock_response_id = id;
+    runtime->lock_phase = LOCK_REQUESTED;
+    runtime->conversion_submitted = true;
+    (void)printf("layer=dlm action=convert_ex master=%s process_lock=%08" PRIx32 "\n",
+        peer->remote_node_name, copy->grant.process_lock);
+    return true;
+}
+
 static bool send_search(void *context, uint32_t destination, bool redo, const struct mscpd_dlm_search *message)
 {
     struct active_peer *peer = destination_member(context, destination);
@@ -4858,6 +4924,55 @@ static bool send_search(void *context, uint32_t destination, bool redo, const st
     return status == MSCPD_WIRE_OK && send_cm_message(peer, bytes);
 }
 
+static bool process_deadlock_found(struct active_peer *peer, struct mscpd_span input)
+{
+    struct active_runtime *runtime = peer->runtime;
+    struct mscpd_dlm_deadlock_found notice;
+    const struct mscpd_join *view = runtime->admission;
+    if (!member_csid(peer) || mscpd_dlm_decode_deadlock_found(input, &notice) != MSCPD_WIRE_OK
+        || notice.rebuild_sequence != view->rebuild_sequence || notice.directory_sequence != view->directory_sequence
+        || notice.victim_csid != mscpd_directory_local(runtime->directory_store)) return false;
+    struct mscpd_dlm_process_copy *copy = mscpd_dlm_find_copy(&runtime->search_owner, notice.victim_lock);
+    bool redo = notice.origin_csid != 0U;
+    if (copy && !copy->remastering && (copy->state == MSCPD_LOCK_WAITING || copy->state == MSCPD_LOCK_CONVERTING)) {
+        bool converting = copy->state == MSCPD_LOCK_CONVERTING;
+        struct active_peer *master = destination_member(runtime, copy->master_csid);
+        if (!master) return false;
+        uint16_t seq = mscpd_cm_next(master->cm_stream.sent);
+        struct mscpd_dlm_grant held = copy->grant;
+        held.rebuild_sequence = view->rebuild_sequence;
+        held.directory_sequence = view->directory_sequence;
+        uint8_t bytes[MSCPD_DLM_P27_SIZE];
+        struct mscpd_mut_span out = {bytes, sizeof(bytes)};
+        enum mscpd_wire_status status = converting
+            ? mscpd_dlm_encode_cancel_conversion(seq, master->cm_stream.received, &held, out)
+            : mscpd_dlm_encode_dequeue(seq, master->cm_stream.received, &held, out);
+        if (status != MSCPD_WIRE_OK || !send_cm_message(master, bytes)) return false;
+        redo = redo && (notice.origin_csid != copy->master_csid || notice.origin_lock != held.master_lock);
+        (void)printf("layer=dlm action=deadlock process_lock=%08" PRIx32 " master_lock=%08" PRIx32
+            " retained=%u held_mode=%u\n", held.process_lock, held.master_lock, converting ? 1U : 0U,
+            (unsigned int)held.granted_mode);
+        if (converting) {
+            copy->state = MSCPD_LOCK_GRANTED;
+            copy->conversion_canceled = true;
+            copy->request.requested_mode = held.granted_mode;
+            copy->request.requested_start = held.granted_start;
+            copy->request.requested_end = held.granted_end;
+            if (copy == &runtime->process_copy) runtime->lock_phase = LOCK_HELD;
+        } else if (copy == &runtime->process_copy) {
+            runtime->initial_lock_deadlocked = true;
+            copy->state = MSCPD_LOCK_FREE;
+            runtime->release_sequence = seq;
+            runtime->lock_phase = LOCK_DEQUEUING;
+        } else if (!mscpd_dlm_detach_copy(copy)) return false;
+    }
+    if (!redo) return true;
+    struct mscpd_dlm_search retry = {.origin_lock = notice.origin_lock, .origin_csid = notice.origin_csid,
+        .rebuild_sequence = notice.rebuild_sequence, .directory_sequence = notice.directory_sequence,
+        .lifetime = notice.lifetime};
+    return send_search(runtime, notice.origin_csid, true, &retry);
+}
+
 static bool process_lock_message(struct active_peer *peer, struct mscpd_span input,
     const struct mscpd_cluster_header *header)
 {
@@ -4867,6 +4982,7 @@ static bool process_lock_message(struct active_peer *peer, struct mscpd_span inp
     if (!peer->cluster_link.connected) {
         return false;
     }
+    if (header->function == MSCPD_DLM_DEADLOCK_FOUND) return process_deadlock_found(peer, input);
     if (header->function == MSCPD_DLM_SEARCH_DEADLOCK) {
         struct mscpd_dlm_search search;
         if (mscpd_dlm_decode_search(input, &search) != MSCPD_WIRE_OK
@@ -4899,17 +5015,21 @@ static bool process_lock_message(struct active_peer *peer, struct mscpd_span inp
         if (runtime->options.master_ex && input.data[34] == 0xfcU) {
             return finish_without_lock(runtime, "request_not_queued");
         }
-        enum mscpd_wire_status status = mscpd_dlm_decode_lock_reply(input, &reply);
-        if (status == MSCPD_WIRE_UNSUPPORTED) {
+        bool converting = runtime->conversion_submitted;
+        enum mscpd_wire_status status = converting ? mscpd_dlm_decode_conversion_reply(input, &reply)
+                                                   : mscpd_dlm_decode_lock_reply(input, &reply);
+        if (!converting && status == MSCPD_WIRE_UNSUPPORTED) {
             return handle_lock_route(peer, input);
         }
         if (status != MSCPD_WIRE_OK || reply.process_lock != lock->process_lock || reply.rebuild_sequence != join->rebuild_sequence
             || reply.directory_sequence != join->directory_sequence) {
             return false;
         }
+        if (converting && reply.master_lock != lock->master_lock) return false;
         lock->master_lock = reply.master_lock;
         if (reply.result == MSCPD_DLM_REPLY_QUEUED) {
-            runtime->process_copy.state = MSCPD_LOCK_WAITING;
+            runtime->process_copy.request_sequence = reply.request_sequence;
+            runtime->process_copy.state = converting ? MSCPD_LOCK_CONVERTING : MSCPD_LOCK_WAITING;
             runtime->lock_phase = LOCK_WAITING;
             (void)printf("layer=dlm action=queued master=%s master_lock=%08" PRIx32 "\n",
                 peer->remote_node_name, lock->master_lock);
@@ -4918,8 +5038,10 @@ static bool process_lock_message(struct active_peer *peer, struct mscpd_span inp
         lock->rebuild_sequence = reply.rebuild_sequence;
         lock->directory_sequence = reply.directory_sequence;
         lock->lock_status_high = reply.lock_status_high;
-        lock->granted_mode = 5U;
-        lock->granted_end = UINT32_MAX;
+        lock->granted_mode = runtime->process_copy.request.requested_mode;
+        lock->requested_mode = lock->granted_mode;
+        lock->granted_start = runtime->process_copy.request.requested_start;
+        lock->granted_end = runtime->process_copy.request.requested_end;
         lock->value_sequence = reply.value_sequence;
         lock->value_invalid = reply.value_invalid;
         memcpy(lock->value, reply.value, sizeof(lock->value));
@@ -4931,8 +5053,8 @@ static bool process_lock_message(struct active_peer *peer, struct mscpd_span inp
         if (result == MSCPD_DLM_GRANT_INVALID) return false;
         if (result == MSCPD_DLM_GRANT_STALE || grant.process_lock != lock->process_lock) return true;
     }
-    (void)printf("layer=dlm action=granted_ex master=%s value_valid=%u",
-        peer->remote_node_name, lock->value_invalid ? 0U : 1U);
+    (void)printf("layer=dlm action=granted_%s master=%s value_valid=%u",
+        lock->granted_mode == MSCPD_LOCK_PR ? "pr" : "ex", peer->remote_node_name, lock->value_invalid ? 0U : 1U);
     if (!lock->value_invalid) {
         (void)printf(" value=");
         for (size_t i = 0U; i < sizeof(lock->value); ++i) {
@@ -5070,10 +5192,10 @@ static bool resume_remaster_participants(struct active_runtime *runtime)
     }
     /* The restored process copy now arbitrates remote requests. The local
      * application resumes only after every COMPLETE response is received. */
-    runtime->lock_phase = LOCK_MASTER_HELD;
-    /* The master now owns the restored grant and the process copy no longer
-     * has a remote wait dependency. Keep its original ID until completion. */
-    runtime->process_copy.state = MSCPD_LOCK_FREE;
+    struct mscpd_dlm_process_copy *copy = &runtime->process_copy;
+    copy->master_csid = local;
+    copy->grant.master_lock = copy->grant.process_lock;
+    runtime->lock_phase = copy->state == MSCPD_LOCK_GRANTED ? LOCK_MASTER_HELD : LOCK_MASTER_WAITING;
     move->phase = RM_RESUMING;
     mscpd_master_finish_remaster(&runtime->master, move->value_current);
     if (!drain_master(runtime)) return false;
@@ -5110,7 +5232,7 @@ static bool remaster_acknowledged(struct active_peer *peer, struct mscpd_span in
         " process_lock=%08" PRIx32 " value_sequence=%" PRIu32 " participants=%u\n", move->old_master,
         mscpd_directory_local(runtime->directory_store), runtime->process_copy.grant.process_lock,
         runtime->master.root.value_sequence, (unsigned int)move->received);
-    if (!mscpd_dlm_detach_copy(&runtime->process_copy)) return false;
+    runtime->process_copy.remastering = false;
     *move = (struct active_remaster){0};
     return !runtime->release_deferred || release_process_lock(runtime);
 }
@@ -5129,8 +5251,8 @@ static bool remaster_owner(struct active_peer *peer, const struct mscpd_dlm_rema
     switch (message->header.function) {
     case MSCPD_DLM_RM_REQ:
         if (!current) return remaster_answer(peer, message->header.response_id, MSCPD_RM_RETRY);
-        if (runtime->lock_phase != LOCK_HELD || !runtime->lock_master || peer != runtime->lock_master
-            || move->phase != RM_IDLE) return false;
+        if ((runtime->lock_phase != LOCK_HELD && runtime->lock_phase != LOCK_WAITING && runtime->lock_phase != LOCK_REQUESTED)
+            || peer != runtime->lock_master || move->phase != RM_IDLE) return false;
         move->old_master = sender;
         move->phase = RM_ACCEPTED;
         break;
@@ -5143,8 +5265,8 @@ static bool remaster_owner(struct active_peer *peer, const struct mscpd_dlm_rema
         move->phase = RM_FROZEN;
         break;
     case MSCPD_DLM_RM_PREPARE:
-        if (move->phase != RM_FROZEN || sender != move->old_master || !mscpd_master_restore_local(&runtime->master,
-                view->rebuild_sequence, view->directory_sequence, &runtime->process_copy.grant)) return false;
+        if (move->phase != RM_FROZEN || sender != move->old_master || !mscpd_master_restore_process(&runtime->master,
+                view->rebuild_sequence, view->directory_sequence, &runtime->process_copy)) return false;
         move->phase = RM_REBUILDING;
         break;
     case MSCPD_DLM_RM_RBLD_DONE:
@@ -5371,7 +5493,8 @@ static bool directory_message(struct active_peer *peer, struct mscpd_span input,
     struct mscpd_mut_span output = {bytes, sizeof(bytes)};
     uint16_t seq = mscpd_cm_next(peer->cm_stream.sent), ack = peer->cm_stream.received;
     enum mscpd_wire_status status;
-    bool serving = runtime->lock_phase == LOCK_MASTER_HELD || runtime->lock_phase == LOCK_MASTER_DRAINING;
+    bool serving = runtime->lock_phase == LOCK_MASTER_HELD || runtime->lock_phase == LOCK_MASTER_WAITING
+        || runtime->lock_phase == LOCK_MASTER_DRAINING;
     bool matching_key = false;
     /* Process holders resume remote lookup after rebuilding their copy and
      * sending DONE. Only local application activity waits for COMPLETE. */
@@ -5502,7 +5625,7 @@ static void complete_release_ack(struct active_peer *peer, uint16_t previous_ack
     } else if (release_acked && returning_entry) {
         if (!finish_without_lock(runtime, "returned_unmastered_resource")) runtime->failed = true;
     } else if (release_acked) {
-        runtime->lock_phase = LOCK_DONE;
+        runtime->lock_phase = runtime->initial_lock_deadlocked ? LOCK_UNAVAILABLE : LOCK_DONE;
         runtime->admission_released = true;
         (void)printf("layer=dlm action=dequeue_ack master=%s sequence=%u\n", peer->remote_node_name,
             (unsigned int)runtime->release_sequence);
@@ -5531,7 +5654,8 @@ static bool receive_candidate_message(struct active_peer *peer, struct mscpd_spa
         ok = remaster_rebuilt_copy(peer, input);
     } else if (runtime->options.lock_name != NULL && header.facility == MSCPD_CLUSTER_LOCK_MANAGER
         && (header.response || header.function == MSCPD_DLM_GRANTED
-            || (!runtime->options.master_ex && header.function == MSCPD_DLM_SEARCH_DEADLOCK))) {
+            || (!runtime->options.master_ex && (header.function == MSCPD_DLM_SEARCH_DEADLOCK
+                || header.function == MSCPD_DLM_DEADLOCK_FOUND)))) {
         ok = process_lock_message(peer, input, &header);
     } else if (runtime->options.cluster_probe == CLUSTER_JOIN && header.facility == MSCPD_CLUSTER_LOCK_MANAGER) {
         ok = directory_message(peer, input, &header);
@@ -7375,7 +7499,7 @@ int main(int argc, char **argv)
         if (wait_for_release && ready > 0) {
             short events = descriptors[descriptor_count - 1U].revents;
             if ((events & (POLLERR | POLLNVAL)) != 0
-                || ((events & (POLLIN | POLLHUP)) != 0 && (!release_process_lock(&runtime)
+                || ((events & (POLLIN | POLLHUP)) != 0 && (!lock_input(&runtime)
                     || (runtime.admission_released && !disconnect_members(&runtime))))) {
                 runtime.failed = true;
                 break;

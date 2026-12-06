@@ -573,6 +573,19 @@ releases PR the other process must report `SS$_NORMAL` with its original
 LKID held in EX. Both participants query their actual modes with `SYS$GETLKIW`.
 Repeat with the other member starting first and a fresh resource name.
 
+The internal `--cluster-convert-ex NAME --release-on-input` client obtains
+PR at the remote master. The first input requests EX. A second input releases
+the resulting EX or the original PR after a canceled conversion. The OpenVMS
+`--convert` test accepts `CHECK` while holding PR to print its LKID, master
+CSID and conversion count; `RELEASE` explicitly releases that PR.
+
+VAX OpenVMS 7.3 reported one pending conversion before and after voluntarily
+moving the resource to Linux x86-64 or NetBSD amd64. VAX retained its PR and
+LKID. Releasing it allowed the Unix client to acquire EX on the new master.
+With Alpha OpenVMS 8.3 as master, two competing PR-to-EX conversions caused
+the Unix request to be selected as the victim. Unix canceled only its
+conversion and kept PR. Alpha acquired EX after Unix explicitly released PR.
+
 ### Deferred Unix application interface
 
 Exposing cluster locks to external Linux and NetBSD programs is on the

@@ -4,7 +4,7 @@
 #ifndef MSCPD_DLM_MASTER_H
 #define MSCPD_DLM_MASTER_H
 
-#include "mscpd/dlm/resource.h"
+#include "mscpd/dlm/process.h"
 #include "mscpd/wire/dlm.h"
 
 /* A tree of full-range resources under one named root in a committed membership view. The caller
@@ -33,6 +33,10 @@ bool mscpd_master_start(struct mscpd_dlm_master *master, uint16_t rebuild, uint1
  * resource value. The process LKID remains owned by its original caller. */
 bool mscpd_master_restore_local(struct mscpd_dlm_master *master, uint16_t rebuild, uint16_t directory,
     const struct mscpd_dlm_grant *held);
+/* Restore a local process lock, including its place in a conversion or wait
+ * queue. Grant arbitration resumes only after finish_remaster. */
+bool mscpd_master_restore_process(struct mscpd_dlm_master *master, uint16_t rebuild, uint16_t directory,
+    const struct mscpd_dlm_process_copy *copy);
 bool mscpd_dlm_update_remaster_value(struct mscpd_dlm_grant *held, const struct mscpd_dlm_remaster_value *update);
 /* Rebuild a received process copy at the elected master. The caller checks
  * tree identity and both generations before entering this path. */

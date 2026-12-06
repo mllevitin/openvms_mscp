@@ -3474,7 +3474,32 @@ static void test_remaster_participants(void)
     CHECK(mscpd_dlm_encode_remaster_reply(3U, 2U, 81U, 7U, 12U, MSCPD_RM_ACK, out) == MSCPD_WIRE_OK);
     CHECK(!remaster_acknowledged(old, in) && move->pending == 1U);
     CHECK(mscpd_dlm_encode_remaster_reply(4U, 2U, 81U, 7U, 11U, MSCPD_RM_ACK, out) == MSCPD_WIRE_OK);
-    CHECK(remaster_acknowledged(old, in) && move->phase == RM_IDLE && !runtime.search_owner.copies);
+    CHECK(remaster_acknowledged(old, in) && move->phase == RM_IDLE);
+    CHECK(mscpd_dlm_find_copy(&runtime.search_owner, 49U) == &runtime.process_copy
+        && !runtime.process_copy.remastering);
+}
+
+static void test_grant_after_conversion_cancel(void)
+{
+    struct mscpd_dlm_search_owner owner = {0};
+    struct mscpd_dlm_process_copy copy = {0};
+    CHECK(mscpd_dlm_attach_copy(&owner, &copy, 23U));
+    copy.master_csid = 0x30004U;
+    copy.grant.master_lock = 19U;
+    copy.grant.granted_mode = MSCPD_LOCK_PR;
+    copy.grant.value_sequence = UINT32_MAX;
+    copy.state = MSCPD_LOCK_GRANTED;
+    copy.conversion_canceled = true;
+    struct mscpd_dlm_grant grant = {.process_lock = 23U, .master_lock = 19U,
+        .granted_mode = MSCPD_LOCK_EX, .value_sequence = 1U, .value_invalid = true, .value = {0x37U}};
+    CHECK(mscpd_dlm_process_granted(&owner, copy.master_csid, &grant) == MSCPD_DLM_GRANT_STALE);
+    CHECK(copy.grant.value_sequence == 1U && copy.grant.value_invalid && copy.grant.value[0] == 0x37U);
+    CHECK(copy.state == MSCPD_LOCK_GRANTED && copy.grant.granted_mode == MSCPD_LOCK_PR);
+    grant.value_sequence = UINT32_MAX;
+    grant.value[0] = 0xbbU;
+    CHECK(mscpd_dlm_process_granted(&owner, copy.master_csid, &grant) == MSCPD_DLM_GRANT_STALE);
+    CHECK(copy.grant.value_sequence == 1U && copy.grant.value[0] == 0x37U);
+    CHECK(mscpd_dlm_detach_copy(&copy));
 }
 
 static void test_remote_process_lock(void)
@@ -3686,6 +3711,7 @@ int main(void)
     test_multiunit_runtime_initialization();
     test_advertised_identity();
     test_incoming_member_reconnect();
+    test_grant_after_conversion_cancel();
     test_remote_process_lock();
     test_remaster_participants();
     test_cluster_connect(PROBE_ACCEPT);

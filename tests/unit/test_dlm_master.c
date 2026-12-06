@@ -152,6 +152,44 @@ static int test_restore_local(void)
     return 0;
 }
 
+static int test_owner_conversion_rebuild(void)
+{
+    struct tree_test t = {0};
+    struct mscpd_mut_span tx = {t.tx, sizeof(t.tx)};
+    const struct mscpd_span input = {t.tx, sizeof(t.tx)};
+    const uint8_t name[] = "shared";
+    struct mscpd_dlm_process_copy local = {
+        .state = MSCPD_LOCK_CONVERTING, .request_sequence = 43,
+        .grant = {.process_lock = 24, .master_lock = 91, .granted_mode = MSCPD_LOCK_PR, .granted_end = UINT32_MAX},
+        .request = {.process_lock = 24, .flags = MSCPD_DLM_ENQ_CONVERT, .requested_mode = MSCPD_LOCK_EX,
+            .requested_end = UINT32_MAX}
+    };
+    struct mscpd_dlm_rebuild_lock remote = {
+        .request = {.name = {name, sizeof(name)-1U}, .access_mode = 3, .process_lock = 38,
+            .requested_mode = MSCPD_LOCK_EX, .requested_end = UINT32_MAX},
+        .state = MSCPD_REBUILT_CONVERTING, .request_sequence = 41,
+        .granted_mode = MSCPD_LOCK_NL, .granted_end = UINT32_MAX
+    };
+    struct mscpd_dlm_rebuild_reply reply;
+    struct mscpd_dlm_grant grant;
+    uint32_t recipient = 0;
+    CHECK(mscpd_master_restore_process(&t.master, 1, 2, &local));
+    CHECK(mscpd_master_restore_remote(&t.master, 101, &remote, 1, 0, 5, 3, tx));
+    CHECK(mscpd_dlm_decode_rebuilt_grant(input, 5, 38, &reply) == MSCPD_WIRE_OK);
+    CHECK(t.master.root.locks.converting.first != &t.master.local);
+    CHECK(t.master.local.previous == t.master.root.locks.converting.first && t.master.local.held == MSCPD_LOCK_PR);
+    CHECK(t.master.local.state == MSCPD_LOCK_CONVERTING && !mscpd_master_next(&t.master, &recipient, &grant));
+    mscpd_master_finish_remaster(&t.master, false);
+    CHECK(!mscpd_master_next(&t.master, &recipient, &grant) && t.master.local.state == MSCPD_LOCK_CONVERTING);
+    CHECK(tree_release(&t, 101, 38, reply.master_lock));
+    CHECK(!mscpd_master_next(&t.master, &recipient, &grant) && !recipient);
+    CHECK(t.master.local.state == MSCPD_LOCK_GRANTED && t.master.local.held == MSCPD_LOCK_EX);
+    CHECK(!t.master.root.locks.converting.first && !t.master.root.locks.held_count[MSCPD_LOCK_PR]);
+    CHECK(t.master.root.locks.held_count[MSCPD_LOCK_EX] == 1 && mscpd_master_release(&t.master, NULL));
+    mscpd_master_destroy(&t.master);
+    return 0;
+}
+
 static int test_remote_rebuild(void)
 {
     struct mscpd_dlm_master master = {0};
@@ -203,7 +241,7 @@ static int test_remote_rebuild(void)
 
 int main(void)
 {
-    if (test_restore_local() || test_remote_rebuild()) return 1;
+    if (test_restore_local() || test_owner_conversion_rebuild() || test_remote_rebuild()) return 1;
     const uint32_t a = 0x10001, b = 0x10002, local = 0x20003, process = 0xaabbccdd;
     const uint8_t value[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     uint8_t rx[MSCPD_DLM_P27_SIZE + 1] = {0}, tx[MSCPD_DLM_P27_SIZE + 1] = {0};

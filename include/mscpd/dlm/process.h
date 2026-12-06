@@ -19,8 +19,10 @@ struct mscpd_dlm_process_copy {
     struct mscpd_dlm_root_request request;
     struct mscpd_dlm_grant grant;
     uint32_t master_csid;
+    uint16_t request_sequence;
     enum mscpd_lock_state state;
     bool remastering;
+    bool conversion_canceled;
 };
 
 struct mscpd_dlm_search_owner {

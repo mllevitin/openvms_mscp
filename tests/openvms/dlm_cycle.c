@@ -78,7 +78,9 @@ static int convert_cycle(char *name)
     struct lock_status lock = {0};
     unsigned int id, master = 0, mlen = 0, slen = 0, st, result;
     struct { unsigned char requested, granted, queue; } state = {0};
+    unsigned int conversions = 0, clen = 0;
     struct item items[] = {{4, LKI$_MSTCSID, &master, &mlen},
+                           {4, LKI$_CVTCOUNT, &conversions, &clen},
                            {3, LKI$_STATE, &state, &slen}, {0}};
     unsigned short iosb[4] = {0};
     char line[16];
@@ -92,7 +94,17 @@ static int convert_cycle(char *name)
         || slen != 3 || state.granted != LCK$K_PRMODE) return 0;
     printf("HELD %s lkid=%08X master=%08X\n", name, id, master);
     fflush(stdout);
-    if (!fgets(line, sizeof(line), stdin) || strcmp(line, "ARM\n")) return 0;
+    while (fgets(line, sizeof(line), stdin)) {
+        if (!strcmp(line, "ARM\n")) break;
+        if (!strcmp(line, "RELEASE\n")) return normal("release PR", sys$deq(id, 0, 0, 0));
+        if (strcmp(line, "CHECK\n")) return 0;
+        st = sys$getlkiw(0, &id, items, iosb, 0, 0, 0);
+        if (!normal("GETLKIW check", st) || !normal("check IOSB", iosb[0]) || lock.id != id
+            || mlen != 4 || slen != 3 || clen != 4 || state.granted != LCK$K_PRMODE) return 0;
+        printf("CHECK lkid=%08X master=%08X converting=%u mode=PR\n", id, master, conversions);
+        fflush(stdout);
+    }
+    if (feof(stdin) || ferror(stdin)) return 0;
     printf("REQUEST %s\n", name);
     fflush(stdout);
     st = sys$enqw(0, LCK$K_EXMODE, &lock, LCK$M_CONVERT, 0, 0, 0, 0, 0, 0, 0);

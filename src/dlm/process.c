@@ -3,6 +3,8 @@
  */
 #include "mscpd/dlm/process.h"
 
+#include <string.h>
+
 struct mscpd_dlm_process_copy *mscpd_dlm_find_copy(const struct mscpd_dlm_search_owner *owner, uint32_t lock_id)
 {
     if (!owner || !lock_id) return NULL;
@@ -41,6 +43,17 @@ enum mscpd_dlm_grant_result mscpd_dlm_process_granted(struct mscpd_dlm_search_ow
     if (!copy) return MSCPD_DLM_GRANT_STALE;
     if (copy->master_csid != sender || copy->grant.master_lock != grant->master_lock) return MSCPD_DLM_GRANT_INVALID;
     if (copy->state == MSCPD_LOCK_FREE) return MSCPD_DLM_GRANT_STALE;
+    if (copy->state == MSCPD_LOCK_GRANTED && copy->conversion_canceled && !copy->request.blocking_ast) {
+        /* The conversion completion crossed CANCEL. Keep the retained mode
+         * and accept a newer resource value, including sequence wrap. */
+        uint32_t advance = grant->value_sequence - copy->grant.value_sequence;
+        if (advance != 0U && advance <= INT32_MAX) {
+            copy->grant.value_sequence = grant->value_sequence;
+            copy->grant.value_invalid = grant->value_invalid;
+            memcpy(copy->grant.value, grant->value, sizeof(copy->grant.value));
+        }
+        return MSCPD_DLM_GRANT_STALE;
+    }
     if ((copy->state != MSCPD_LOCK_WAITING && copy->state != MSCPD_LOCK_CONVERTING)
         || grant->granted_mode != copy->request.requested_mode || grant->requested_mode != copy->request.requested_mode
         || grant->granted_start != copy->request.requested_start || grant->granted_end != copy->request.requested_end)
