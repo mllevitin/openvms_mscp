@@ -59,7 +59,11 @@ controller:
   # Initial SCS credits per MSCP disk connection (2..128, default 8).
   mscp_credits: 8
 
-  # Enable the read-only HSC console via SET HOST/HSC (default false).
+  # Enable SET HOST/HSC over MSCP$DUP (default false). This grants console
+  # users SHOW commands and REFRESH DUn for an idle Linux optical drive.
+  # Replace n with its MSCP unit number (1..255). Example: REFRESH DU9
+  # Dismount on every host first. Exchange the disc, then issue REFRESH.
+  # No automatic refresh, eject, mount or write. A busy drive rejects it.
   console: false
 
 # List of 1..8 devices. Each service/unit pair must be unique. The packaged

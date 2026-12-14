@@ -33,7 +33,7 @@ default. The file paths in this document are examples.
 | `controller.hardware_version` | No | Exactly 24 hexadecimal digits in [SHOW CLUSTER order](#controller-display-fields), case insensitive. Omission preserves the original twelve space bytes. |
 | `controller.allocation_class` | Yes | Allocation class, 1–255. It contributes to the cluster-wide device name. For example, class 17 and disk unit 1 give `$17$DUA1:`. Check names for collisions before starting the service. |
 | `controller.mscp_credits` | No | Initial SCS credits granted to each `MSCP$DISK` connection. Range 2–128, default 8. Each credit allows one disk command awaiting a reply. The server grants credits when a client connects and returns them as it replies. Clients sharing a disk can contribute to the same group of up to 16 ready writes. A group can also contain a single write. |
-| `controller.console` | No | `true` serves the HSC console that VMS reaches with `SET HOST/HSC`, over the `MSCP$DUP` service. Default `false`. See the operations guide. |
+| `controller.console` | No | `true` serves the HSC console that VMS reaches with `SET HOST/HSC`, over the `MSCP$DUP` service. Default `false`. Enabling it grants console users both `SHOW` and [`REFRESH DUn`](OPERATIONS.md#changing-an-optical-disc) on idle optical units. |
 
 The Ethernet source MAC comes from `network.interface`. An explicit SCS ID
 changes the controller's logical identity, while the NIC retains its MAC. YAML
@@ -113,7 +113,7 @@ field on optical and tape units.
 | --- | --- | --- |
 | `file-image` | MSCP | An existing regular file with positive size aligned to 512 bytes. The daemon presents the file as an opaque disk image. |
 | `block-device` | MSCP | A Linux block device with fixed media, including a disk or an FC LUN exposed by Linux. Use an administrator-selected stable path such as a `/dev/disk/by-id/` alias. The daemon checks device identity and claims the device at open. |
-| `optical-device` | MSCP | A Linux optical block device, for example `/dev/sr0`. The drive may start empty or with its tray open. It must be present and respond to status requests. The backend uses Linux CD-ROM status and media-change interfaces. |
+| `optical-device` | MSCP | A Linux optical block device, for example `/dev/sr0`. The drive may start empty or with its tray open. It must be present and respond to status requests. The backend uses Linux CD-ROM status and media-change interfaces. After insertion or replacement, explicitly run `REFRESH DUn` from the enabled HSC console or restart the daemon. The drive remains read-only. |
 | `tape-device` | TMSCP | A non-rewinding Linux tape character device, for example `/dev/nst0` or a stable `-nst` alias. The drive may start empty if its driver can open it and report the media status. Tape position is shared by the hardware, so only one client owns a tape unit at a time. |
 
 For writable disk images under systemd, install the opt-in drop-in described

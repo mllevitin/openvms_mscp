@@ -281,10 +281,24 @@ cluster services.
   the drive in GET UNIT STATUS. ONLINE reports OFFLINE with the no-volume
   subcode. A missing device or a failing status query still fails startup.
   A capacity of zero on a drive reporting a loaded disc is invalid.
-- A changed optical disc invalidates that unit's media state. Reopen the
-  daemon after dismounting and checking the replacement media. A changed
-  block or tape backend can require a new process. Device nodes are chosen
-  from the configured paths.
+- The optical backend checks the medium before and after reading. A detected
+  change invalidates the result. Existing claims on that disc must be released
+  by AVAILABLE or disconnect before the server can accept a new disc.
+- The [`REFRESH DUn` console command](OPERATIONS.md#changing-an-optical-disc)
+  addresses one configured optical unit. The event loop checks host claims,
+  queued and running requests, worker jobs and outstanding transfer buffers.
+  It takes the unit offline before submitting the check to its own worker.
+  While the worker runs, ONLINE reports no volume. The network loop keeps
+  servicing other drives.
+- The worker retains the exclusive descriptor and lock. A brief second
+  read-only open lets Linux revalidate the device capacity and cached blocks.
+  The worker checks device identity and rejects a further media change during
+  inspection. A successful check publishes the new size and geometry together.
+  A failed check leaves the unit offline. Changing the device itself can
+  require a daemon restart.
+- Each submitted check has an ID. The completion updates the drive even if the
+  operator has disconnected. Only the console session holding that ID gets
+  the reply. A reconnect cannot collect another session's response.
 - The main loop runs periodic transport and transfer checks. When stopping
   it attempts to drain pending work, closes paths, joins device workers,
   then releases their backends. A blocked kernel I/O can outlast the

@@ -176,6 +176,7 @@ struct active_read {
 };
 
 struct active_unit {
+    uint64_t refresh_id;
     struct mscpd_storage *storage;
     struct mscpd_storage_worker *worker;
     struct mscpd_storage_info info;
@@ -324,6 +325,7 @@ struct active_join_coordinator {
 };
 
 struct active_runtime {
+    uint64_t next_refresh_id;
     struct active_join_coordinator coordinator;
     uint8_t ready_members[MSCPD_CLUSTER_VECTOR_BYTES];
     struct active_remaster remaster;
@@ -505,6 +507,7 @@ static void dup_status(void *context, struct mscpd_dup_status *status)
         }
         disk = &status->disks[status->disk_count++];
         disk->unit = runtime->units[index].unit_number;
+        disk->offline = mscpd_mscp_target_unit_offline(runtime->mscp, wire_unit);
         mscpd_dup_media_name(config.media_identifier, disk->type);
         disk->microcode_version = 1U;
         disk->hardware_version = 0U;
@@ -560,6 +563,9 @@ static bool dup_same_connection(
 
 static void dup_reset(struct active_peer *active_peer);
 
+static enum mscpd_dup_refresh_result start_optical_refresh(
+    void *context, uint16_t number, uint64_t *id);
+
 /* A new MSCP$DUP connection starts with an idle server. Each host gets one
  * console; a second connection from the same host is disconnected. */
 static void dup_connected(
@@ -588,6 +594,8 @@ static void dup_connected(
     program.boot_seconds = (uint64_t)active_start_seconds;
     program.status = dup_status;
     program.status_context = runtime;
+    program.refresh = start_optical_refresh;
+    program.refresh_context = active_peer;
     mscpd_dup_server_init(&active_peer->dup.server, &program);
     active_peer->dup.connection = handle;
     active_peer->dup.connected = true;
@@ -3438,6 +3446,100 @@ static void drain_disk_output(struct active_peer *peer)
     }
 }
 
+static enum mscpd_dup_refresh_result start_optical_refresh(
+    void *context, uint16_t number, uint64_t *id)
+{
+    struct active_peer *peer = context;
+    struct active_runtime *runtime = peer->runtime;
+    struct mscpd_storage_worker_info info;
+    struct mscpd_storage_job job = { .operation = MSCPD_STORAGE_JOB_REFRESH_OPTICAL };
+
+    if (runtime->mscp == NULL) {
+        return MSCPD_DUP_REFRESH_NOT_OPTICAL;
+    }
+    uint16_t wire = mscpd_mscp_target_wire_unit(runtime->mscp, number);
+    struct active_unit *unit = active_unit_from_wire(runtime, wire);
+
+    if (unit == NULL || unit->info.type != MSCPD_STORAGE_BACKEND_OPTICAL_DEVICE) {
+        return MSCPD_DUP_REFRESH_NOT_OPTICAL;
+    }
+    if (stop_requested || runtime->failed
+        || mscpd_storage_worker_get_info(unit->worker, &info) != MSCPD_STORAGE_WORKER_OK
+        || !info.accepting) {
+        return MSCPD_DUP_REFRESH_FAILED;
+    }
+    /* A detached request can still own a worker slot or a transfer buffer. */
+    if (unit->refresh_id != 0U || info.outstanding != 0U) {
+        return MSCPD_DUP_REFRESH_BUSY;
+    }
+    for (size_t i = 0U; i < ACTIVE_IO_SLOTS; ++i) {
+        if (runtime->reads[i].used && runtime->reads[i].unit == unit) {
+            return MSCPD_DUP_REFRESH_BUSY;
+        }
+    }
+    /* Block ONLINE before the worker touches the medium. */
+    if (!mscpd_mscp_target_set_removable_media(runtime->mscp, wire, 0U)) {
+        return MSCPD_DUP_REFRESH_BUSY;
+    }
+    job.storage = unit->storage;
+    if (++runtime->next_refresh_id == 0U) {
+        ++runtime->next_refresh_id;
+    }
+    job.local_id = runtime->next_refresh_id;
+    if (mscpd_storage_worker_submit(unit->worker, &job) != MSCPD_STORAGE_WORKER_OK) {
+        (void)fprintf(stderr, "Unit %u optical refresh submission failed, drive offline\n",
+            (unsigned int)number);
+        return MSCPD_DUP_REFRESH_FAILED;
+    }
+    unit->refresh_id = job.local_id;
+    *id = job.local_id;
+    (void)printf("layer=dup peer=%zu unit=%u action=refresh\n", peer->index, (unsigned int)number);
+    return MSCPD_DUP_REFRESH_STARTED;
+}
+
+static void finish_optical_refresh(struct active_runtime *runtime,
+    struct active_unit *unit, const struct mscpd_storage_completion *completion)
+{
+    const struct mscpd_storage_result *result = &completion->result;
+    uint16_t wire = mscpd_mscp_target_wire_unit(runtime->mscp, unit->unit_number);
+    uint64_t id = unit->refresh_id;
+    enum mscpd_dup_refresh_status status = MSCPD_DUP_DISC_ERROR;
+
+    if (id == 0U || completion->job.local_id != id || completion->job.storage != unit->storage) {
+        (void)fprintf(stderr, "Unexpected optical completion for unit %u\n",
+            (unsigned int)unit->unit_number);
+        runtime->failed = true;
+        return;
+    }
+    unit->refresh_id = 0U;
+    if (result->status != MSCPD_STORAGE_OK) {
+        if (result->status == MSCPD_STORAGE_MEDIA_CHANGED) {
+            status = MSCPD_DUP_DISC_CHANGED;
+        }
+        (void)fprintf(stderr, "layer=storage unit=%u action=refresh status=%s errno=%d offline=1\n",
+            (unsigned int)unit->unit_number, mscpd_storage_status_name(result->status),
+            result->saved_errno);
+    } else if (mscpd_storage_info(unit->storage, &unit->info).status != MSCPD_STORAGE_OK
+        || !mscpd_mscp_target_set_removable_media(runtime->mscp, wire, unit->info.block_count)) {
+        (void)fprintf(stderr, "Unit %u rejected new optical capacity, drive offline\n",
+            (unsigned int)unit->unit_number);
+    } else {
+        status = MSCPD_DUP_DISC_CHECKED;
+        (void)printf("layer=storage unit=%u action=refresh status=%s blocks=%" PRIu64 "\n",
+            (unsigned int)unit->unit_number, unit->info.block_count == 0U ? "empty" : "ready",
+            unit->info.block_count);
+    }
+    /* The initiating session can disappear while the drive spins up. */
+    for (size_t i = 0U; i < runtime->peer_count; ++i) {
+        struct active_dup *dup = &runtime->peers[i].dup;
+        if (dup->connected && dup->server.active && dup->server.console.refresh_id == id) {
+            mscpd_dup_console_refresh_done(&dup->server.console, id, status,
+                unit->info.block_count);
+            break;
+        }
+    }
+}
+
 static void process_storage_completions(
     struct active_runtime *runtime,
     struct active_unit *unit
@@ -3457,6 +3559,14 @@ static void process_storage_completions(
         if (status == MSCPD_STORAGE_WORKER_EMPTY
             || status == MSCPD_STORAGE_WORKER_STOPPED) {
             break;
+        }
+        if (status == MSCPD_STORAGE_WORKER_OK
+            && completion.job.operation == MSCPD_STORAGE_JOB_REFRESH_OPTICAL) {
+            finish_optical_refresh(runtime, unit, &completion);
+            if (storage_result_requires_restart(&completion.result)) {
+                restart_required = true;
+            }
+            continue;
         }
         if (status != MSCPD_STORAGE_WORKER_OK || completion.job.local_id == 0U) {
             runtime->failed = true;
@@ -8398,6 +8508,11 @@ static bool runtime_busy(const struct active_runtime *runtime)
             || mscpd_nisca_peer_tx_cached(runtime->peers[index].peer) != 0U
             || ((runtime->options.mscp_enabled || runtime->options.tmscp_enabled)
                 && mscpd_transfer_active(runtime->peers[index].transfer) != 0U)) {
+            return true;
+        }
+    }
+    for (index = 0U; index < runtime->unit_count; ++index) {
+        if (runtime->units[index].refresh_id != 0U) {
             return true;
         }
     }

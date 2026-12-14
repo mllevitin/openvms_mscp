@@ -2218,6 +2218,14 @@ bool mscpd_mscp_target_host_online(
     return false;
 }
 
+bool mscpd_mscp_target_unit_offline(const struct mscpd_mscp_target *target,
+    uint16_t wire_unit)
+{
+    const struct target_unit *unit = target != NULL ? find_unit_const(target, wire_unit) : NULL;
+
+    return unit == NULL || unit->faulted || unit->no_volume;
+}
+
 bool mscpd_mscp_target_unit_config(
     const struct mscpd_mscp_target *target,
     uint16_t wire_unit,

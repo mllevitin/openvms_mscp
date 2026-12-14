@@ -238,6 +238,8 @@ uint16_t mscpd_mscp_target_wire_unit(const struct mscpd_mscp_target *target,
 /* Zero blocks marks the drive empty. Refuse while any host or I/O owns it. */
 bool mscpd_mscp_target_set_removable_media(struct mscpd_mscp_target *target,
     uint16_t wire_unit, uint64_t blocks);
+bool mscpd_mscp_target_unit_offline(const struct mscpd_mscp_target *target,
+    uint16_t wire_unit);
 bool mscpd_mscp_target_unit_config(
     const struct mscpd_mscp_target *target,
     uint16_t wire_unit,

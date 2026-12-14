@@ -203,7 +203,8 @@ start procedure below. An optical backend always remains read-only.
 The Linux optical drive can start with its tray open or empty. In this
 state OpenVMS can list the drive as online while MOUNT reports
 `%MOUNT-F-MEDOFL`. This means the controller is reachable and has no
-volume available. A missing device path still fails preflight.
+volume available. A missing device path still fails preflight. See
+[changing an optical disc](#changing-an-optical-disc) for the insertion procedure.
 
 OpenVMS coordinates Files-11 access within the cluster. Keep the backing
 storage unavailable to other writers. A file image's cooperative lock
@@ -350,7 +351,80 @@ Ctrl/Y gives a new prompt and Ctrl/\ returns to VMS. Fields for hardware
 the controller does not have, such as requestor, port, CI node number and
 HSC memory, show `--`; `SHOW REQUESTORS` lists no requestors.
 
-Not yet done:
+### Changing an optical disc
+
+`REFRESH DUn` is an mscpd extension to the HSC console. It works with
+both `cmdnas-hsc` and `hsc50` on Linux. Enabling `controller.console: true`
+allows any user who can reach that console to request a refresh. With the
+console disabled, accepting a different disc requires a planned service
+restart. No signal or automatic scan accepts a new disc.
+
+Use the MSCP unit number from YAML. For example, optical unit 9 on
+controller HSC001 with allocation class 1 is `$1$DUA9:` at DCL and
+`DU9` in the refresh command. Spell out `REFRESH` and use a decimal
+number from 1 to 255. Leave off the allocation class, the A and the
+trailing colon. The command accepts either case.
+
+1. Dismount the volume on **every** host using the drive. If the tray
+   was empty at startup, skip this step. Wait for I/O to finish.
+2. Exchange the disc at the drive and let it spin up. The console never
+   ejects, loads, mounts, formats or writes a disc.
+3. Connect from DCL, check the unit and request a refresh. Wait for the
+   result before mounting. This example uses a 700-block test disc.
+
+```text
+$ DISMOUNT/NOUNLOAD $1$DUA9:
+$ SET HOST/HSC HSC001
+HSC> SHOW D9
+HSC> REFRESH DU9
+REFRESH-I DU9 ready, 700 blocks
+HSC> SHOW D9
+```
+
+4. Exit with Ctrl/\. Mount the disc as appropriate for its format.
+   For a read-only check of the size, use the following commands.
+
+```text
+$ MOUNT/FOREIGN/NOWRITE/NOASSIST $1$DUA9:
+$ SHOW DEVICE/FULL $1$DUA9:
+$ DISMOUNT/NOUNLOAD $1$DUA9:
+```
+
+| Console response | Meaning and action |
+| --- | --- |
+| `ready, N blocks` | The new disc is available. N counts 512-byte blocks. Mount it from OpenVMS. |
+| `empty` | No disc or tray open. Insert a disc, then run the command again. |
+| `busy` | A host still holds the unit or I/O is pending. Finish the dismount on all hosts and retry. The request is never queued for later. |
+| `refresh already in progress` | This session already has a request pending. Wait for the result. |
+| `media changed during check` | The drive reported another change. The unit stays offline. Wait for the medium to settle, verify the intended disc and retry. |
+| `offline` or `refresh could not start` | Check the controller log, device path and drive status before retrying. Replacing the drive itself can require a restart. |
+| `is not a configured optical drive` | Check the unit number and `backend.type`. Fixed disks and tapes cannot be refreshed this way. |
+
+`SHOW DISKS` and `SHOW D9` report the controller's current state.
+An empty or invalidated unit appears as `Offline`. After a successful
+refresh the drive is `Available` until a host brings it `Online`.
+OpenVMS can still list a reachable drive as online and retain the previous
+block count after ejection. `MOUNT` then reports `%MOUNT-F-MEDOFL`.
+Use the refresh result and check the size again after mounting.
+
+If you replaced a loaded disc and tried to mount the replacement before
+running `REFRESH`, the first read can return a media change and OpenVMS
+can report `%MOUNT-F-DEVOFFLINE`. Verify that no host still has the old
+volume mounted. Run `REFRESH DUn`, wait for `ready`, then mount again.
+The device error count can retain the failed attempt. This recovery does
+not require restarting the controller.
+
+To reproduce the change test, repeat the sequence with a different-sized
+disc and then two ISO 9660 discs of equal size but distinct volume IDs.
+On a foreign-mounted ISO, `DUMP/BLOCKS=(START:64,END:64) $1$DUA9:`
+shows the primary volume descriptor for a standard single-session image
+with the primary descriptor at sector 16. Check the volume ID after each
+swap. As a negative test, run `REFRESH DU9` from a second host while
+the first still has the disc mounted. Expect `busy` and verify that the
+first host still reads its original disc. Keep that disc in the drive
+until all hosts have dismounted it.
+
+### Console limitations
 
 - Each host gets one console session; a second `SET HOST/HSC` from the
   same host is disconnected. A console fault ends that session only.
@@ -360,8 +434,8 @@ Not yet done:
   untested.
 - Exit messages vary. On Alpha 8.4-2L2, Ctrl/\ produced `%HSCPAD-S-END`.
   When the emulator console sent Ctrl/\ followed by a carriage return,
-  Alpha 8.3 reported `DUPWRTERR` and VAX 7.3 reported `DUPRDERR`. Both
-  reported `DEVINACT`, then `%HSCPAD-S-END` and returned to DCL. The
+  Alpha 8.3 and VAX 7.3 sometimes reported `DUPWRTERR` or `DUPRDERR`
+  with `DEVINACT`, then `%HSCPAD-S-END` and returned to DCL. The
   cause of the extra diagnostics is still open.
 - Other KMON and SETSHO commands (`SHOW TAPES`, `SHOW HOSTS`, `SET`,
   `RUN`, `DIRECT`) answer `KMON-F Invalid or Ambiguous Command`. Tape
@@ -378,7 +452,8 @@ Not yet done:
 | Service runs but the controller is absent | Check the selected interface, cluster group and password, the controller's identity, and available peer slots. Raw Ethernet access needs `CAP_NET_RAW`. |
 | Controller is visible but a unit is absent | Check the configured service, unit number, allocation class, and OpenVMS SCS connection. Confirm that the intended unit opened at startup. |
 | A write is rejected | Check the YAML access mode, Linux permissions, the systemd write drop-in when required, and physical write protection. |
-| A drive changes media or disappears | Check device identity and the relevant Linux driver messages. Dismount when possible. Use a new daemon process after confirming the path and intended medium. |
+| An optical disc changes | Dismount on all hosts and follow [the refresh procedure](#changing-an-optical-disc). |
+| A drive disappears or its identity changes | Check the device path and Linux driver messages. Confirm the intended device and medium before restarting the daemon. |
 | A tape command loses its connection | Check the tape owner and current media position. An interrupted motion or write can require restart and position recovery before normal I/O resumes. |
 
 The active daemon logs commands, I/O completions, and operational events.

@@ -176,8 +176,11 @@ So do we.
 ![An OpenVMS SET HOST/HSC session listing two available disk units with SHOW DISKS](docs/screenshots/hsc-console.svg)
 
 Enable `controller.console` to connect from DCL through `MSCP$DUP`.
-The read-only console supports `SHOW SYSTEM`, `SHOW DISKS`,
-`SHOW CONNECTIONS`, `SHOW LINES` and other familiar commands.
+Use `SHOW SYSTEM`, `SHOW DISKS` and `SHOW CONNECTIONS` to inspect the controller.
+Changing a CD? Dismount it on every host, swap discs and type
+[`REFRESH DU9`](docs/OPERATIONS.md#changing-an-optical-disc) at the
+`HSC>` prompt for optical unit 9. The controller reports the new capacity
+without restarting or interrupting other units.
 
 No browser required.
 
