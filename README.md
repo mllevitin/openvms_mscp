@@ -37,9 +37,24 @@ Hardware tests covered both byte orders on Linux with a Raspberry Pi 2 and a
   `SHOW CONNECTIONS`. Console access was tested on OpenVMS Alpha 8.4-2L2.
   [Supported commands and setup](docs/OPERATIONS.md#hsc-console)
 
-Native cluster membership, distributed lock management, and quorum-disk
-watching for BSD and Linux are being developed on the experimental
-[`feature/dlm` branch](https://github.com/mllevitin/openvms_mscp/blob/feature/dlm/docs/CLUSTER_LOCKING.md).
+## Native OpenVMS Cluster participation
+
+The same executable has a separate, experimental cluster member profile for
+**NetBSD/amd64 and Linux x86-64**. It joins an existing OpenVMS Cluster over
+SCS, can coordinate admission, and participates in the native distributed
+lock manager (DLM). A member can hold or master a named lock, manage waiters,
+and recover its lock state when another member leaves. It can contribute
+node votes and watch a quorum disk through a direct storage path.
+
+Four-node tests with VAX/VMS 7.3 and OpenVMS Alpha 8.3 covered quorum loss,
+reconnection, exclusion, rejoining and resource master failure. The built-in
+lock probes exercise one named root per process. A general Unix application
+API remains out of scope for this version.
+
+The packaged YAML service runs the storage controller. To experiment with
+membership, use a separate process with its own cluster identity. Start with
+the [member options](docs/CONFIGURATION.md#native-cluster-member-options)
+and [recovery tests](docs/CLUSTER_LOCKING.md#four-member-recovery-tests).
 
 ## Building and testing
 
@@ -117,6 +132,8 @@ Linux target host. See [Docker's multi-stage build documentation](https://docs.d
 ## Documentation
 
 - [Architecture and request lifecycle](docs/ARCHITECTURE.md)
+- [Performance TODO and zero-copy plan](docs/TODO.md)
+- [Native DLM, quorum disk watching and OpenVMS RMS tests](docs/CLUSTER_LOCKING.md)
 - [Complete YAML and CLI configuration reference](docs/CONFIGURATION.md)
 - [Installation, operation, and troubleshooting](docs/OPERATIONS.md)
 - [Compose builds and x64 runtime](docs/COMPOSE.md)

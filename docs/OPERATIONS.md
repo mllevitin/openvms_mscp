@@ -3,6 +3,30 @@
 
 # Operations guide
 
+## Choosing a role
+
+Use the packaged service to serve disks or tapes. OpenVMS clients coordinate
+their own shared access. The service requires no DLM configuration.
+
+For native participation, start a separate instance with the
+[Unix member options](CONFIGURATION.md#native-cluster-member-options).
+Check its identity and the cluster's vote configuration before joining.
+A cluster admission changes membership even when the new node has zero votes.
+Enable the quorum disk watcher only after verifying the shared device,
+the quorum file location and the intended vote count. The watcher writes
+to the device.
+
+Check `SHOW CLUSTER` from two OpenVMS members. Compare `CLUSTER_VOTES`,
+`CLUSTER_QUORUM` and `CLUSTER_EVOTES` with `F$GETSYI`. For a lock test,
+verify the waiting client's completion status and value block as well.
+After release, the member can wait for a cumulative acknowledgement
+from an idle master. See [orderly exit](CLUSTER_LOCKING.md#cm-acknowledgments-and-orderly-exit).
+
+When quorum is lost the participant defers lock operations that require
+quorum. Other host processes continue to run. Explicit exclusion can
+restart the participant with a fresh incarnation. Verify membership
+again before starting another test.
+
 ## Build and install
 
 Use a C11 toolchain and POSIX threads. Linux builds use Linux UAPI headers.

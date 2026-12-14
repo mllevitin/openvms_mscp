@@ -31,9 +31,11 @@ struct action_log {
     unsigned int counts[MSCPD_SCS_ACTION_CLOSE_CHANNEL + 1U];
     struct mscpd_scs_handle last_handle;
     enum mscpd_scs_service last_service;
+    uint16_t disconnect_reason;
     uint8_t sent[ACTION_MAX][MSCPD_SCS_WIRE_HARD_MAX];
     size_t sent_size[ACTION_MAX];
     size_t sent_count;
+    uint8_t peer_data[16];
     uint8_t application[MSCPD_SCS_MESSAGE_HARD_MAX];
     size_t application_size;
 };
@@ -58,8 +60,12 @@ static void record_scs(void *context, const struct mscpd_scs_action *action)
         < sizeof(log->counts) / sizeof(log->counts[0])) {
         ++log->counts[action->type];
     }
+    if (action->type == MSCPD_SCS_ACTION_CONNECTED && action->bytes.size == sizeof(log->peer_data)) {
+        memcpy(log->peer_data, action->bytes.data, sizeof(log->peer_data));
+    }
     log->last_handle = action->handle;
     log->last_service = action->service;
+    if (action->type == MSCPD_SCS_ACTION_DISCONNECTED) log->disconnect_reason = action->disconnect_reason;
     if (action->type == MSCPD_SCS_ACTION_SEND
         && log->sent_count < ACTION_MAX
         && action->bytes.size <= sizeof(log->sent[0])) {
@@ -380,13 +386,22 @@ static void test_scs_peer_disconnect(void)
         101U, &log);
     CHECK(mscpd_scs_session_connection_info(session, handle, &info));
 
+    const uint8_t payload[] = {1U};
+    size = encode_application(bytes, sizeof(bytes), info.local_connection,
+        info.remote_connection, 0U, payload, sizeof(payload));
+    CHECK(mscpd_scs_session_receive(session, 7U,
+        (struct mscpd_span){bytes, size}, 102U, record_scs, &log) == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_release_application(session, handle, 102U, record_scs, &log)
+        == MSCPD_SCS_SESSION_OK);
+
     sent_before = log.sent_count;
-    size = encode_control(bytes, MSCPD_SCS_DISC_REQ, 0U, 0U, 0U,
+    size = encode_control(bytes, MSCPD_SCS_DISC_REQ, 0U, 0U, 0x800aU,
         info.local_connection, info.remote_connection);
     CHECK(mscpd_scs_session_receive(session, 7U,
         (struct mscpd_span){bytes, size}, 102U, record_scs, &log)
         == MSCPD_SCS_SESSION_OK);
     CHECK(log.sent_count == sent_before + 2U);
+    CHECK(log.disconnect_reason == 0x800aU);
     CHECK(mscpd_scs_decode_control(
         (struct mscpd_span){log.sent[sent_before], log.sent_size[sent_before]},
         &control, &error) == MSCPD_WIRE_OK);
@@ -399,6 +414,13 @@ static void test_scs_peer_disconnect(void)
     CHECK(control.common.destination_connection == info.remote_connection);
     CHECK(mscpd_scs_session_connection_info(session, handle, &info));
     CHECK(info.state == MSCPD_SCS_CONNECTION_DISCONNECT_MATCH);
+    CHECK(info.credit_confirmation_pending == 1U);
+    size = encode_control(bytes, MSCPD_SCS_CR_RSP, 1U, 0U, 0U,
+        info.local_connection, info.remote_connection);
+    CHECK(mscpd_scs_session_receive(session, 7U,
+        (struct mscpd_span){bytes, size}, 103U, record_scs, &log) == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_connection_info(session, handle, &info));
+    CHECK(info.state == MSCPD_SCS_CONNECTION_DISCONNECT_MATCH && !info.credit_confirmation_pending);
     /* The service hears of the close at once, and only once. */
     CHECK(log.counts[MSCPD_SCS_ACTION_DISCONNECTED] == 1U);
 
@@ -441,6 +463,21 @@ static void test_scs_messages_during_disconnect(void)
     CHECK(mscpd_scs_session_connection_info(session, handle, &info));
     CHECK(mscpd_scs_session_disconnect(session, handle, 0U, 102U,
         record_scs, &log) == MSCPD_SCS_SESSION_OK);
+    struct mscpd_scs_control response;
+    struct mscpd_wire_error error;
+    size_t sent = log.sent_count;
+    size = encode_control(bytes, MSCPD_SCS_CR_REQ, 1U, 0U, 0U,
+        info.local_connection, info.remote_connection);
+    CHECK(mscpd_scs_session_receive(session, 7U,
+        (struct mscpd_span){bytes, size}, 103U, record_scs, &log) == MSCPD_SCS_SESSION_OK);
+    CHECK(log.sent_count == sent + 1U);
+    CHECK(mscpd_scs_decode_control((struct mscpd_span){log.sent[sent], log.sent_size[sent]},
+        &response, &error) == MSCPD_WIRE_OK);
+    CHECK(response.common.type == MSCPD_SCS_CR_RSP && response.common.credit == 1U);
+    CHECK(response.common.source_connection == info.local_connection
+        && response.common.destination_connection == info.remote_connection);
+    CHECK(mscpd_scs_session_connection_info(session, handle, &info));
+    CHECK(info.state == MSCPD_SCS_CONNECTION_DISCONNECT_SENT);
     applications = log.counts[MSCPD_SCS_ACTION_APPLICATION];
 
     size = encode_application(bytes, sizeof(bytes), info.local_connection,
@@ -1645,8 +1682,222 @@ static void test_transfer_clock_monotonicity_and_saturation(void)
     mscpd_transfer_engine_destroy(engine);
 }
 
+static void test_scs_outbound_directory(void)
+{
+    const uint8_t id[6] = {1};
+    struct mscpd_scs_session_config client_config = mscpd_scs_target_ro_config(id);
+    struct mscpd_scs_session_config server_config = mscpd_scs_target_ro_config(id);
+    struct mscpd_scs_session *client = NULL, *server = NULL;
+    struct mscpd_scs_open_request open = {0};
+    struct action_log from_client = {0}, from_server = {0};
+    struct mscpd_scs_handle handle;
+    struct mscpd_scs_connection_info info;
+    struct mscpd_scs_directory_message query = {0}, reply;
+    struct mscpd_wire_error error;
+    uint8_t query_bytes[MSCPD_SCS_DIRECTORY_MESSAGE_SIZE];
+
+    client_config.allow_outbound = true;
+    client_config.disk_enabled = false;
+    server_config.initial_local_connection += 42U;
+    memcpy(open.local_process, "CLUSTER CLIENT  ", 16U);
+    memcpy(open.remote_process, server_config.directory.process, 16U);
+    open.credit = 3;
+    CHECK(mscpd_scs_session_create(&client_config, &client) == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_create(&server_config, &server) == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_channel_open(client, 1, 0) == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_channel_open(server, 2, 0) == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_connect(client, 1, &open, 1, record_scs, &from_client, &handle)
+        == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_receive(server, 2,
+        (struct mscpd_span){from_client.sent[0], from_client.sent_size[0]},
+        2, record_scs, &from_server) == MSCPD_SCS_SESSION_OK);
+    CHECK(from_server.sent_count == 2U);
+    for (size_t i = 0; i < 2; ++i) {
+        CHECK(mscpd_scs_session_receive(client, 1,
+            (struct mscpd_span){from_server.sent[i], from_server.sent_size[i]},
+            3, record_scs, &from_client) == MSCPD_SCS_SESSION_OK);
+    }
+    CHECK(from_client.counts[MSCPD_SCS_ACTION_CONNECTED] == 1U);
+    CHECK(mscpd_scs_session_connection_info(client, handle, &info));
+    CHECK(info.remote_connection == server_config.initial_local_connection && info.send_credit == 1U);
+    CHECK(mscpd_scs_session_receive(server, 2,
+        (struct mscpd_span){from_client.sent[1], from_client.sent_size[1]},
+        4, record_scs, &from_server) == MSCPD_SCS_SESSION_OK);
+    memcpy(query.process, server_config.disk.process, sizeof(query.process));
+    CHECK(mscpd_scs_directory_encode(&query,
+        (struct mscpd_mut_span){query_bytes, sizeof(query_bytes)}, &error) == MSCPD_WIRE_OK);
+    CHECK(mscpd_scs_session_send_application(client, handle,
+        (struct mscpd_span){query_bytes, sizeof(query_bytes)}, 5, record_scs, &from_client)
+        == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_receive(server, 2,
+        (struct mscpd_span){from_client.sent[2], from_client.sent_size[2]},
+        6, record_scs, &from_server) == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_receive(client, 1,
+        (struct mscpd_span){from_server.sent[2], from_server.sent_size[2]},
+        7, record_scs, &from_client) == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_directory_decode((struct mscpd_span){from_client.application,
+        from_client.application_size}, &reply, &error) == MSCPD_WIRE_OK);
+    CHECK(reply.status == MSCPD_SCS_DIRECTORY_PRESENT);
+
+    /* A refused second connect must leave the original connection open. */
+    struct mscpd_scs_handle rejected;
+    memcpy(open.remote_process, "MISSING SERVICE ", 16U);
+    CHECK(mscpd_scs_session_connect(client, 1, &open, 8, record_scs, &from_client, &rejected)
+        == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_receive(server, 2,
+        (struct mscpd_span){from_client.sent[3], from_client.sent_size[3]},
+        9, record_scs, &from_server) == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_receive(client, 1,
+        (struct mscpd_span){from_server.sent[3], from_server.sent_size[3]},
+        10, record_scs, &from_client) == MSCPD_SCS_SESSION_OK);
+    CHECK(!mscpd_scs_session_connection_info(client, rejected, &info));
+    CHECK(mscpd_scs_session_connection_info(client, handle, &info));
+    CHECK(info.state == MSCPD_SCS_CONNECTION_OPEN);
+
+    /* The directory's credit confirmation can arrive after local close starts. */
+    CHECK(mscpd_scs_session_release_application(client, handle, 11, record_scs, &from_client)
+        == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_disconnect(client, handle, 0, 12, record_scs, &from_client)
+        == MSCPD_SCS_SESSION_OK);
+    for (size_t i = 4; i < 6; ++i) {
+        CHECK(mscpd_scs_session_receive(server, 2,
+            (struct mscpd_span){from_client.sent[i], from_client.sent_size[i]},
+            13, record_scs, &from_server) == MSCPD_SCS_SESSION_OK);
+    }
+    CHECK(from_server.sent_count == 7U);
+    for (size_t i = 4; i < 7; ++i) {
+        CHECK(mscpd_scs_session_receive(client, 1,
+            (struct mscpd_span){from_server.sent[i], from_server.sent_size[i]},
+            14, record_scs, &from_client) == MSCPD_SCS_SESSION_OK);
+    }
+    CHECK(from_client.sent_count == 7U);
+    CHECK(mscpd_scs_session_receive(server, 2,
+        (struct mscpd_span){from_client.sent[6], from_client.sent_size[6]},
+        15, record_scs, &from_server) == MSCPD_SCS_SESSION_OK);
+    CHECK(!mscpd_scs_session_connection_info(client, handle, &info));
+    CHECK(from_client.counts[MSCPD_SCS_ACTION_CLOSE_CHANNEL] == 0U);
+    CHECK(from_server.counts[MSCPD_SCS_ACTION_CLOSE_CHANNEL] == 0U);
+    mscpd_scs_session_destroy(client);
+    mscpd_scs_session_destroy(server);
+}
+
+struct cluster_negotiation {
+    uint8_t expected[16];
+    uint8_t reply[16];
+    uint16_t refusal;
+    unsigned int calls;
+};
+
+static uint16_t negotiate_test_cluster(void *context, const uint8_t process[16],
+    const uint8_t data[16], uint8_t reply[16])
+{
+    struct cluster_negotiation *negotiation = context;
+    ++negotiation->calls;
+    CHECK(memcmp(process, "VMS$VAXcluster  ", 16U) == 0);
+    CHECK(memcmp(data, negotiation->expected, 16U) == 0);
+    memcpy(reply, negotiation->reply, 16U);
+    return negotiation->refusal;
+}
+
+static void test_cluster_listener(void)
+{
+    struct mscpd_scs_session_config client_config = mscpd_scs_target_ro_config(NULL);
+    struct mscpd_scs_session_config server_config = mscpd_scs_target_ro_config(NULL);
+    struct mscpd_scs_session *client = NULL, *server = NULL;
+    struct cluster_negotiation negotiation = {
+        {1, 27, 1, 3, 2, 0, 1, 0, 1, 0, 1, 8, 0, 0, 6, 0},
+        {0, 30, 1, 25, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 6, 0}, 0, 0
+    };
+    struct mscpd_scs_open_request open = {0};
+    struct mscpd_scs_handle handle;
+    struct mscpd_scs_connection_info info;
+    struct mscpd_scs_control reject;
+    struct mscpd_wire_error error;
+    struct action_log from_client = {0}, from_server = {0};
+
+    server_config.disk_enabled = false;
+    server_config.initial_local_connection += 42U;
+    CHECK(!mscpd_scs_session_config_valid(&server_config));
+    CHECK(!mscpd_scs_session_config_enable_cluster(&server_config, 0, 0, negotiation.reply,
+        negotiate_test_cluster, &negotiation));
+    CHECK(mscpd_scs_session_config_enable_cluster(&server_config, 32, 0, negotiation.reply,
+        negotiate_test_cluster, &negotiation));
+    CHECK(mscpd_scs_session_config_valid(&server_config));
+    CHECK(mscpd_scs_session_create(&server_config, &server) == MSCPD_SCS_SESSION_OK);
+    client_config.allow_outbound = true;
+    CHECK(mscpd_scs_session_create(&client_config, &client) == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_channel_open(client, 1, 0) == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_channel_open(server, 7, 0) == MSCPD_SCS_SESSION_OK);
+    memcpy(open.local_process, server_config.cluster.process, 16U);
+    memcpy(open.remote_process, open.local_process, 16U);
+    memcpy(open.data, negotiation.expected, 16U);
+    open.credit = 10;
+    for (unsigned int attempt = 0; attempt < 2; ++attempt) {
+        negotiation.refusal = attempt == 0U ? UINT16_C(0x8004) : 0U;
+        memset(&from_client, 0, sizeof(from_client));
+        memset(&from_server, 0, sizeof(from_server));
+        CHECK(mscpd_scs_session_connect(client, 1, &open, 10U * attempt + 1U,
+            record_scs, &from_client, &handle) == MSCPD_SCS_SESSION_OK);
+        CHECK(mscpd_scs_session_receive(server, 7,
+            (struct mscpd_span){from_client.sent[0], from_client.sent_size[0]},
+            10U * attempt + 2U, record_scs, &from_server) == MSCPD_SCS_SESSION_OK);
+        CHECK(from_server.sent_count == 2U);
+        if (attempt == 0U) {
+            CHECK(mscpd_scs_decode_control((struct mscpd_span){from_server.sent[1], from_server.sent_size[1]},
+                &reject, &error) == MSCPD_WIRE_OK);
+            CHECK(reject.common.type == MSCPD_SCS_REJ_REQ && reject.status == negotiation.refusal);
+        }
+        for (size_t i = 0; i < from_server.sent_count; ++i) {
+            CHECK(mscpd_scs_session_receive(client, 1,
+                (struct mscpd_span){from_server.sent[i], from_server.sent_size[i]},
+                10U * attempt + 3U, record_scs, &from_client) == MSCPD_SCS_SESSION_OK);
+        }
+        CHECK(from_client.sent_count == 2U);
+        if (!attempt) CHECK(from_client.disconnect_reason == negotiation.refusal);
+        CHECK(mscpd_scs_session_receive(server, 7,
+            (struct mscpd_span){from_client.sent[1], from_client.sent_size[1]},
+            10U * attempt + 4U, record_scs, &from_server) == MSCPD_SCS_SESSION_OK);
+        CHECK(from_server.counts[MSCPD_SCS_ACTION_CONNECTED] == attempt);
+        CHECK(from_client.counts[MSCPD_SCS_ACTION_CONNECTED] == attempt);
+        CHECK(mscpd_scs_session_connection_info(client, handle, &info) == (attempt == 1U));
+        CHECK(from_server.counts[MSCPD_SCS_ACTION_CLOSE_CHANNEL] == 0U);
+        CHECK(from_server.counts[MSCPD_SCS_ACTION_DISCONNECTED] == 0U);
+    }
+    CHECK(negotiation.calls == 2U);
+    CHECK(from_server.last_service == MSCPD_SCS_SERVICE_CLUSTER);
+    CHECK(memcmp(from_server.peer_data, negotiation.expected, 16U) == 0);
+    CHECK(memcmp(from_client.peer_data, negotiation.reply, 16U) == 0);
+    CHECK(info.send_credit == 32U && info.peer_credit_available == 10U);
+    struct action_log directory = {0};
+    struct mscpd_scs_handle dir_handle = open_service(server, &server_config, server_config.directory.process,
+        NULL, 0U, UINT32_C(0x00024001), 3U, 0U, 20U, &directory);
+    struct mscpd_scs_connection_info dir_info;
+    struct mscpd_scs_directory_message query = {0}, answer;
+    struct mscpd_scs_message response;
+    uint8_t query_data[MSCPD_SCS_DIRECTORY_MESSAGE_SIZE], wire[MSCPD_SCS_WIRE_HARD_MAX];
+    CHECK(mscpd_scs_session_connection_info(server, dir_handle, &dir_info));
+    memcpy(query.process, open.remote_process, sizeof(query.process));
+    CHECK(mscpd_scs_directory_encode(&query, (struct mscpd_mut_span){query_data, sizeof(query_data)},
+        &error) == MSCPD_WIRE_OK);
+    size_t wire_size = encode_application(wire, sizeof(wire), dir_info.local_connection,
+        dir_info.remote_connection, 0U, query_data, sizeof(query_data));
+    size_t before = directory.sent_count;
+    CHECK(mscpd_scs_session_receive(server, 7, (struct mscpd_span){wire, wire_size}, 24,
+        record_scs, &directory) == MSCPD_SCS_SESSION_OK);
+    CHECK(directory.sent_count == before + 1U);
+    CHECK(mscpd_scs_decode_message((struct mscpd_span){directory.sent[before], directory.sent_size[before]},
+        &response, &error) == MSCPD_WIRE_OK);
+    CHECK(mscpd_scs_directory_decode(response.body, &answer, &error) == MSCPD_WIRE_OK);
+    CHECK(answer.status == MSCPD_SCS_DIRECTORY_PRESENT);
+    CHECK(memcmp(answer.information, negotiation.reply, sizeof(answer.information)) == 0);
+    mscpd_scs_session_destroy(client);
+    mscpd_scs_session_destroy(server);
+}
+
 int main(void)
 {
+    test_cluster_listener();
+    test_scs_outbound_directory();
     test_control_codecs();
     test_scs_disk_credit_and_stale_connection();
     test_scs_peer_disconnect();
