@@ -548,6 +548,15 @@ static enum mscpd_wire_status encode_root_message(uint8_t function, uint16_t seq
     return MSCPD_WIRE_OK;
 }
 
+enum mscpd_wire_status mscpd_dlm_encode_enter_dir(uint16_t sequence, uint16_t acknowledged,
+    uint32_t response_id, uint16_t rebuild_sequence, uint16_t directory_sequence, uint16_t group,
+    uint8_t access_mode, struct mscpd_span name, struct mscpd_mut_span output)
+{
+    if (!response_id) return MSCPD_WIRE_INVALID;
+    return encode_root_message(MSCPD_DLM_ENTER_DIR, sequence, acknowledged, response_id,
+        rebuild_sequence, directory_sequence, group, access_mode, name, output);
+}
+
 enum mscpd_wire_status mscpd_dlm_encode_remove_dir(uint16_t sequence, uint16_t acknowledged,
     uint16_t rebuild_sequence, uint16_t directory_sequence, uint16_t group, uint8_t access_mode,
     struct mscpd_span name, struct mscpd_mut_span output)

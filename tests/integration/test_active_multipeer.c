@@ -3903,6 +3903,73 @@ static void test_join_coordinator_order(void)
     }
 }
 
+static void test_master_directory_registration(void)
+{
+    struct active_runtime *runtime = calloc(1U, sizeof(*runtime));
+    CHECK(runtime != NULL);
+    if (!runtime) return;
+    struct mscpd_join view = {.phase = MSCPD_JOIN_REBUILD, .released_step = 4U,
+        .transaction = 17U, .directory_sequence = 3U, .rebuild_sequence = 1U,
+        .local = {{1U}, 13U}, .rebuild_type = 3U};
+    view.members[1].csid = 0x10001U;
+    view.members[1].identity = view.local;
+    runtime->admission = &view;
+    runtime->options.cluster_probe = CLUSTER_JOIN;
+    runtime->options.lock_name = "test root";
+    runtime->incumbent_rebuild = true;
+    runtime->lock_phase = LOCK_MASTER_HELD;
+    CHECK(mscpd_master_start(&runtime->master, 1U, 2U));
+    runtime->peer_count = 2U;
+    for (size_t i = 0; i < runtime->peer_count; ++i) {
+        struct active_peer *p = &runtime->peers[i];
+        p->runtime = runtime;
+        p->remote_scs_system_id[0] = (uint8_t)(i + 2U);
+        p->remote_ppd_incarnation = p->cluster_link.open_incarnation = 19U + i;
+        p->reconnect_deadline_ms = 1000U;
+        view.members[i + 2U].csid = 0x10002U + (uint32_t)i;
+        view.members[i + 2U].identity.system_id[0] = p->remote_scs_system_id[0];
+        view.members[i + 2U].identity.incarnation = p->remote_ppd_incarnation;
+    }
+    runtime->directory_weights[1] = 1U;
+    CHECK(rebuild_root_directory(runtime));
+    CHECK(runtime->master.directory == 3U && !runtime->directory_registration_id && !runtime->lock_master);
+    struct active_peer *owner = &runtime->peers[0], *coord = &runtime->peers[1];
+    runtime->admission_coordinator = coord;
+    runtime->directory_weights[1] = 0U;
+    runtime->directory_weights[2] = 1U;
+    /* Queue transport sends so the test can inspect the actual CM messages.
+     * The directory and coordinator may be different participants. */
+    owner->cluster_link.connected = true;
+    CHECK(destination_member(runtime, view.members[2].csid) == owner);
+    owner->cluster_link.connected = false;
+    CHECK(register_master_root(runtime, owner));
+    runtime->lock_directory_csid = view.members[2].csid;
+    runtime->lock_master = owner;
+    uint32_t first = runtime->directory_registration_id;
+    CHECK(first && owner->cm_stream.count == 1U && !coord->cm_stream.count);
+    uint8_t bytes[MSCPD_DLM_P27_SIZE];
+    struct mscpd_mut_span output = {bytes, sizeof(bytes)};
+    struct mscpd_span input = {bytes, sizeof(bytes)};
+    CHECK(mscpd_dlm_encode_enter_dir_reply(1U, 0U, first, 1U, 3U, MSCPD_DIR_RETRY, output) == MSCPD_WIRE_OK);
+    CHECK(!finish_root_registration(coord, input));
+    CHECK(finish_root_registration(owner, input));
+    CHECK(runtime->directory_registration_id != first && !coord->cm_stream.count);
+    CHECK(!finish_root_registration(owner, input));
+    CHECK(mscpd_dlm_encode_enter_dir_reply(2U, 0U, runtime->directory_registration_id,
+        1U, 2U, MSCPD_DIR_DO_LOCAL, output) == MSCPD_WIRE_OK);
+    CHECK(finish_root_registration(owner, input) && owner->cm_stream.count == 3U && !coord->cm_stream.count);
+    CHECK(mscpd_dlm_encode_enter_dir_reply(3U, 0U, runtime->directory_registration_id,
+        1U, 3U, MSCPD_DIR_DO_LOCAL, output) == MSCPD_WIRE_OK);
+    CHECK(finish_root_registration(owner, input) && !runtime->directory_registration_id);
+    CHECK(coord->cm_stream.count == 1U && view.barrier == MSCPD_JOIN_WAIT_READY_REPLY && view.released_step == 4U);
+    CHECK(!finish_root_registration(owner, input) && coord->cm_stream.count == 1U);
+    mscpd_cm_stream_clear(&owner->cm_stream);
+    mscpd_cm_stream_clear(&coord->cm_stream);
+    mscpd_directory_store_destroy(runtime->directory_store);
+    mscpd_master_destroy(&runtime->master);
+    free(runtime);
+}
+
 static void test_candidate_disconnect_keeps_member(void)
 {
     struct active_runtime *runtime = calloc(1U, sizeof(*runtime));
@@ -4076,6 +4143,7 @@ int main(void)
     test_incoming_enter();
     test_incoming_member_reconnect();
     test_candidate_disconnect_keeps_member();
+    test_master_directory_registration();
     test_grant_after_conversion_cancel();
     test_remote_process_lock();
     test_remaster_participants();

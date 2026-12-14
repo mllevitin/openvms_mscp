@@ -390,9 +390,13 @@ quorum.
 
 A directory rebuild advances the directory generation in phase two. At
 step 4, the node installs the new map and accepts root registrations.
-Step 12 releases recovery. Adding a node while Unix masters a root or
-waits for a lock still requires support for re-registering those roots
-when the directory changes.
+An incumbent that masters a root keeps its lock queue. If the new map
+places the directory on another node, the master sends it `ENTER_DIR`.
+Before sending READY for step 5 to the coordinator, the master waits for
+`DO_LOCAL` with the matching request ID and both current generation
+numbers. A retry or a generation change requires a new registration.
+A process waiting at a surviving remote master keeps its original request.
+Step 12 releases recovery.
 
 A merge admits a zero-weight node when an existing member has a positive
 lock directory weight. Existing members keep their directory entries,
@@ -851,9 +855,15 @@ Use `--accept-cluster-peers N` with `--cluster-join` to discover up to
 `N` authenticated peers on the selected interface. A candidate waits until
 its known members cover the membership count advertised by the cluster
 before requesting entry. With `--run-forever` and no lock probe, it
-continues serving the directory after joining. A Unix node with a locally
-mastered root or an outstanding lock request currently declines the
-coordination lock for an additional member.
+continues serving the directory after joining.
+
+In a four-member DIR test, the directory moved from Linux to NetBSD.
+A queued VAX conversion received EX from the original Linux master and
+verified its 16-byte value. An Alpha lookup initiated after the JOIN
+also found that master. Linux subsequently reported an SCS protocol
+error on disconnect. In a separate DIR test a waiting Linux process
+received EX and the original value from its Alpha master, then released
+the lock to VAX. Both Unix participants exited successfully in that run.
 
 The Unix member links each remote process copy to its local owner until dequeue.
 An asynchronous grant addresses a copy by its process LKID and carries the LKID

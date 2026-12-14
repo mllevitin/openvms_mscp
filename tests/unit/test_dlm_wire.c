@@ -323,6 +323,19 @@ static int test_enter_dir(void)
     p[34] = 0U;
     CHECK(mscpd_dlm_decode_enter_dir_reply(input, &reply) == MSCPD_WIRE_UNSUPPORTED);
     CHECK(mscpd_dlm_decode_enter_dir(input, &entry) == MSCPD_WIRE_UNSUPPORTED);
+    const uint8_t name[] = {'a', 0U, 'z'};
+    struct mscpd_span key = {name, sizeof(name)};
+    uint32_t hash;
+    CHECK(mscpd_dlm_root_hash(4U, 2U, key, &hash) == MSCPD_WIRE_OK);
+    CHECK(mscpd_dlm_encode_enter_dir(5U, 2U, 0U, 3U, 263U, 4U, 2U, key, output) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_dlm_encode_enter_dir(5U, 2U, 99U, 3U, 263U, 4U, 2U, key,
+        (struct mscpd_mut_span){p, input.size - 1U}) == MSCPD_WIRE_NO_SPACE);
+    CHECK(mscpd_dlm_encode_enter_dir(5U, 2U, 99U, 3U, 263U, 4U, 2U, key, output) == MSCPD_WIRE_OK);
+    CHECK(mscpd_dlm_decode_enter_dir(input, &entry) == MSCPD_WIRE_OK);
+    CHECK(entry.header.response_id == 99U && entry.header.sequence == 5U && entry.header.acknowledged == 2U);
+    CHECK(entry.rebuild_sequence == 3U && entry.directory_sequence == 263U && entry.hash == hash);
+    CHECK(entry.group == 4U && entry.access_mode == 2U && entry.name.size == sizeof(name)
+        && memcmp(entry.name.data, name, sizeof(name)) == 0);
     return 0;
 }
 

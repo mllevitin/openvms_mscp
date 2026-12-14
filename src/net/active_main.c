@@ -321,7 +321,7 @@ struct active_runtime {
     struct active_peer *admission_coordinator;
     struct active_peer *lock_master;
     enum { LOCK_IDLE, LOCK_MASTER_HELD, LOCK_MASTER_WAITING, LOCK_MASTER_DRAINING, LOCK_REQUESTED, LOCK_WAITING, LOCK_HELD, LOCK_DEQUEUING, LOCK_RETURNING_DIRECTORY, LOCK_DONE, LOCK_UNAVAILABLE } lock_phase;
-    uint32_t lock_response_id, lock_directory_csid;
+    uint32_t lock_response_id, lock_directory_csid, directory_registration_id;
     bool lock_queried[ACTIVE_MAX_PEERS];
     struct mscpd_dlm_process_copy process_copy;
     struct mscpd_dlm_master master;
@@ -4749,7 +4749,9 @@ static bool stage_admission_request(struct active_peer *peer, struct mscpd_span 
             collect_active_disk_paths(runtime, &change->staged);
             status = mscpd_addition_prepare(change, join, sender, input);
             accepted = status == MSCPD_WIRE_OK && (change->staged.proposal.rebuild_type == 1U
-                || runtime->lock_phase == LOCK_IDLE || runtime->lock_phase == LOCK_HELD)
+                || runtime->lock_phase == LOCK_IDLE || runtime->lock_phase == LOCK_HELD
+                || runtime->lock_phase == LOCK_WAITING || runtime->lock_phase == LOCK_MASTER_HELD
+                || runtime->lock_phase == LOCK_MASTER_WAITING)
                 && prepare_directory(runtime, &change->staged, true);
             runtime->addition_prepared = accepted;
             break;
@@ -5318,6 +5320,71 @@ static bool process_lock_message(struct active_peer *peer, struct mscpd_span inp
     return (!runtime->options.master_ex && runtime->options.release_on_input) || release_process_lock(runtime);
 }
 
+static bool send_next_ready(struct active_runtime *runtime)
+{
+    struct mscpd_join *join = runtime->admission;
+    struct active_peer *peer = runtime->admission_coordinator;
+    uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
+    uint32_t id = next_response_id(runtime);
+    return mscpd_join_ready(join, join->transaction, join->released_step + 1U,
+        mscpd_cm_next(peer->cm_stream.sent), peer->cm_stream.received, id,
+        (struct mscpd_mut_span){bytes, sizeof(bytes)}) == MSCPD_WIRE_OK && send_cm_message(peer, bytes);
+}
+
+static bool register_master_root(struct active_runtime *runtime, struct active_peer *directory)
+{
+    const struct mscpd_join *join = runtime->admission;
+    uint8_t bytes[MSCPD_DLM_P27_SIZE];
+    uint32_t id = next_response_id(runtime);
+    if (mscpd_dlm_encode_enter_dir(mscpd_cm_next(directory->cm_stream.sent), directory->cm_stream.received,
+            id, join->rebuild_sequence, join->directory_sequence, 0U, 3U, probe_lock_name(runtime),
+            (struct mscpd_mut_span){bytes, sizeof(bytes)}) != MSCPD_WIRE_OK
+        || !send_cm_message(directory, bytes)) return false;
+    runtime->directory_registration_id = id;
+    return true;
+}
+
+static bool finish_root_registration(struct active_peer *peer, struct mscpd_span input)
+{
+    struct active_runtime *runtime = peer->runtime;
+    const struct mscpd_join *join = runtime->admission;
+    struct mscpd_dlm_enter_dir_reply reply;
+    if (!runtime->directory_registration_id || runtime->lock_master != peer
+        || join->released_step != 4U || join->barrier != MSCPD_JOIN_LOCAL_WORK
+        || member_csid(peer) != runtime->lock_directory_csid
+        || mscpd_dlm_decode_enter_dir_reply(input, &reply) != MSCPD_WIRE_OK
+        || reply.header.response_id != runtime->directory_registration_id) return false;
+    if (reply.result == MSCPD_DIR_RETRY || reply.rebuild_sequence != join->rebuild_sequence
+        || reply.directory_sequence != join->directory_sequence) return register_master_root(runtime, peer);
+    runtime->directory_registration_id = 0U;
+    return send_next_ready(runtime);
+}
+
+/* Child locks follow their parent at the same master. Only the locally
+ * mastered root has a directory entry. Process copies keep their master. */
+static bool rebuild_root_directory(struct active_runtime *runtime)
+{
+    struct mscpd_join *join = runtime->admission;
+    struct mscpd_directory_store *store = mscpd_directory_store_create(join, runtime->directory_weights, 65536U);
+    if (!store) return false;
+    mscpd_directory_store_destroy(runtime->directory_store);
+    runtime->directory_store = store;
+    runtime->search_expiration = 0U;
+    runtime->search_owner.visited_expiration = 0U;
+    if (!runtime->incumbent_rebuild || !runtime->options.lock_name) return true;
+    uint32_t hash;
+    if (mscpd_dlm_root_hash(0U, 3U, probe_lock_name(runtime), &hash) != MSCPD_WIRE_OK) return false;
+    runtime->lock_directory_csid = mscpd_directory_owner(store, hash);
+    if (runtime->lock_phase != LOCK_MASTER_HELD && runtime->lock_phase != LOCK_MASTER_WAITING) return true;
+    runtime->master.directory = join->directory_sequence;
+    if (runtime->lock_directory_csid == mscpd_directory_local(store)) {
+        runtime->lock_master = NULL;
+        return true;
+    }
+    runtime->lock_master = destination_member(runtime, runtime->lock_directory_csid);
+    return runtime->lock_master && register_master_root(runtime, runtime->lock_master);
+}
+
 /* A directory rebuild drops old directory entries and accepts registrations
  * under the new map at barrier four. An incumbent can retain a process copy
  * at a surviving master. A merge leaves an incumbent's directory and
@@ -5366,14 +5433,8 @@ static bool recovery_message(struct active_peer *peer, struct mscpd_span input,
             return true;
         }
         if (!header->response && join->released_step == 4U) {
-            struct mscpd_directory_store *rebuilt = mscpd_directory_store_create(join, runtime->directory_weights, 65536U);
-            if (rebuilt == NULL) {
-                return false;
-            }
-            mscpd_directory_store_destroy(runtime->directory_store);
-            runtime->directory_store = rebuilt;
-            runtime->search_expiration = 0U;
-            runtime->search_owner.visited_expiration = 0U;
+            if (!rebuild_root_directory(runtime)) return false;
+            if (runtime->directory_registration_id) return true;
         }
         if (!header->response) {
             (void)printf("layer=cluster action=recovery_step transaction=%" PRIu32 " step=%" PRIu32 "\n",
@@ -5390,11 +5451,7 @@ static bool recovery_message(struct active_peer *peer, struct mscpd_span input,
         return true;
     }
 
-    uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
-    uint32_t id = next_response_id(runtime);
-    return mscpd_join_ready(join, join->transaction, join->released_step + 1U,
-        mscpd_cm_next(peer->cm_stream.sent), peer->cm_stream.received, id,
-        (struct mscpd_mut_span){bytes, sizeof(bytes)}) == MSCPD_WIRE_OK && send_cm_message(peer, bytes);
+    return send_next_ready(runtime);
 }
 
 /* 100 ns units since 17 November 1858. */
@@ -5939,6 +5996,9 @@ static bool receive_candidate_message(struct active_peer *peer, struct mscpd_spa
     } else if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && header.response
         && runtime->remaster.phase == RM_COPY_REQUESTED && header.response_id == runtime->remaster.copy_response_id) {
         ok = remaster_rebuilt_copy(peer, input);
+    } else if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && header.response
+        && header.function == MSCPD_DLM_ENTER_DIR) {
+        ok = finish_root_registration(peer, input);
     } else if (runtime->options.lock_name != NULL && header.facility == MSCPD_CLUSTER_LOCK_MANAGER
         && (header.response || header.function == MSCPD_DLM_GRANTED
             || (!runtime->options.master_ex && (header.function == MSCPD_DLM_SEARCH_DEADLOCK

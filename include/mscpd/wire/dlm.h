@@ -190,6 +190,10 @@ struct mscpd_dlm_enter_dir {
 /* Root NEWLOCK and RMVDIR carry the same directory key and generation
  * fields as ENTER_DIR. Each decoder applies its own parent and response-ID rules. */
 typedef struct mscpd_dlm_enter_dir mscpd_dlm_directory_record;
+/* Register a mastered root in the new directory generation. */
+enum mscpd_wire_status mscpd_dlm_encode_enter_dir(uint16_t sequence, uint16_t acknowledged,
+    uint32_t response_id, uint16_t rebuild_sequence, uint16_t directory_sequence, uint16_t group,
+    uint8_t access_mode, struct mscpd_span name, struct mscpd_mut_span output);
 /* Relinquish a remote directory entry when its master has no local locks. */
 enum mscpd_wire_status mscpd_dlm_encode_remove_dir(uint16_t sequence, uint16_t acknowledged,
     uint16_t rebuild_sequence, uint16_t directory_sequence, uint16_t group, uint8_t access_mode,
