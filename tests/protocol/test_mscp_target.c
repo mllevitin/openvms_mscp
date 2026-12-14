@@ -221,6 +221,62 @@ static struct mscpd_mscp_message controller_command(struct mscpd_mscp_target *ta
     return end;
 }
 
+static void test_generic_geometry(void)
+{
+    const uint8_t id[6] = {1U};
+    static const uint32_t boundaries[] = {
+        128U * 32U * 65535U, 128U * 64U * 65535U, 128U * 128U * 65535U,
+        128U * 255U * 65535U, 255U * 255U * 65535U
+    };
+    for (unsigned hsc = 0; hsc < 2U; ++hsc) {
+        for (size_t i = 0U; i < sizeof(boundaries) / sizeof(boundaries[0]); ++i) {
+            for (uint32_t n = boundaries[i] - 1U; n <= boundaries[i] + 1U; ++n) {
+                struct mscpd_mscp_target_config config = hsc
+                    ? mscpd_mscp_target_config_hsc50(id, 17U)
+                    : mscpd_mscp_target_config_init(id, 17U);
+                bool added = mscpd_mscp_target_config_add_unit(&config, 1U, n - 1U, false);
+                CHECK(added == (n <= MSCPD_MSCP_GEOMETRY_MAX_BLOCKS));
+                if (!added) {
+                    CHECK(config.unit_count == 0U);
+                    continue;
+                }
+                const struct mscpd_mscp_unit_config *u = &config.units[0];
+                uint32_t per_cylinder = (uint32_t)u->track * u->group * u->cylinder;
+                CHECK(u->maximum_lbn == n - 1U && u->track <= 255U && u->group <= 255U);
+                CHECK(per_cylinder != 0U && (n - 1U) / per_cylinder < 65535U);
+                CHECK(mscpd_mscp_target_config_valid(&config));
+            }
+        }
+    }
+    struct mscpd_mscp_target_config config = mscpd_mscp_target_config_hsc50(id, 17U);
+    struct mscpd_mscp_target *target = NULL;
+    CHECK(mscpd_mscp_target_config_add_unit(&config, 1U, 285156249U, true));
+    CHECK(mscpd_mscp_target_config_add_unit(&config, 2U, 4095U, false));
+    CHECK(mscpd_mscp_target_create(&config, &target) == MSCPD_MSCP_TARGET_OK);
+    attach_test_host(target);
+    struct mscpd_mscp_message end = controller_command(target, 1U, 0U, 4U, 0U);
+    CHECK(end.stcon.controller_flags == 0x8000U);
+    end = controller_command(target, 2U, 1U, 3U, 0U);
+    CHECK(end.unit_characteristics.track == 128U && end.unit_characteristics.group == 64U
+        && end.unit_characteristics.cylinder == 1U);
+    CHECK(end.unit_characteristics.replacement_table_copies == 0U
+        && end.unit_characteristics.replacement_table_size == 0U
+        && end.unit_characteristics.replacement_blocks_per_track == 0U);
+    CHECK(end.unit_characteristics.unit_flags == 0x8000U);
+    CHECK(end.unit_characteristics.media_identifier == UINT32_C(0x25495c00));
+    CHECK(end.unit_characteristics.unit_identifier == UINT64_C(0x0205000000110001));
+    end = controller_command(target, 3U, 1U, 9U, 0U);
+    CHECK(end.unit_characteristics.unit_size == 285156250U);
+    CHECK(end.unit_characteristics.unit_flags == 0x8000U);
+    end = controller_command(target, 4U, 1U, 10U, 0U);
+    CHECK(end.unit_characteristics.unit_flags == 0x8000U);
+    end = controller_command(target, 5U, 2U, 3U, 0U);
+    CHECK(end.unit_characteristics.track == 128U && end.unit_characteristics.group == 32U);
+    CHECK(end.unit_characteristics.unit_flags == 0x9000U);
+    CHECK(end.unit_characteristics.unit_identifier == UINT64_C(0x0205000000110002));
+    mscpd_mscp_target_destroy(target);
+}
+
 static void test_hsc50_addressing(void)
 {
     const uint8_t id[6] = {0x87U, 4U};
@@ -230,7 +286,6 @@ static void test_hsc50_addressing(void)
     struct mscpd_mscp_unit_config unit;
 
     config.maximum_hosts = 2U;
-    CHECK(!mscpd_mscp_target_config_add_unit(&config, 7U, 891071U, false));
     struct mscpd_mscp_unit_config disk = {
         .unit_number = 7U, .track = 51U, .group = 1U, .cylinder = 14U,
         .maximum_lbn = 891071U, .media_identifier = UINT32_C(0x25641051),
@@ -560,7 +615,7 @@ static void test_zero_read_and_capacity(void)
 
     CHECK(mscpd_mscp_target_config_valid(&config));
     config.units[0].maximum_lbn = UINT32_MAX - 1U;
-    CHECK(mscpd_mscp_target_config_valid(&config));
+    CHECK(!mscpd_mscp_target_config_valid(&config));
     config.units[0].maximum_lbn = UINT32_MAX;
     CHECK(!mscpd_mscp_target_config_valid(&config));
     configure(target, &log);
@@ -979,7 +1034,9 @@ static void complete_write_comparison(struct mscpd_mscp_target *target, struct a
     struct mscpd_mscp_request_handle request, const struct mscpd_storage_result *result)
 {
     CHECK(log->count == 1U && log->actions[0].type == MSCPD_MSCP_ACTION_COMPARE_TRANSFER);
-    CHECK(log->actions[0].byte_count == result->bytes_transferred);
+    CHECK(result->status == MSCPD_STORAGE_COMPARE_FAILED
+        ? log->actions[0].byte_count > result->bytes_transferred
+        : log->actions[0].byte_count == result->bytes_transferred);
     log->count = 0U;
     CHECK(mscpd_mscp_target_transfer_complete(target, request, true,
         record_action, log) == MSCPD_MSCP_TARGET_OK);
@@ -1031,6 +1088,40 @@ static void test_compare_write_barrier(void)
     log.count = 0U;
     CHECK(mscpd_mscp_target_pump(target, record_action, &log) == MSCPD_MSCP_TARGET_OK);
     CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_WRITE_TRANSFER);
+    mscpd_mscp_target_destroy(target);
+}
+
+static void test_write_suppress_recovery(void)
+{
+    const struct mscpd_storage_result ok = {MSCPD_STORAGE_OK, 512U, 0};
+    const struct mscpd_storage_result mismatch = {MSCPD_STORAGE_COMPARE_FAILED, 123U, 0};
+    struct action_log log;
+    struct mscpd_mscp_target *target = new_writable(&log);
+    uint8_t bytes[36];
+
+    for (unsigned pass = 0; pass < 2U; ++pass) {
+        command(bytes, 75U + pass, 0x4001U, 0x22U, pass == 0U ? 0x0100U : 0x4100U);
+        set_transfer(bytes, 512U, 3U, 7U, 8U, 1U);
+        log.count = 0U;
+        CHECK(receive_target(target, (struct mscpd_span){bytes, sizeof(bytes)}, record_action, &log)
+            == MSCPD_MSCP_TARGET_OK);
+        CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_WRITE_TRANSFER);
+        struct mscpd_mscp_request_handle handle = log.actions[0].request;
+        CHECK(mscpd_mscp_target_transfer_complete(target, handle, true, record_action, &log)
+            == MSCPD_MSCP_TARGET_OK);
+        log.count = 0U;
+        CHECK(mscpd_mscp_target_storage_complete(target, handle, &ok, record_action, &log)
+            == MSCPD_MSCP_TARGET_OK);
+        if (pass != 0U) {
+            CHECK(log.actions[0].byte_count == 512U);
+            complete_write_comparison(target, &log, handle, &mismatch);
+        }
+        CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_SEND_END);
+        struct mscpd_mscp_message end = decode_end(&log.actions[0]);
+        CHECK(end.header.modifier_status == (pass == 0U ? 0U : 7U));
+        CHECK(end.transfer.byte_count == (pass == 0U ? 512U : 123U));
+        CHECK(mscpd_mscp_target_outstanding(target) == 0U);
+    }
     mscpd_mscp_target_destroy(target);
 }
 
@@ -1247,7 +1338,7 @@ static void test_host_compare_and_read_modifiers(void)
 static void test_error_log_lbn_boundary(void)
 {
     const uint8_t id[6] = {1U};
-    struct mscpd_mscp_target_config config = mscpd_mscp_target_ro_config(id, 1U, UINT32_C(0xfffffffe));
+    struct mscpd_mscp_target_config config = mscpd_mscp_target_ro_config(id, 1U, MSCPD_MSCP_GEOMETRY_MAX_BLOCKS - 1U);
     struct mscpd_mscp_target *target = NULL;
     struct action_log log = {0};
     uint8_t cmd[36];
@@ -1968,6 +2059,7 @@ int main(void)
 {
     test_controller_identity_is_configurable();
     test_discovery_lifecycle();
+    test_generic_geometry();
     test_hsc50_addressing();
     test_read_and_write_protect();
     test_fail_closed_and_abort();
@@ -1988,6 +2080,7 @@ int main(void)
     test_compare_write_barrier();
     test_error_log_lbn_boundary();
     test_host_compare_and_read_modifiers();
+    test_write_suppress_recovery();
     test_compare_write_host_error(false);
     test_compare_write_host_error(true);
     test_compare_read();

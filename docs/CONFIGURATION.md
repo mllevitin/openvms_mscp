@@ -26,7 +26,7 @@ default. The file paths in this document are examples.
 | `network.group` | Yes | NISCA cluster group number, 1–65279. It must match the target cluster. |
 | `network.accept_cluster_peers` | Yes | Size of the dynamic peer pool, 1–8. Reserve room for every expected member identity. A reconnection of a known node reuses its slot. The current process retains slots for departed identities. |
 | `network.scs_system_id` | No | Six hexadecimal octets in wire order, separated by colons. At least one of the first two octets must be nonzero. By default the last two octets of the interface MAC are used as the first two SCS octets and the remaining four are zero. For example, a MAC ending in `34:12` gives `34:12:00:00:00:00`. Use an override when the default would collide, is invalid, or must remain stable across adapter changes. |
-| `controller.profile` | Yes | `cmdnas-hsc` selects the standalone HSC-compatible controller profile. |
+| `controller.profile` | Yes | Use `cmdnas-hsc` for the existing EMULA disk service or `hsc50` for native HSC disk addresses. See [Disk profiles](#disk-profiles). |
 | `controller.node_name` | Yes | PPD controller name, 1–7 uppercase ASCII letters, digits, dollar signs, or underscores. Choose a unique name within the cluster. |
 | `controller.allocation_class` | Yes | Allocation class, 1–255. It contributes to the cluster-wide device name. For example, class 17 and disk unit 1 give `$17$DUA1:`. Check names for collisions before starting the service. |
 | `controller.mscp_credits` | No | Initial SCS credits granted to each `MSCP$DISK` connection. Range 2–128, default 8. Each credit allows one disk command awaiting a reply. The server grants credits when a client connects and returns them as it replies. Clients sharing a disk can contribute to the same group of up to 16 ready writes. A group can also contain a single write. |
@@ -71,6 +71,52 @@ For writable disk images under systemd, install the opt-in drop-in described
 in [enabling writes](OPERATIONS.md#enabling-writes). The same on-wire access
 rules apply when launching the daemon directly.
 
+## Disk profiles
+
+Select the profile once per controller. Keep the node name, system ID
+and allocation class unique. Here is the controller section of a
+configuration for native disk addressing.
+
+```yaml
+controller:
+  profile: hsc50
+  node_name: HSC001
+  allocation_class: 1
+```
+
+| Behavior | `cmdnas-hsc` | `hsc50` |
+| --- | --- | --- |
+| MSCP controller model | EMULA | HSC50 |
+| Disk unit 1 in MSCP packets | Server-local unit 0x4001 | Native unit 1 |
+| Disk media | Generic DU (DUX00) | Generic DU (DUX00) |
+| Tape service | EMULA / MKX00 | EMULA / MKX00 |
+
+The storage role runs outside cluster membership in both profiles.
+A direct HSC path lets OpenVMS consider the disk for local quorum
+watching. Selecting the profile alone gives the host no vote. Configure
+the quorum disk on OpenVMS separately and verify the active path.
+
+Keep existing installations on their current profile until a planned
+outage. Dismount all affected volumes on all clients, stop the controller,
+and inventory existing paths before switching. A profile change alters
+the unit identity visible to OpenVMS. Do not present a volume through
+both profiles or give two writers access to the same backing store.
+
+The disk size comes from the opened backend. No model, geometry or capacity
+setting is needed. For an FC LUN or SCSI disk, use `block-device` and the
+stable path of the Linux block device. A 146,000,000,000-byte device
+provides 285,156,250 logical blocks of 512 bytes. An actual drive sold as
+146 GB may have a different block count. Check the count on each client
+with `SHOW DEVICE/FULL`. Some OpenVMS versions print
+`(type not yet identified)` for generic DU media. Check the host name,
+availability, geometry and error count as well.
+
+The [geometry limits](ARCHITECTURE.md#generic-mscp-disks) apply during
+preflight and at startup. The controller does not create or resize
+partitions, rewrite labels or reserve part of the disk for a replacement
+table. Use an ordinary raw image for `file-image`. Extended RA81 images
+belong to the separate offline tool.
+
 ## Complete examples
 
 - [Read-only systemd profile with two file images](../configs/mscpd-service.yaml.example)
@@ -97,7 +143,7 @@ you need a bounded run, a probe, or static peers.
 
 | Controller CLI setting | Arguments |
 | --- | --- |
-| Interface and identity | `--interface IFACE`, `--group N`, `--node-name NAME`, `--controller-profile cmdnas-hsc`, `--cluster-password-file /PATH`. Use `--scs-system-id ID` for an explicit SCS identity. |
+| Interface and identity | `--interface IFACE`, `--group N`, `--node-name NAME`, `--controller-profile cmdnas-hsc` or `--controller-profile hsc50`, `--cluster-password-file /PATH`. Use `--scs-system-id ID` for an explicit SCS identity. |
 | Peer selection | Use `--accept-cluster-peers N` for dynamic discovery, or supply the full static triplet `--remote-mac`, `--remote-system`, `--remote-scs-system`. For a second peer, supply the corresponding `--remote2-*` triplet. MAC, NISCA system ID, and SCS system ID are distinct fields. |
 | Lifetime | Use `--run-forever` or `--duration-ms N` with 1–3,600,000 ms. Active diagnostics require `--active-confirmed`. |
 | Probes | `--scs-probe` checks SCS. `--tmscp-probe` advertises the tape service for connection diagnostics. Use YAML to attach a tape backend. |

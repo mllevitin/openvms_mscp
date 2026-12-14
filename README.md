@@ -135,6 +135,11 @@ and coordination between nodes.
 | Physical CD-ROM drives, read-only | Yes | — |
 | SCSI and Fibre Channel tape drives | Yes | — |
 
+Choose [native HSC50 or EMULA disk addressing](docs/CONFIGURATION.md#disk-profiles).
+OpenVMS sees the capacity of the backing disk in 512-byte blocks. Geometry
+adjusts per unit, so a large FC LUN and a small image can share a controller.
+The storage device or array handles physical bad blocks.
+
 Each disk has one ordered command queue shared by its clients and an
 independent worker. The controller accepts READ, WRITE and COMPARE HOST DATA
 commands up to 16 MiB, using at most 1 MiB of disk data buffer per command.

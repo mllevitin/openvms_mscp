@@ -8,8 +8,53 @@ over Ethernet. The server host owns the backing storage. OpenVMS owns Files-11
 metadata, mounts, and cluster-wide filesystem coordination. The daemon
 participates as a storage endpoint and runs outside cluster membership.
 
-The [RA81 replacement control table design](RA81_RCT.md) describes the
-proposed HSC50 disk profile and the remaining compatibility tests.
+The [disk profile](CONFIGURATION.md#disk-profiles) controls how OpenVMS
+addresses a unit. File images and physical disks share the same MSCP
+transfer path.
+
+## Generic MSCP disks
+
+OpenVMS learns the media ID and exact user block count from ONLINE.
+GET UNIT STATUS (GTUNT) supplies geometry. The daemon uses DUX00 media
+with both controller models. In HSC50 mode the eight-byte drive identifier
+retains disk class 2 and drive model byte 5 (RA81). Its low 48 bits encode
+the allocation class shifted left by 16 and the unit number. This identifies
+the virtual drive slot. The media, capacity and geometry are independent
+of the historical drive model. Changing the file at a given slot keeps the
+drive identifier. A serial derived from that slot cannot detect a media swap.
+
+The OpenVMS geometry has one byte each for sectors per track and tracks
+per cylinder, and two bytes for cylinder count. For each unit select the
+first row that satisfies `floor(last_lbn / blocks_per_cylinder) < 65535`.
+The group count per cylinder is one.
+
+| Sectors per track | Tracks per group | Blocks per cylinder |
+| ---: | ---: | ---: |
+| 128 | 32 | 4,096 |
+| 128 | 64 | 8,192 |
+| 128 | 128 | 16,384 |
+| 128 | 255 | 32,640 |
+| 255 | 255 | 65,025 |
+
+Only the cylinder count rounds up. The last LBN stays at the end of the
+backend. For 146 GB the second row gives 34,810 cylinders. Requests past
+block 285,156,249 fail even though that last cylinder has unused positions.
+The geometry representation reaches 4,261,413,375 blocks. Larger disks
+fail validation. Client and filesystem limits may be lower.
+
+In HSC50 mode STCON sets CF_REPLC. GTUNT, ONLINE and SET UNIT
+CHARACTERISTICS set UF_REPLC and retain any write protection. The client
+leaves physical defect handling to the storage stack. The drive or array
+owns physical spares and remapping. No replacement sectors or RCT copies
+are exposed to the host. A file image inherits the guarantees of its
+underlying storage. An I/O error still reaches the MSCP error path and
+never triggers a guessed remap. The [offline RA81 tool](RA81_RCT.md)
+operates on a separate container format.
+
+A WRITE with Suppress Error Recovery (SEREC) still waits for storage
+synchronization. If a requested compare fails, the target reports the
+mismatch without repeating the write. This is the path used by an
+OpenVMS logical block write with IO$M_INHRETRY.
 
 ## Storage and membership profiles
 

@@ -16,6 +16,8 @@
 /* Execution slots with generation-tagged handles. Waiting commands have no handle. */
 #define MSCPD_MSCP_TARGET_MAX_COMMANDS 16U
 #define MSCPD_MSCP_TARGET_MAX_UNITS 8U
+/* OpenVMS stores sectors and tracks in bytes, cylinders in a word. */
+#define MSCPD_MSCP_GEOMETRY_MAX_BLOCKS (UINT32_C(255) * 255U * 65535U)
 #define MSCPD_MSCP_TARGET_MAX_UNIT_NUMBER UINT16_C(255)
 #define MSCPD_MSCP_SLUN UINT16_C(0x4000)
 #define MSCPD_MSCP_TARGET_MESSAGE_MAX 52U

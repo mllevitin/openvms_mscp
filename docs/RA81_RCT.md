@@ -3,10 +3,12 @@
 
 # RA81 replacement control table design
 
-**Design for issue #10.** The released controller profile remains
-`cmdnas-hsc`. The experimental disk address tests do not establish that a
-writable RA81 can be mounted. Do not enable the proposed profile until its
-recovery and interoperability tests pass.
+**Offline image format and historical design.** The running HSC50 profile
+uses [generic MSCP disks](ARCHITECTURE.md#generic-mscp-disks) and delegates
+physical block replacement to the underlying storage. This document
+describes the independent RA81 conversion and repair utility. The proposed
+RA81 drive emulation below is deferred. Its disk contract and acceptance
+plan do not apply to the generic profile.
 
 ## Implementation status
 
@@ -174,7 +176,7 @@ service area with its pre-damage contents. This exercises interrupted
 file writes. Power-loss recovery of a live replacement remains a separate
 acceptance test.
 
-## Who owns a replacement
+## Who owns a replacement in the deferred RA81 design
 
 The HSC owns bad block replacement (BBR). All hosts reach the same mapping
 through the same controller. A host that loses its path during a remap must
@@ -270,7 +272,7 @@ offline. Read the original without modifying it, build a new exclusive
 temporary file, verify it, synchronize it, publish without overwriting an
 existing name and synchronize the directory. Never convert during startup.
 Export walks the current mapping. Refuse a lossless raw export while any
-forced errors remain. Existing plain images continue to use `cmdnas-hsc`.
+forced errors remain. Plain images can use either generic disk profile.
 
 All offsets below count 512-byte sectors of the container, starting at zero.
 This layout belongs to mscpd. DEC addresses appear only above.

@@ -45,12 +45,16 @@
 #define MSCP_MD_EXPRS UINT16_C(0x8000)
 #define MSCP_MD_CLSEX UINT16_C(0x2000)
 #define MSCP_MD_COMP UINT16_C(0x4000)
+#define MSCP_CF_REPLC UINT16_C(0x8000)
+#define MSCP_UF_REPLC UINT16_C(0x8000)
 #define MSCP_UF_RMVBL UINT16_C(0x0080)
 #define MSCP_UF_WRTPS UINT16_C(0x1000)
 #define MSCP_MEDIA_GENERIC_DU UINT32_C(0x25495c00)
 #define MSCP_DEVICE_DUA UINT16_C(0x12a1)
 #define MSCP_CONTROLLER_CLASS UINT8_C(1)
 #define MSCP_DISK_CLASS UINT8_C(2)
+/* Keep the HSC virtual drive identity stable across changes of media. */
+#define MSCP_HSC_DRIVE_MODEL UINT8_C(5)
 #define MSCP_MODEL_HSC50 UINT8_C(1)
 #define MSCP_MODEL_EMULA UINT8_C(4)
 #define MSCP_EMULATOR_MIN_HARDWARE_REVISION UINT8_C(5)
@@ -119,6 +123,7 @@ struct target_unit {
     uint16_t wire_unit;
     struct mscpd_mscp_unit_config config;
     struct mscpd_mscp_unit_access *access;
+    bool controller_replacement;
     bool faulted;
 };
 
@@ -196,7 +201,9 @@ static bool valid_disk(const struct mscpd_mscp_target_config *config,
     if (unit->unit_number == 0U
         || unit->unit_number > MSCPD_MSCP_TARGET_MAX_UNIT_NUMBER
         || unit->track == 0U || unit->group == 0U || unit->cylinder == 0U
-        || unit->maximum_lbn == UINT32_MAX || unit->media_identifier == 0U
+        || unit->track > UINT8_MAX || unit->group > UINT8_MAX / unit->cylinder
+        || unit->maximum_lbn / ((uint32_t)unit->track * unit->group * unit->cylinder) >= UINT16_MAX
+        || unit->media_identifier == 0U
         || unit->unit_identifier == 0U) {
         return false;
     }
@@ -265,20 +272,37 @@ bool mscpd_mscp_target_config_add_unit_with_media(
 {
     struct mscpd_mscp_unit_config unit;
 
-    if (config == NULL || is_hsc50(config)) {
+    if (config == NULL || maximum_lbn >= MSCPD_MSCP_GEOMETRY_MAX_BLOCKS) {
         return false;
     }
     memset(&unit, 0, sizeof(unit));
     unit.unit_number = unit_number;
+    /* Keep the original geometry while it fits. ONLINE always reports the
+     * exact block count, even when the final cylinder is incomplete. */
     unit.track = 128U;
     unit.group = 32U;
     unit.cylinder = 1U;
+    while (maximum_lbn / ((uint32_t)unit.track * unit.group) >= UINT16_MAX) {
+        if (unit.group < 128U) {
+            unit.group *= 2U;
+        } else if (unit.group == 128U) {
+            unit.group = UINT8_MAX;
+        } else {
+            unit.track = UINT8_MAX;
+        }
+    }
     unit.maximum_lbn = maximum_lbn;
     unit.media_identifier = MSCP_MEDIA_GENERIC_DU;
-    unit.volume_serial = UINT32_C(0x00001350) + unit_number - 1U;
-    unit.unit_identifier = (uint64_t)config->allocation_class
-        | (uint64_t)unit_number << 32U
-        | (uint64_t)MSCP_DEVICE_DUA << 48U;
+    if (is_hsc50(config)) {
+        unit.volume_serial = ((uint32_t)config->allocation_class << 16U) | unit_number;
+        unit.unit_identifier = (uint64_t)MSCP_DISK_CLASS << 56U
+            | (uint64_t)MSCP_HSC_DRIVE_MODEL << 48U | unit.volume_serial;
+    } else {
+        unit.volume_serial = UINT32_C(0x00001350) + unit_number - 1U;
+        unit.unit_identifier = (uint64_t)config->allocation_class
+            | (uint64_t)unit_number << 32U
+            | (uint64_t)MSCP_DEVICE_DUA << 48U;
+    }
     unit.writable = writable;
     unit.removable = removable;
     return add_disk(config, unit);
@@ -353,6 +377,7 @@ enum mscpd_mscp_target_status mscpd_mscp_target_create(
     target->unit_prefix = is_hsc50(config) ? 0U : MSCPD_MSCP_SLUN;
     for (size_t index = 0U; index < config->unit_count; ++index) {
         target->units[index].config = config->units[index];
+        target->units[index].controller_replacement = is_hsc50(config);
         target->units[index].wire_unit = mscpd_mscp_target_wire_unit(target,
             config->units[index].unit_number);
         if (mscpd_mscp_unit_access_create(config->maximum_hosts,
@@ -766,7 +791,8 @@ static void unit_characteristics(
         (uint16_t)(unit->config.unit_number << 8U);
     end.unit_characteristics.unit_flags =
         (unit->config.writable ? 0U : MSCP_UF_WRTPS)
-        | (unit->config.removable ? MSCP_UF_RMVBL : 0U);
+        | (unit->config.removable ? MSCP_UF_RMVBL : 0U)
+        | (unit->controller_replacement ? MSCP_UF_REPLC : 0U);
     end.unit_characteristics.unit_identifier = unit->config.unit_identifier;
     end.unit_characteristics.media_identifier = unit->config.media_identifier;
     if (include_geometry) {
@@ -1037,9 +1063,12 @@ static bool modifier_supported(uint8_t opcode, uint16_t modifier)
         }
         return (modifier & (uint16_t)~allowed) == 0U;
     }
-    if ((opcode == MSCP_OP_WRITE || opcode == MSCP_OP_ERASE)
-        && (modifier & (uint16_t)~(MSCP_MD_COMP | MSCP_MD_CLSEX)) == 0U) {
-        return true;
+    if (opcode == MSCP_OP_WRITE || opcode == MSCP_OP_ERASE) {
+        uint16_t allowed = MSCP_MD_COMP | MSCP_MD_CLSEX;
+        if (opcode == MSCP_OP_WRITE) {
+            allowed |= MSCP_MD_SEREC;
+        }
+        return (modifier & (uint16_t)~allowed) == 0U;
     }
     if ((opcode == MSCP_OP_ONLIN || opcode == MSCP_OP_STUNT)
         && (modifier & (uint16_t)~(MSCP_MD_CLSEX | MSCP_MD_IGNMF
@@ -1530,6 +1559,10 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
         end.wire_size = 28U;
         end.stcon.version = 0U;
         end.stcon.controller_flags = host_state->log_flags;
+        if (is_hsc50(&target->config)) {
+            /* The underlying storage owns bad blocks. No host RCT exists. */
+            end.stcon.controller_flags |= MSCP_CF_REPLC;
+        }
         if (target->config.maximum_hosts > 1U) {
             end.stcon.controller_flags |= MSCPD_MSCP_CF_MLTHS;
         }

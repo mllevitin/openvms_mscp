@@ -80,6 +80,11 @@ static void test_current_config(void)
     struct mscpd_config config;
     struct mscpd_config_error error;
 
+    char native[sizeof(current_config)];
+    memcpy(native, current_config, sizeof(native));
+    memcpy(strstr(native, "cmdnas-hsc"), "hsc50     ", 10U);
+    CHECK(load(native, &config, &error) == MSCPD_CONFIG_OK);
+    CHECK(strcmp(config.controller_profile, "hsc50") == 0);
     CHECK(load(current_config, &config, &error) == MSCPD_CONFIG_OK);
     CHECK(config.version == 1U);
     CHECK(strcmp(config.interface_name, "enp1s0") == 0);

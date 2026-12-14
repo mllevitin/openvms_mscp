@@ -452,7 +452,7 @@ static bool parse_controller(
         }
         if (strcmp(key, "profile") == 0) {
             if (!set_unique(&fields, CONTROLLER_PROFILE)
-                || !scalar_equals(value, "cmdnas-hsc")
+                || (!scalar_equals(value, "cmdnas-hsc") && !scalar_equals(value, "hsc50"))
                 || !scalar_copy(value, config->controller_profile,
                     sizeof(config->controller_profile))) {
                 goto invalid;

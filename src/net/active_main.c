@@ -125,6 +125,7 @@ struct active_options {
     bool release_on_input, master_ex, convert_ex, has_release_value;
     uint8_t release_value[16];
     bool unix_node;
+    bool hsc50;
     enum cluster_probe_mode cluster_probe;
     char unix_release[8];
     bool tmscp_probe;
@@ -942,7 +943,7 @@ static void usage(const char *program)
         "--read-only-optical-unit N:/ABS/DEVICE | "
         "--writable-block-unit N:/ABS/DEVICE) [...]) "
         "--allocation-class N] "
-        "(--controller-profile cmdnas-hsc | --node-profile unix-x86-64) "
+        "(--controller-profile cmdnas-hsc|hsc50 | --node-profile unix-x86-64) "
         "--active-confirmed "
         "[--validate-config-only | --preflight-config "
         "[--preflight-wait-ms N]]\n",
@@ -1232,6 +1233,7 @@ static bool parse_yaml_options(
     result->allocation_class = result->loaded_config.allocation_class;
     result->run_forever = true;
     result->active_confirmed = true;
+    result->hsc50 = strcmp(result->loaded_config.controller_profile, "hsc50") == 0;
     result->console_enabled = result->loaded_config.console;
     if (result->loaded_config.scs_system_id_explicit) {
         memcpy(result->local_scs_system_id,
@@ -1566,7 +1568,8 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
             result->allocation_class = (uint8_t)value;
         } else if (strcmp(argv[index], "--controller-profile") == 0
             && index + 1 < argc) {
-            if (profile || strcmp(argv[++index], "cmdnas-hsc") != 0) {
+            result->hsc50 = strcmp(argv[++index], "hsc50") == 0;
+            if (profile || (!result->hsc50 && strcmp(argv[index], "cmdnas-hsc") != 0)) {
                 return false;
             }
             profile = true;
@@ -1813,6 +1816,13 @@ static enum active_preflight_status preflight_runtime_backends_once(
                 mscpd_storage_status_name(result.status), result.saved_errno);
             status = ACTIVE_PREFLIGHT_REJECTED;
             valid = false;
+            break;
+        }
+        if (infos[index].block_count > MSCPD_MSCP_GEOMETRY_MAX_BLOCKS) {
+            (void)fprintf(stderr, "Disk '%s': %" PRIu64 " blocks exceed OpenVMS geometry limit %" PRIu32 "\n",
+                config.path, infos[index].block_count, MSCPD_MSCP_GEOMETRY_MAX_BLOCKS);
+            valid = false;
+            status = ACTIVE_PREFLIGHT_REJECTED;
             break;
         }
         for (size_t previous = 0U; previous < index; ++previous) {
@@ -7824,8 +7834,10 @@ static struct mscpd_scs_session_config active_scs_config(
 
 static bool initialise_mscp_runtime(struct active_runtime *runtime)
 {
-    struct mscpd_mscp_target_config target_config =
-        mscpd_mscp_target_config_init(runtime->options.local_scs_system_id,
+    struct mscpd_mscp_target_config target_config = runtime->options.hsc50
+        ? mscpd_mscp_target_config_hsc50(runtime->options.local_scs_system_id,
+            runtime->options.allocation_class)
+        : mscpd_mscp_target_config_init(runtime->options.local_scs_system_id,
             runtime->options.allocation_class);
     int saved_error = 0;
 
@@ -8591,7 +8603,8 @@ int main(int argc, char **argv)
         " profile=%s node=%s group=%u peer_mode=%s peers=%zu"
         " peer_limit=%zu duration_ms=%" PRIu32
         " run_forever=%u\n",
-        start_ms, runtime.options.unix_node ? "unix-x86-64" : "cmdnas-hsc",
+        start_ms, runtime.options.unix_node ? "unix-x86-64"
+            : (runtime.options.hsc50 ? "hsc50" : "cmdnas-hsc"),
         runtime.options.node_name, (unsigned int)runtime.options.group,
         runtime.options.discover_peers ? "cluster" : "static",
         runtime.peer_count, runtime.peer_limit, runtime.options.duration_ms,

@@ -27,7 +27,8 @@ authorization:
 
 # SCS/MSCP controller identity advertised to clients.
 controller:
-  # Controller behavior profile implemented by the current daemon.
+  # cmdnas-hsc uses EMULA disk addressing. Use hsc50 for native HSC units.
+  # Both use generic DU media and detect capacity from the backend.
   profile: "cmdnas-hsc"
 
   # PPD node name: 1..7 uppercase letters, digits, '$', or '_'.
