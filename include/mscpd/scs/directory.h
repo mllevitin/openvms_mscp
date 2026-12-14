@@ -12,7 +12,9 @@
 
 enum mscpd_scs_directory_status {
     MSCPD_SCS_DIRECTORY_ABSENT = 0,
-    MSCPD_SCS_DIRECTORY_PRESENT = 1
+    MSCPD_SCS_DIRECTORY_PRESENT = 1,
+    /* OpenVMS returns the low status word of SS$_NOSUCHOBJ for a missing name. */
+    MSCPD_SCS_DIRECTORY_NO_SUCH_OBJECT = 0x20a4
 };
 
 struct mscpd_scs_directory_message {

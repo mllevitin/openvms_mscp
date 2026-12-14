@@ -8,6 +8,27 @@ over Ethernet. The server host owns the backing storage. OpenVMS owns Files-11
 metadata, mounts, and cluster-wide filesystem coordination. The daemon
 participates as a storage endpoint and runs outside cluster membership.
 
+## Storage and membership profiles
+
+The executable selects one role at startup. The packaged service uses the
+HSC controller profile. The experimental Unix member profile connects to
+`VMS$VAXcluster` over the same NISCA, PPD and SCS layers. Each role has
+its own identity and process lifetime. A member can lose quorum while
+other software on the same host continues running.
+
+| Member component | Responsibility |
+| --- | --- |
+| [Connection Manager](../src/cluster/) | Negotiate SCS connections, stage membership changes, coordinate admission and advance recovery barriers. |
+| [Resource directory](../src/cluster/directory_store.c) | Map a root resource to the member that arbitrates its locks. |
+| [DLM](../src/dlm/) | Track process and master copies, schedule grants and conversions, search for deadlocks and restore surviving locks. |
+| [Quorum disk I/O](../src/cluster/quorum_io.c) | Access the quorum file through a direct disk path outside the network loop. |
+
+A directory node, a resource master and a lock holder can be three
+different members. For example, after a failure the directory can redirect
+a holder to a new master. The holder keeps its process lock ID and records
+the new master lock ID. A pending request stays queued until granted.
+See [master recovery](CLUSTER_LOCKING.md#loss-of-the-resource-master).
+
 ## Layers and responsibilities
 
 | Layer | Implementation | Responsibility |

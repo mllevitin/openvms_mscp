@@ -7,8 +7,8 @@
 and tested against real OpenVMS machines. mlevitin set the project goals,
 operated the hardware, and directed the acceptance tests. Codex helped turn
 protocol observations into an implementation, repeatable tests, and
-documentation. The results below come from live experiments with the
-physical machines.
+documentation. The first storage tests used physical machines. Later cluster recovery
+tests also used emulated systems.
 
 ## A Power Mac G4, for the fun of it
 
@@ -86,3 +86,16 @@ backing devices and storage protocol.
 The current compatibility claims cover the tested VAX and Alpha releases.
 Itanium 2 validation is planned. See [Architecture](ARCHITECTURE.md) for how
 those results shaped the implementation.
+
+## From storage controller to cluster member
+
+The first shared-volume tests relied on OpenVMS to coordinate file and record
+access. To test the distributed lock manager directly, we added a separate
+Unix member profile. Linux and NetBSD could then take turns holding a lock
+or mastering the same resource while an OpenVMS process waited.
+
+A four-member test could distinguish three events that look similar to a
+waiting application. A short outage preserved the lock. Losing an EX owner
+invalidated the value. Losing the master required the survivors to rebuild
+their copies and queues. The [recovery report](CLUSTER_LOCKING.md#four-member-recovery-tests)
+documents those outcomes and the limits of the tests.

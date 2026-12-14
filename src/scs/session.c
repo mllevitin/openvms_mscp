@@ -25,8 +25,10 @@ struct connection {
     uint64_t deadline_ms;
     uint8_t local_process[16];
     uint8_t remote_process[16];
+    uint8_t remote_connect_data[16];
     /* DISCONNECTED was emitted when the host asked to close. */
     bool disconnect_emitted;
+    uint16_t disconnect_reason;
 };
 
 struct mscpd_scs_session {
@@ -43,6 +45,7 @@ struct mscpd_scs_session {
  * the wire as fixed-width fields without the terminating NUL.
  */
 static const char directory_process_name[] = "SCS$DIRECTORY   ";
+static const uint8_t cluster_process_name[16] = "VMS$VAXcluster  ";
 static const char disk_process_name[] = "MSCP$DISK       ";
 static const char tape_process_name[] = "MSCP$TAPE       ";
 static const char dup_process_name[] = "MSCP$DUP        ";
@@ -156,6 +159,24 @@ bool mscpd_scs_session_config_enable_dup(
     return true;
 }
 
+bool mscpd_scs_session_config_enable_cluster(struct mscpd_scs_session_config *config,
+    uint16_t initial_credit, uint16_t minimum_credit, const uint8_t information[16],
+    mscpd_scs_negotiate_fn negotiate, void *context)
+{
+    if (config == NULL || information == NULL || negotiate == NULL || initial_credit == 0U
+        || initial_credit > config->maximum_credit || minimum_credit > config->maximum_credit) {
+        return false;
+    }
+    config->cluster.service = MSCPD_SCS_SERVICE_CLUSTER;
+    memcpy(config->cluster.process, cluster_process_name, sizeof(cluster_process_name));
+    config->cluster.initial_credit = initial_credit;
+    config->cluster.minimum_credit = minimum_credit;
+    memcpy(config->cluster_information, information, sizeof(config->cluster_information));
+    config->negotiate_cluster = negotiate;
+    config->cluster_context = context;
+    return true;
+}
+
 bool mscpd_scs_session_config_disable_disk(
     struct mscpd_scs_session_config *config
 )
@@ -196,7 +217,14 @@ bool mscpd_scs_session_config_valid(const struct mscpd_scs_session_config *confi
         && listener_valid(&config->directory, MSCPD_SCS_SERVICE_DIRECTORY,
             config->maximum_credit)
         && (config->disk_enabled
-            || config->tape_enabled)
+            || config->tape_enabled || config->allow_outbound || config->negotiate_cluster != NULL)
+        && (config->negotiate_cluster == NULL
+            || (listener_valid(&config->cluster, MSCPD_SCS_SERVICE_CLUSTER, config->maximum_credit)
+                && memcmp(config->cluster.process, cluster_process_name, sizeof(cluster_process_name)) == 0
+                && memcmp(config->directory.process, cluster_process_name, sizeof(cluster_process_name)) != 0
+                && (!config->disk_enabled || memcmp(config->disk.process, cluster_process_name, 16U) != 0)
+                && (!config->tape_enabled || memcmp(config->tape.process, cluster_process_name, 16U) != 0)
+                && (!config->dup_enabled || memcmp(config->dup.process, cluster_process_name, 16U) != 0)))
         && (!config->disk_enabled
             || listener_valid(&config->disk, MSCPD_SCS_SERVICE_MSCP_DISK,
                 config->maximum_credit))
@@ -281,6 +309,8 @@ static void emit(
         action.handle.generation = connection->generation;
         action.local_connection = connection->local_connection;
         action.remote_connection = connection->remote_connection;
+        if (type == MSCPD_SCS_ACTION_DISCONNECTED)
+            action.disconnect_reason = connection->disconnect_reason;
     }
     function(context, &action);
 }
@@ -410,6 +440,9 @@ static const struct mscpd_scs_listener_config *find_listener(
     if (session->config.dup_enabled
         && memcmp(process, session->config.dup.process, 16U) == 0) {
         return &session->config.dup;
+    }
+    if (session->config.negotiate_cluster != NULL && memcmp(process, cluster_process_name, 16U) == 0) {
+        return &session->config.cluster;
     }
     return NULL;
 }
@@ -562,6 +595,7 @@ static void send_connect_response(
 static void send_accept_request(
     const struct mscpd_scs_listener_config *listener,
     const struct mscpd_scs_connect *request,
+    const uint8_t response_data[16],
     const struct connection *connection,
     size_t slot,
     mscpd_scs_action_fn action,
@@ -580,7 +614,7 @@ static void send_accept_request(
     accept.status = 0U;
     memcpy(accept.destination_process, request->source_process, 16U);
     memcpy(accept.source_process, listener->process, 16U);
-    memcpy(accept.connection_data, listener->response_connection_data, 16U);
+    memcpy(accept.connection_data, response_data, sizeof(accept.connection_data));
     if (mscpd_scs_encode_connect(&accept,
         (struct mscpd_mut_span){bytes, sizeof(bytes)}, &error) == MSCPD_WIRE_OK) {
         emit(connection, slot, MSCPD_SCS_ACTION_SEND, MSCPD_SCS_SESSION_OK,
@@ -629,7 +663,17 @@ static enum mscpd_scs_session_status receive_connect(
         send_connect_response(&request, MSCPD_SCS_STNORS, action, context);
         return MSCPD_SCS_SESSION_OK;
     }
-    connection->state = MSCPD_SCS_CONNECTION_ACCEPT_SENT;
+    uint8_t response_data[16];
+    uint16_t reject_reason = 0U;
+    memcpy(response_data, listener->response_connection_data, sizeof(response_data));
+    if (listener->service == MSCPD_SCS_SERVICE_CLUSTER) {
+        reject_reason = session->config.negotiate_cluster(session->config.cluster_context,
+            request.source_process, request.connection_data, response_data);
+        memcpy(connection->remote_connect_data, request.connection_data,
+            sizeof(connection->remote_connect_data));
+    }
+    connection->state = reject_reason == 0U ? MSCPD_SCS_CONNECTION_ACCEPT_SENT
+                                            : MSCPD_SCS_CONNECTION_REJECT_SENT;
     connection->service = listener->service;
     connection->remote_connection = request.common.source_connection;
     connection->send_credit = request.common.credit;
@@ -640,7 +684,14 @@ static enum mscpd_scs_session_status receive_connect(
     connection->deadline_ms = deadline_after(now_ms,
         session->config.handshake_timeout_ms);
     send_connect_response(&request, MSCPD_SCS_STNORMAL, action, context);
-    send_accept_request(listener, &request, connection, slot, action, context);
+    if (reject_reason != 0U) {
+        /* No application connection was established on this listener. */
+        connection->disconnect_emitted = true;
+        send_control(connection, slot, MSCPD_SCS_REJ_REQ, 0U, 0U, reject_reason,
+            connection->remote_connection, connection->local_connection, action, context);
+    } else {
+        send_accept_request(listener, &request, response_data, connection, slot, action, context);
+    }
     return MSCPD_SCS_SESSION_OK;
 }
 
@@ -773,6 +824,12 @@ static enum mscpd_scs_session_status handle_directory(
         memcpy(response.information, session->config.tape.process,
             sizeof(response.information));
     }
+    if (session->config.negotiate_cluster != NULL
+        && memcmp(request.process, cluster_process_name, sizeof(request.process)) == 0) {
+        response.status = MSCPD_SCS_DIRECTORY_PRESENT;
+        published_service = MSCPD_SCS_SERVICE_CLUSTER;
+        memcpy(response.information, session->config.cluster_information, sizeof(response.information));
+    }
     if (mscpd_scs_directory_encode(&response,
         (struct mscpd_mut_span){bytes, sizeof(bytes)}, &error) != MSCPD_WIRE_OK) {
         return protocol_failure(session, action, context);
@@ -852,10 +909,21 @@ static enum mscpd_scs_session_status receive_control(
         connection->state = MSCPD_SCS_CONNECTION_OPEN;
         connection->deadline_ms = 0U;
         emit(connection, slot, MSCPD_SCS_ACTION_CONNECTED,
-            MSCPD_SCS_SESSION_OK, (struct mscpd_span){NULL, 0U}, action, context);
+            MSCPD_SCS_SESSION_OK, connection->service == MSCPD_SCS_SERVICE_CLUSTER
+                ? (struct mscpd_span){connection->remote_connect_data, sizeof(connection->remote_connect_data)}
+                : (struct mscpd_span){NULL, 0U}, action, context);
+        return MSCPD_SCS_SESSION_OK;
+    case MSCPD_SCS_REJ_RSP:
+        if (connection->state != MSCPD_SCS_CONNECTION_REJECT_SENT || control.common.credit != 0U) {
+            return protocol_failure(session, action, context);
+        }
+        invalidate_connection(connection, slot, MSCPD_SCS_SESSION_BAD_STATE, action, context);
         return MSCPD_SCS_SESSION_OK;
     case MSCPD_SCS_CR_REQ:
-        if (connection->state != MSCPD_SCS_CONNECTION_OPEN
+        /* The peer may have granted credit before receiving our DISC_REQ.
+         * Confirm it on the same connection while the request is in flight. */
+        if ((connection->state != MSCPD_SCS_CONNECTION_OPEN
+                && connection->state != MSCPD_SCS_CONNECTION_DISCONNECT_SENT)
             || !credit_add_valid(session, connection, control.common.credit)) {
             return protocol_failure(session, action, context);
         }
@@ -865,13 +933,19 @@ static enum mscpd_scs_session_status receive_control(
             connection->local_connection, action, context);
         return MSCPD_SCS_SESSION_OK;
     case MSCPD_SCS_CR_RSP:
-        if (connection->state != MSCPD_SCS_CONNECTION_OPEN
+        /* A confirmation for credits already offered may cross our disconnect
+         * request. It settles the earlier credit grant until the peer closes. */
+        if ((connection->state != MSCPD_SCS_CONNECTION_OPEN
+                && connection->state != MSCPD_SCS_CONNECTION_DISCONNECT_SENT
+                && connection->state != MSCPD_SCS_CONNECTION_DISCONNECT_ACK
+                && connection->state != MSCPD_SCS_CONNECTION_DISCONNECT_MATCH)
             || control.common.credit > connection->credit_confirmation_pending) {
             return protocol_failure(session, action, context);
         }
         connection->credit_confirmation_pending -= control.common.credit;
         return MSCPD_SCS_SESSION_OK;
     case MSCPD_SCS_REJ_REQ:
+        connection->disconnect_reason = control.status;
         send_control(connection, slot, MSCPD_SCS_REJ_RSP, 0U, 0U, 0U,
             connection->remote_connection, connection->local_connection,
             action, context);
@@ -879,6 +953,7 @@ static enum mscpd_scs_session_status receive_control(
             action, context);
         return MSCPD_SCS_SESSION_OK;
     case MSCPD_SCS_DISC_REQ:
+        connection->disconnect_reason = control.status;
         /* SCA 6.3: a connection closes only after both sides have sent
          * DISCONNECT_REQ. This side always agrees at once. */
         send_control(connection, slot, MSCPD_SCS_DISC_RSP, 0U, 0U, 0U,
@@ -920,6 +995,120 @@ static enum mscpd_scs_session_status receive_control(
     }
 }
 
+enum mscpd_scs_session_status mscpd_scs_session_connect(
+    struct mscpd_scs_session *session, uint32_t channel_generation,
+    const struct mscpd_scs_open_request *request, uint64_t now_ms,
+    mscpd_scs_action_fn action, void *context, struct mscpd_scs_handle *handle)
+{
+    struct mscpd_scs_connect wire = {0};
+    struct mscpd_wire_error error;
+    uint8_t bytes[MSCPD_SCS_CONNECT_SIZE];
+    size_t slot;
+    if (session == NULL || request == NULL || action == NULL || handle == NULL
+        || !advance_time(session, now_ms)
+        || request->credit > session->config.maximum_credit
+        || request->minimum_credit > session->config.maximum_credit
+        || all_zero(request->local_process, sizeof(request->local_process))
+        || all_zero(request->remote_process, sizeof(request->remote_process))) {
+        return MSCPD_SCS_SESSION_INVALID;
+    }
+    if (!session->config.allow_outbound || !session->channel_open
+        || channel_generation != session->channel_generation) {
+        return MSCPD_SCS_SESSION_BAD_STATE;
+    }
+    struct connection *c = allocate_connection(session, &slot);
+    if (c == NULL) {
+        return MSCPD_SCS_SESSION_CAPACITY;
+    }
+    c->service = MSCPD_SCS_SERVICE_OUTBOUND;
+    c->state = MSCPD_SCS_CONNECTION_CONNECT_SENT;
+    c->deadline_ms = deadline_after(now_ms, session->config.handshake_timeout_ms);
+    c->peer_credit_available = request->credit;
+    c->minimum_credit = request->minimum_credit;
+    memcpy(c->remote_process, request->remote_process, sizeof(c->remote_process));
+    memcpy(c->local_process, request->local_process, sizeof(c->local_process));
+    common_message(&wire.common, MSCPD_SCS_CON_REQ, 66U, request->credit, 0U, c->local_connection);
+    wire.status = MSCPD_SCS_STNORMAL;
+    wire.minimum_credit = request->minimum_credit;
+    memcpy(wire.destination_process, c->remote_process, sizeof(wire.destination_process));
+    memcpy(wire.source_process, c->local_process, sizeof(wire.source_process));
+    memcpy(wire.connection_data, request->data, sizeof(wire.connection_data));
+    if (mscpd_scs_encode_connect(&wire, (struct mscpd_mut_span){bytes, sizeof(bytes)}, &error)
+        != MSCPD_WIRE_OK) {
+        c->used = false;
+        return MSCPD_SCS_SESSION_INVALID;
+    }
+    handle->slot = (uint32_t)slot;
+    handle->generation = c->generation;
+    emit(c, slot, MSCPD_SCS_ACTION_SEND, MSCPD_SCS_SESSION_OK,
+        (struct mscpd_span){bytes, sizeof(bytes)}, action, context);
+    return MSCPD_SCS_SESSION_OK;
+}
+
+/* Before ACCEPT the peer has no bound connection ID. Only a pending outbound
+ * request addressed to our local ID can acquire the peer's ID. */
+static enum mscpd_scs_session_status receive_outbound_handshake(
+    struct mscpd_scs_session *session, const struct mscpd_scs_message *message,
+    struct mscpd_span input, mscpd_scs_action_fn action, void *context)
+{
+    size_t slot;
+    struct connection *c = find_connection(session, message->destination_connection, 0U, &slot);
+    struct mscpd_wire_error error;
+    struct mscpd_scs_control control;
+    if (c == NULL || c->service != MSCPD_SCS_SERVICE_OUTBOUND) {
+        return protocol_failure(session, action, context);
+    }
+    if (message->type == MSCPD_SCS_CON_RSP) {
+        if (c->state != MSCPD_SCS_CONNECTION_CONNECT_SENT || message->source_connection != 0U
+            || message->credit != 0U
+            || mscpd_scs_decode_control(input, &control, &error) != MSCPD_WIRE_OK) {
+            return protocol_failure(session, action, context);
+        }
+        if (control.status != MSCPD_SCS_STNORMAL) {
+            invalidate_connection(c, slot, MSCPD_SCS_SESSION_BAD_STATE, action, context);
+            return MSCPD_SCS_SESSION_OK;
+        }
+        c->state = MSCPD_SCS_CONNECTION_CONNECT_ACK;
+        return MSCPD_SCS_SESSION_OK;
+    }
+    if (c->state != MSCPD_SCS_CONNECTION_CONNECT_ACK || message->source_connection == 0U) {
+        return protocol_failure(session, action, context);
+    }
+    if (message->type == MSCPD_SCS_REJ_REQ) {
+        if (mscpd_scs_decode_control(input, &control, &error) != MSCPD_WIRE_OK) {
+            return protocol_failure(session, action, context);
+        }
+        c->disconnect_reason = control.status;
+        send_control(c, slot, MSCPD_SCS_REJ_RSP, 0U, 0U, 0U,
+            message->source_connection, c->local_connection, action, context);
+        invalidate_connection(c, slot, MSCPD_SCS_SESSION_BAD_STATE, action, context);
+        return MSCPD_SCS_SESSION_OK;
+    }
+    struct mscpd_scs_connect accept;
+    if (mscpd_scs_decode_connect(input, &accept, &error) != MSCPD_WIRE_OK
+        || accept.status != 0U
+        || memcmp(accept.destination_process, c->local_process, sizeof(c->local_process)) != 0
+        || memcmp(accept.source_process, c->remote_process, sizeof(c->remote_process)) != 0) {
+        return protocol_failure(session, action, context);
+    }
+    c->remote_connection = message->source_connection;
+    if (message->credit < c->minimum_credit || message->credit > session->config.maximum_credit
+        || accept.minimum_credit > c->peer_credit_available) {
+        send_control(c, slot, MSCPD_SCS_ACCP_RSP, 0U, accept.minimum_credit,
+            MSCPD_SCS_STINSFCR, c->remote_connection, c->local_connection, action, context);
+        invalidate_connection(c, slot, MSCPD_SCS_SESSION_CREDIT, action, context);
+        return MSCPD_SCS_SESSION_OK;
+    }
+    c->send_credit = message->credit;
+    c->state = MSCPD_SCS_CONNECTION_OPEN;
+    c->deadline_ms = 0U;
+    send_control(c, slot, MSCPD_SCS_ACCP_RSP, 0U, accept.minimum_credit, MSCPD_SCS_STNORMAL,
+        c->remote_connection, c->local_connection, action, context);
+    emit(c, slot, MSCPD_SCS_ACTION_CONNECTED, MSCPD_SCS_SESSION_OK,
+        (struct mscpd_span){accept.connection_data, sizeof(accept.connection_data)}, action, context);
+    return MSCPD_SCS_SESSION_OK;
+}
+
 enum mscpd_scs_session_status mscpd_scs_session_receive(
     struct mscpd_scs_session *session,
     uint32_t channel_generation,
@@ -948,6 +1137,11 @@ enum mscpd_scs_session_status mscpd_scs_session_receive(
     }
     if (message.type == MSCPD_SCS_CON_REQ) {
         return receive_connect(session, input, now_ms, action, action_context);
+    }
+    if (message.type == MSCPD_SCS_CON_RSP || message.type == MSCPD_SCS_ACCP_REQ
+        || (message.type == MSCPD_SCS_REJ_REQ
+            && find_connection(session, message.destination_connection, 0U, &slot) != NULL)) {
+        return receive_outbound_handshake(session, &message, input, action, action_context);
     }
     connection = find_connection(session, message.destination_connection,
         message.source_connection, &slot);

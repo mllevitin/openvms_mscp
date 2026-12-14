@@ -81,6 +81,9 @@ mscpd_set_sanitizers(mscpd_config)
 
 add_library(mscpd_wire STATIC
   src/wire/base.c
+  src/wire/cluster.c
+  src/wire/quorum_file.c
+  src/wire/dlm.c
   src/wire/mscp.c
   src/wire/nisca.c
   src/wire/scs.c
@@ -100,6 +103,18 @@ target_include_directories(mscpd_nisca PUBLIC include)
 target_link_libraries(mscpd_nisca PUBLIC mscpd_wire mscpd_net)
 mscpd_set_warnings(mscpd_nisca)
 mscpd_set_sanitizers(mscpd_nisca)
+
+add_library(mscpd_cluster STATIC src/cluster/initial.c src/cluster/join.c src/cluster/quorum.c src/cluster/quorum_io.c src/cluster/reconfig.c src/cluster/admission.c src/cluster/directory.c src/cluster/directory_store.c)
+target_include_directories(mscpd_cluster PUBLIC include)
+target_link_libraries(mscpd_cluster PUBLIC mscpd_wire Threads::Threads)
+mscpd_set_warnings(mscpd_cluster)
+mscpd_set_sanitizers(mscpd_cluster)
+
+add_library(mscpd_dlm STATIC src/dlm/resource.c src/dlm/master.c src/dlm/search.c src/dlm/process.c)
+target_link_libraries(mscpd_dlm PUBLIC mscpd_wire)
+target_include_directories(mscpd_dlm PUBLIC include)
+mscpd_set_warnings(mscpd_dlm)
+mscpd_set_sanitizers(mscpd_dlm)
 
 add_library(mscpd_scs STATIC
   src/scs/directory.c
@@ -185,6 +200,7 @@ set_property(SOURCE src/net/active_main.c tests/integration/test_active_multipee
 
 add_executable(mscpd-nisca-active src/net/active_main.c)
 target_link_libraries(mscpd-nisca-active PRIVATE
+  mscpd_cluster mscpd_dlm
   mscpd_config
   mscpd_nisca
   mscpd_scs
@@ -203,7 +219,7 @@ mscpd_set_sanitizers(mscpd-nisca-active)
 
 if(MSCPD_BUILD_LAB_RUNTIME)
   add_executable(mscpd-nisca-active-lab src/net/active_main.c tests/lab/packet_fault.c tests/lab/storage_fault.c tests/lab/receive_fault.c)
-  target_link_libraries(mscpd-nisca-active-lab PRIVATE mscpd_config mscpd_nisca mscpd_scs mscpd_dup
+  target_link_libraries(mscpd-nisca-active-lab PRIVATE mscpd_cluster mscpd_dlm mscpd_config mscpd_nisca mscpd_scs mscpd_dup
     mscpd_net mscpd_wire mscpd_mscp mscpd_tmscp mscpd_transfer mscpd_daemon mscpd_storage mscpd_tape Threads::Threads)
   target_link_options(mscpd-nisca-active-lab PRIVATE
     "-Wl,--wrap=mscpd_packet_send"
@@ -234,10 +250,55 @@ install(FILES third_party/libyaml/License
 install(FILES packaging/mscpd-write.conf.example
   DESTINATION ${CMAKE_INSTALL_DOCDIR}/examples)
 install(FILES README.md LICENSE NOTICE docs/ARCHITECTURE.md docs/CONFIGURATION.md
-  docs/HISTORY.md docs/OPERATIONS.md docs/COMPOSE.md
+  docs/HISTORY.md docs/OPERATIONS.md docs/COMPOSE.md docs/CLUSTER_LOCKING.md docs/TODO.md
   DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
 if(BUILD_TESTING)
+  add_executable(mscpd-quorum-io-tests tests/unit/test_quorum_io.c)
+  target_link_libraries(mscpd-quorum-io-tests PRIVATE mscpd_cluster)
+  mscpd_set_warnings(mscpd-quorum-io-tests)
+  mscpd_set_sanitizers(mscpd-quorum-io-tests)
+  add_test(NAME quorum-disk-io COMMAND mscpd-quorum-io-tests)
+
+  add_executable(mscpd-cluster-join-tests tests/unit/test_join.c)
+  target_link_libraries(mscpd-cluster-join-tests PRIVATE mscpd_cluster)
+  mscpd_set_warnings(mscpd-cluster-join-tests)
+  mscpd_set_sanitizers(mscpd-cluster-join-tests)
+  add_test(NAME cluster-join COMMAND mscpd-cluster-join-tests)
+
+  add_executable(mscpd-cluster-wire-tests tests/unit/test_cluster_wire.c)
+  target_link_libraries(mscpd-cluster-wire-tests PRIVATE mscpd_wire)
+  mscpd_set_warnings(mscpd-cluster-wire-tests)
+  mscpd_set_sanitizers(mscpd-cluster-wire-tests)
+  add_test(NAME cluster-wire COMMAND mscpd-cluster-wire-tests)
+  add_test(NAME quorum-disk-reader COMMAND sh
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_quorum_disk_reader.sh $<TARGET_FILE:mscpd-wire-decode>)
+
+
+  add_executable(mscpd-dlm-resource-tests tests/unit/test_dlm_resource.c)
+  target_link_libraries(mscpd-dlm-resource-tests PRIVATE mscpd_dlm)
+  mscpd_set_warnings(mscpd-dlm-resource-tests)
+  mscpd_set_sanitizers(mscpd-dlm-resource-tests)
+  add_test(NAME dlm-resource COMMAND mscpd-dlm-resource-tests)
+
+  add_executable(mscpd-dlm-search-tests tests/unit/test_dlm_search.c)
+  target_link_libraries(mscpd-dlm-search-tests PRIVATE mscpd_dlm)
+  mscpd_set_warnings(mscpd-dlm-search-tests)
+  mscpd_set_sanitizers(mscpd-dlm-search-tests)
+  add_test(NAME dlm-search COMMAND mscpd-dlm-search-tests)
+
+  add_executable(mscpd-dlm-master-tests tests/unit/test_dlm_master.c)
+  target_link_libraries(mscpd-dlm-master-tests PRIVATE mscpd_dlm)
+  mscpd_set_warnings(mscpd-dlm-master-tests)
+  mscpd_set_sanitizers(mscpd-dlm-master-tests)
+  add_test(NAME dlm-master COMMAND mscpd-dlm-master-tests)
+
+  add_executable(mscpd-dlm-wire-tests tests/unit/test_dlm_wire.c)
+  target_link_libraries(mscpd-dlm-wire-tests PRIVATE mscpd_wire)
+  mscpd_set_warnings(mscpd-dlm-wire-tests)
+  mscpd_set_sanitizers(mscpd-dlm-wire-tests)
+  add_test(NAME dlm-wire COMMAND mscpd-dlm-wire-tests)
+
   add_test(
     NAME service-yaml-packaging
     COMMAND /bin/sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_yaml_service.sh
@@ -430,7 +491,7 @@ if(BUILD_TESTING)
     tests/integration/test_active_multipeer.c
   )
   target_link_libraries(mscpd-active-multipeer-tests PRIVATE
-    mscpd_config mscpd_nisca mscpd_scs mscpd_dup mscpd_net mscpd_wire mscpd_mscp
+    mscpd_cluster mscpd_dlm mscpd_config mscpd_nisca mscpd_scs mscpd_dup mscpd_net mscpd_wire mscpd_mscp
     mscpd_tmscp mscpd_transfer mscpd_daemon mscpd_storage mscpd_tape Threads::Threads)
   target_link_options(mscpd-active-multipeer-tests PRIVATE
     "-Wl,--wrap=mscpd_packet_send"

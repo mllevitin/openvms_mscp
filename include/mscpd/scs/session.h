@@ -33,7 +33,9 @@ enum mscpd_scs_service {
     MSCPD_SCS_SERVICE_DIRECTORY,
     MSCPD_SCS_SERVICE_MSCP_DISK,
     MSCPD_SCS_SERVICE_TMSCP_TAPE,
-    MSCPD_SCS_SERVICE_DUP
+    MSCPD_SCS_SERVICE_DUP,
+    MSCPD_SCS_SERVICE_OUTBOUND,
+    MSCPD_SCS_SERVICE_CLUSTER
 };
 
 enum mscpd_scs_connection_state {
@@ -44,7 +46,10 @@ enum mscpd_scs_connection_state {
     /* SCA 6.3: our DISCONNECT_REQ was acknowledged; waiting for the peer's. */
     MSCPD_SCS_CONNECTION_DISCONNECT_ACK,
     /* Both sides have sent DISCONNECT_REQ; waiting for the last response. */
-    MSCPD_SCS_CONNECTION_DISCONNECT_MATCH
+    MSCPD_SCS_CONNECTION_DISCONNECT_MATCH,
+    MSCPD_SCS_CONNECTION_CONNECT_SENT,
+    MSCPD_SCS_CONNECTION_CONNECT_ACK,
+    MSCPD_SCS_CONNECTION_REJECT_SENT
 };
 
 struct mscpd_scs_handle {
@@ -62,6 +67,13 @@ struct mscpd_scs_listener_config {
     uint8_t response_connection_data[16];
 };
 
+/* Called synchronously after a cluster listener matches and SCS reserves
+ * a connection. Return zero and fill local_data to accept, or return the
+ * SYSAP rejection reason. Neither buffer survives this call. */
+typedef uint16_t (*mscpd_scs_negotiate_fn)(void *context,
+    const uint8_t remote_process[16], const uint8_t remote_data[16],
+    uint8_t local_data[16]);
+
 struct mscpd_scs_session_config {
     uint8_t maximum_connections;
     uint16_t maximum_credit;
@@ -72,9 +84,14 @@ struct mscpd_scs_session_config {
     struct mscpd_scs_listener_config disk;
     struct mscpd_scs_listener_config tape;
     struct mscpd_scs_listener_config dup;
+    struct mscpd_scs_listener_config cluster;
+    mscpd_scs_negotiate_fn negotiate_cluster;
+    void *cluster_context;
+    uint8_t cluster_information[16];
     bool disk_enabled;
     bool tape_enabled;
     bool dup_enabled;
+    bool allow_outbound;
 };
 
 enum mscpd_scs_action_type {
@@ -96,6 +113,8 @@ struct mscpd_scs_action {
     struct mscpd_scs_handle handle;
     uint32_t local_connection;
     uint32_t remote_connection;
+    /* SYSAP reason from a peer DISC_REQ or REJ_REQ. Zero for a local close or transport failure. */
+    uint16_t disconnect_reason;
     struct mscpd_span bytes;
 };
 
@@ -130,6 +149,11 @@ bool mscpd_scs_session_config_enable_tape(
 bool mscpd_scs_session_config_enable_dup(
     struct mscpd_scs_session_config *config
 );
+/* Register a connection-manager endpoint on this peer's SCS session.
+ * The caller owns context for the lifetime of the session. */
+bool mscpd_scs_session_config_enable_cluster(struct mscpd_scs_session_config *config,
+    uint16_t initial_credit, uint16_t minimum_credit, const uint8_t information[16],
+    mscpd_scs_negotiate_fn negotiate, void *context);
 bool mscpd_scs_session_config_disable_disk(
     struct mscpd_scs_session_config *config
 );
@@ -150,6 +174,20 @@ void mscpd_scs_session_channel_closed(
     mscpd_scs_action_fn action,
     void *action_context
 );
+struct mscpd_scs_open_request {
+    uint8_t local_process[MSCPD_SCS_PROCESS_NAME_SIZE];
+    uint8_t remote_process[MSCPD_SCS_PROCESS_NAME_SIZE];
+    uint8_t data[16];
+    uint16_t credit;
+    uint16_t minimum_credit;
+};
+
+/* A successful start allocates a handle. CONNECTED carries the 16 bytes of
+ * remote SYSAP data. Rejection, channel loss and timeout retire the handle. */
+enum mscpd_scs_session_status mscpd_scs_session_connect(
+    struct mscpd_scs_session *session, uint32_t channel_generation,
+    const struct mscpd_scs_open_request *request, uint64_t now_ms,
+    mscpd_scs_action_fn action, void *context, struct mscpd_scs_handle *handle);
 enum mscpd_scs_session_status mscpd_scs_session_receive(
     struct mscpd_scs_session *session,
     uint32_t channel_generation,
