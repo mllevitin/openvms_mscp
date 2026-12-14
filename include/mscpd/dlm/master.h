@@ -45,7 +45,7 @@ bool mscpd_dlm_update_remaster_value(struct mscpd_dlm_grant *held, const struct 
  * tree identity and both generations before entering this path. */
 bool mscpd_master_restore_remote(struct mscpd_dlm_master *master, uint32_t sender,
     const struct mscpd_dlm_rebuild_lock *request, uint16_t sequence, uint16_t ack,
-    uint32_t response_id, uint16_t partial, struct mscpd_mut_span output);
+    uint32_t response_id, uint16_t reply_generation, struct mscpd_mut_span output);
 /* Run tree fixup after all copies have arrived, before resuming peers. */
 void mscpd_master_finish_remaster(struct mscpd_dlm_master *master, bool local_value_current);
 bool mscpd_master_release(struct mscpd_dlm_master *master, const uint8_t value[16]);

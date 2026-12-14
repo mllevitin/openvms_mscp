@@ -4038,6 +4038,50 @@ static void test_join_coordinator_order(void)
     }
 }
 
+static void test_local_master_replacement(void)
+{
+    struct active_runtime *runtime = calloc(1U, sizeof(*runtime));
+    CHECK(runtime != NULL);
+    if (!runtime) return;
+    struct mscpd_join view = {.phase = MSCPD_JOIN_REBUILD, .released_step = 4U,
+        .directory_sequence = 5U, .rebuild_sequence = 3U, .partial_sequence = 12U,
+        .local = {{1U}, 13U}, .rebuild_type = 3U};
+    view.members[1].csid = 0x10001U;
+    view.members[1].identity = view.local;
+    runtime->admission = &view;
+    runtime->options.lock_name = "replacement";
+    runtime->incumbent_rebuild = true;
+    runtime->removing_members = true;
+    runtime->replacing_master = true;
+    runtime->lock_phase = LOCK_WAITING;
+    runtime->directory_weights[1] = 1U;
+    struct mscpd_dlm_process_copy *copy = &runtime->process_copy;
+    *copy = (struct mscpd_dlm_process_copy){
+        .state = MSCPD_LOCK_WAITING, .master_csid = 0x10002U,
+        .grant = {.process_lock = 27U, .master_lock = 99U},
+        .request = {.process_lock = 27U, .requested_mode = MSCPD_LOCK_EX,
+            .flags = 0x11U, .requested_end = UINT32_MAX}
+    };
+    CHECK(rebuild_root_directory(runtime));
+    CHECK(!restore_local_root(runtime));
+    view.released_step = 5U;
+    CHECK(restore_local_root(runtime));
+    CHECK(copy->grant.process_lock == 27U && copy->grant.master_lock == 27U);
+    CHECK(copy->master_csid == view.members[1].csid && runtime->lock_phase == LOCK_MASTER_WAITING);
+    CHECK(!restore_local_root(runtime));
+    mscpd_master_finish_remaster(&runtime->master, false);
+    CHECK(drain_master(runtime) && runtime->lock_phase == LOCK_MASTER_WAITING);
+    view.released_step = 8U;
+    CHECK(drain_master(runtime) && runtime->lock_phase == LOCK_MASTER_HELD);
+    CHECK(copy->state == MSCPD_LOCK_GRANTED && copy->grant.granted_mode == MSCPD_LOCK_EX);
+    CHECK(copy->grant.value_invalid && copy->grant.value_sequence == 1U);
+    CHECK(copy->grant.directory_sequence == 5U && copy->grant.rebuild_sequence == 3U);
+    CHECK(mscpd_master_release(&runtime->master, NULL));
+    mscpd_master_destroy(&runtime->master);
+    mscpd_directory_store_destroy(runtime->directory_store);
+    free(runtime);
+}
+
 static void test_master_directory_registration(void)
 {
     struct active_runtime *runtime = calloc(1U, sizeof(*runtime));
@@ -4321,6 +4365,7 @@ int main(void)
     test_incoming_member_reconnect();
     test_candidate_disconnect_keeps_member();
     test_departing_member_with_closed_peer();
+    test_local_master_replacement();
     test_master_directory_registration();
     test_grant_after_conversion_cancel();
     test_remote_process_lock();

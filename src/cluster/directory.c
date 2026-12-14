@@ -6,23 +6,30 @@
 bool mscpd_directory_build(const struct mscpd_join *view,
     const uint16_t weights[MSCPD_CLUSTER_SLOTS], struct mscpd_dlm_directory *directory)
 {
+    return mscpd_directory_project(view, NULL, weights, directory);
+}
+
+bool mscpd_directory_project(const struct mscpd_join *view, const uint8_t members[MSCPD_CLUSTER_VECTOR_BYTES],
+    const uint16_t weights[MSCPD_CLUSTER_SLOTS], struct mscpd_dlm_directory *directory)
+{
     if (view == NULL || weights == NULL || directory == NULL
         || (view->phase != MSCPD_JOIN_PREPARED && view->phase != MSCPD_JOIN_REBUILD)) {
         return false;
     }
     bool weighted = false;
-    size_t members = 0U;
+    size_t count = 0U;
     for (size_t i = 0U; i < MSCPD_CLUSTER_SLOTS; ++i) {
         uint32_t csid = view->members[i].csid;
+        if (members && !(members[i / 8U] & (1U << (i % 8U)))) continue;
         if (csid != 0U) {
             if ((csid & UINT16_MAX) != i) {
                 return false;
             }
             weighted |= weights[i] != 0U;
-            ++members;
+            ++count;
         }
     }
-    if (members == 0U) {
+    if (count == 0U) {
         return false;
     }
 
@@ -31,6 +38,7 @@ bool mscpd_directory_build(const struct mscpd_join *view,
     directory->count = 0U;
     for (size_t i = 0U; i < MSCPD_CLUSTER_SLOTS; ++i) {
         uint32_t csid = view->members[i].csid;
+        if (members && !(members[i / 8U] & (1U << (i % 8U)))) continue;
         uint16_t weight = weighted ? weights[i] : 1U;
         if (csid != 0U && weight != 0U) {
             end += weight;

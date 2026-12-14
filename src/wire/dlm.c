@@ -680,11 +680,12 @@ static bool valid_rebuilt_state(enum mscpd_rebuilt_state state)
     return state == MSCPD_REBUILT_GRANTED || state == MSCPD_REBUILT_CONVERTING || state == MSCPD_REBUILT_WAITING;
 }
 
-enum mscpd_wire_status mscpd_dlm_decode_remaster_lock(struct mscpd_span input, struct mscpd_dlm_rebuild_lock *lock)
+static enum mscpd_wire_status decode_rebuild_lock(struct mscpd_span input, struct mscpd_dlm_rebuild_lock *lock,
+    uint8_t function)
 {
     if (!lock) return MSCPD_WIRE_INVALID;
     struct mscpd_cluster_header header;
-    enum mscpd_wire_status status = standard_header(input, MSCPD_DLM_RM_RBLD_LOCK, false, false, &header);
+    enum mscpd_wire_status status = standard_header(input, function, false, false, &header);
     if (status != MSCPD_WIRE_OK) return status;
     struct mscpd_dlm_rebuild_lock decoded = {0};
     struct mscpd_dlm_root_request *request = &decoded.request;
@@ -705,7 +706,10 @@ enum mscpd_wire_status mscpd_dlm_decode_remaster_lock(struct mscpd_span input, s
     if (!request->process_lock || !valid_rebuilt_state(decoded.state)
         || (decoded.state != MSCPD_REBUILT_WAITING && decoded.granted_mode > 5U)) return MSCPD_WIRE_INVALID;
     (void)mscpd_wire_read_le16(input, 12U, &request->rebuild_sequence);
-    (void)mscpd_wire_read_le16(input, 14U, &decoded.partial_sequence);
+    /* Failover uses the current directory generation. Dynamic remastering
+     * carries the partial generation from the start of the move. */
+    (void)mscpd_wire_read_le16(input, 14U, function == MSCPD_DLM_REBLDLOCK
+        ? &request->directory_sequence : &decoded.partial_sequence);
     (void)mscpd_wire_read_le16(input, 16U, &request->activity);
     (void)mscpd_wire_read_le16(input, 18U, &request->priority);
     (void)mscpd_wire_read_le32(input, 32U, &request->task_pid);
@@ -725,6 +729,16 @@ enum mscpd_wire_status mscpd_dlm_decode_remaster_lock(struct mscpd_span input, s
     (void)mscpd_wire_read_le32(input, 128U, &decoded.hash);
     *lock = decoded;
     return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_dlm_decode_failover_lock(struct mscpd_span input, struct mscpd_dlm_rebuild_lock *lock)
+{
+    return decode_rebuild_lock(input, lock, MSCPD_DLM_REBLDLOCK);
+}
+
+enum mscpd_wire_status mscpd_dlm_decode_remaster_lock(struct mscpd_span input, struct mscpd_dlm_rebuild_lock *lock)
+{
+    return decode_rebuild_lock(input, lock, MSCPD_DLM_RM_RBLD_LOCK);
 }
 
 enum mscpd_wire_status mscpd_dlm_encode_remaster_lock(uint16_t sequence, uint16_t ack, uint32_t response_id,

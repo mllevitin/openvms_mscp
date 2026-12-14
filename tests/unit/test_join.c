@@ -372,6 +372,14 @@ static int test_directory(void)
     for (uint32_t h = 0U; h <= UINT16_MAX; ++h) {
         CHECK(mscpd_directory_lookup(&directory, (uint16_t)h) == (h % 5U < 2U ? a : c));
     }
+    uint8_t remaining[MSCPD_CLUSTER_VECTOR_BYTES] = {0};
+    CHECK(!mscpd_directory_project(&view, remaining, weights, &directory));
+    remaining[3] = 1U;
+    CHECK(mscpd_directory_project(&view, remaining, weights, &directory) && directory.count == 1U);
+    CHECK(mscpd_directory_lookup(&directory, UINT16_MAX) == b);
+    remaining[0] = 16U;
+    CHECK(mscpd_directory_project(&view, remaining, weights, &directory) && directory.count == 1U);
+    CHECK(mscpd_directory_lookup(&directory, UINT16_MAX) == a);
     weights[4] = UINT16_MAX;
     weights[255] = UINT16_MAX;
     CHECK(mscpd_directory_build(&view, weights, &directory));

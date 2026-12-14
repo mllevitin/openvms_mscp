@@ -877,8 +877,9 @@ The Unix receiver reports its own reachable slots in TOPOLOGY. It accepts a
 directory or partial rebuild when the proposed set matches all its reachable
 members, includes the receiver and coordinator, and fits the coordinator's
 map. It checks formation, generation, quorum and merit before agreeing.
-A surviving process copy that needs a replacement for its failed master
-still prevents acceptance of the proposal.
+When a process copy loses its master, the participant checks the proposed
+directory before voting. The local replacement path below requires a
+nonzero directory weight and local ownership of the root's range.
 
 Phase two retires the departed connection and preserves its slot generation.
 At step four a directory rebuild redistributes the ranges. A partial rebuild
@@ -912,6 +913,25 @@ the departing member held EX, the OpenVMS waiter received EX once with
 `SS$_VALNOTVALID`, published a new value and verified all 16 bytes.
 When the departing member was queued for EX, the master retained EX
 until explicit release. The OpenVMS client then read all 16 original bytes.
+
+### Loss of the resource master
+
+The participant projects the directory using the reachable membership
+and the committed directory weights. It accepts local replacement for a
+held or queued process copy. After step four it checks the rebuilt
+directory for a surviving master. If the root is free, at step five it
+restores the local grant or queue entry with the same process lock ID.
+Remote survivors can then send `REBLDLOCK` for this tree. Failover uses
+the directory generation in the second sequence field. A planned move
+uses the partial generation. The receiver checks the operation, both
+sequence fields, the member and the resource before installing a copy.
+
+The new master checks value validity and processes eligible waiters at
+step eight. A surviving EX preserves its value. When the old master held
+EX and only waiters remain, the next grant carries an invalid value.
+The participant still declines a proposal if its own copy would have
+to move to a remote replacement master. This path covers the named
+root of the lock probe and its remote child locks.
 
 ### Acknowledged CM messages
 

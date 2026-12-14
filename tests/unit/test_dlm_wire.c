@@ -462,8 +462,18 @@ static int test_rebuilt_process_lock(void)
         CHECK(!memcmp(decoded.value, lock.value, 16U) && !memcmp(decoded.request.name.data, name, sizeof(name)));
         CHECK(mscpd_dlm_encode_remaster_lock(75U, 1U, 17U, &decoded, output) == MSCPD_WIRE_OK);
         CHECK(!memcmp(p + 48U, name, sizeof(name)));
+        CHECK(mscpd_dlm_decode_failover_lock(input, &decoded) != MSCPD_WIRE_OK);
+        p[9] = MSCPD_DLM_REBLDLOCK;
+        CHECK(mscpd_dlm_decode_remaster_lock(input, &decoded) != MSCPD_WIRE_OK);
+        CHECK(mscpd_dlm_decode_failover_lock(input, &decoded) == MSCPD_WIRE_OK);
+        CHECK(decoded.request.directory_sequence == 0x789aU && !decoded.partial_sequence);
+        CHECK(decoded.state == states[i] && decoded.request_sequence == lock.request_sequence);
+        p[9] = MSCPD_DLM_RM_RBLD_LOCK;
     }
     for (size_t n = 0; n < input.size; ++n) {
+        p[9] = MSCPD_DLM_REBLDLOCK;
+        CHECK(mscpd_dlm_decode_failover_lock((struct mscpd_span){p, n}, &decoded) == MSCPD_WIRE_TRUNCATED);
+        p[9] = MSCPD_DLM_RM_RBLD_LOCK;
         CHECK(mscpd_dlm_decode_remaster_lock((struct mscpd_span){p, n}, &decoded) == MSCPD_WIRE_TRUNCATED);
         CHECK(mscpd_dlm_encode_remaster_lock(75U, 1U, 17U, &lock, (struct mscpd_mut_span){p, n}) == MSCPD_WIRE_NO_SPACE);
     }

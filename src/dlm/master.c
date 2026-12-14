@@ -213,7 +213,7 @@ static void register_copy(struct mscpd_dlm_master *master, struct mscpd_master_c
 
 bool mscpd_master_restore_remote(struct mscpd_dlm_master *master, uint32_t sender,
     const struct mscpd_dlm_rebuild_lock *r, uint16_t sequence, uint16_t ack,
-    uint32_t response_id, uint16_t partial, struct mscpd_mut_span output)
+    uint32_t response_id, uint16_t reply_generation, struct mscpd_mut_span output)
 {
     const unsigned int supported_flags = REBUILD_BLOCKING_AST | REBUILD_OLD_BLOCKING_AST | REBUILD_VALUE_CURRENT;
     const unsigned int unsupported_status = HIGH_BYTE_RANGE | HIGH_NEW_RANGE | HIGH_CONVERT_RANGE
@@ -276,7 +276,7 @@ bool mscpd_master_restore_remote(struct mscpd_dlm_master *master, uint32_t sende
     output.data[8] = 0x80U | MSCPD_CLUSTER_LOCK_MANAGER;
     output.data[9] = MSCPD_DLM_NEW_LOCK;
     (void)mscpd_wire_write_le16(output, 12U, master->rebuild);
-    (void)mscpd_wire_write_le16(output, 14U, partial);
+    (void)mscpd_wire_write_le16(output, 14U, reply_generation);
     (void)mscpd_wire_write_le32(output, 20U, copy->id);
     (void)mscpd_wire_write_le32(output, 24U, copy->process_lock);
     (void)mscpd_wire_write_le16(output, 28U, (uint16_t)(MASTER_COPY | (r->lock_status & (COPY_ASYNC | COPY_BLKAST_QUEUED))));

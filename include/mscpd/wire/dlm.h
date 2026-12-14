@@ -246,6 +246,7 @@ struct mscpd_dlm_rebuild_lock {
     uint8_t rebuild_flags; /* Full wire flags byte, including the blocking AST flag. */
     enum mscpd_rebuilt_state state;
 };
+enum mscpd_wire_status mscpd_dlm_decode_failover_lock(struct mscpd_span input, struct mscpd_dlm_rebuild_lock *lock);
 enum mscpd_wire_status mscpd_dlm_decode_remaster_lock(struct mscpd_span input, struct mscpd_dlm_rebuild_lock *lock);
 enum mscpd_wire_status mscpd_dlm_encode_remaster_lock(uint16_t sequence, uint16_t ack, uint32_t response_id,
     const struct mscpd_dlm_rebuild_lock *lock, struct mscpd_mut_span output);

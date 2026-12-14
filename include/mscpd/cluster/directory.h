@@ -21,6 +21,10 @@ struct mscpd_dlm_directory {
 bool mscpd_directory_build(const struct mscpd_join *view,
     const uint16_t weights[MSCPD_CLUSTER_SLOTS], struct mscpd_dlm_directory *directory);
 
+/* Preview ownership before committing removal of unreachable members. */
+bool mscpd_directory_project(const struct mscpd_join *view, const uint8_t members[MSCPD_CLUSTER_VECTOR_BYTES],
+    const uint16_t weights[MSCPD_CLUSTER_SLOTS], struct mscpd_dlm_directory *directory);
+
 /* Return a full CSID for the resource's 16-bit directory hash, including
  * local destinations. An empty directory has no owner and returns zero. */
 uint32_t mscpd_directory_lookup(const struct mscpd_dlm_directory *directory, uint16_t hash);
