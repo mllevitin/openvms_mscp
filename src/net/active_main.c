@@ -342,6 +342,8 @@ struct active_runtime {
     bool failed;
     bool shutting_down;
     bool fatal_cm_restart;
+    bool quorum_sampled, quorate;
+    uint32_t quorum_loss_generation;
     bool release_deferred;
     uint64_t unrouted_frames;
     struct active_peer peers[ACTIVE_MAX_PEERS];
@@ -3811,6 +3813,33 @@ static bool member_votes(const struct active_runtime *runtime, bool only_open, u
     return true;
 }
 
+/* Snapshot the committed sequence on entry and on a present-to-absent edge.
+ * An incumbent can commit more transitions while it remains below quorum. */
+static bool observe_member_quorum(struct active_runtime *runtime)
+{
+    const struct mscpd_join *view = runtime->admission;
+    if (!view || view->phase != MSCPD_JOIN_REBUILD) return true;
+    uint16_t votes, members;
+    if (!member_votes(runtime, true, &votes, &members)) return false;
+    bool present = votes >= view->quorum;
+    if (!runtime->quorum_sampled || (runtime->quorate && !present))
+        runtime->quorum_loss_generation = view->membership_sequence;
+    runtime->quorum_sampled = true;
+    runtime->quorate = present;
+    return true;
+}
+
+static bool check_join_generation(struct active_runtime *runtime, uint32_t generation)
+{
+    if (!observe_member_quorum(runtime)) return false;
+    uint16_t advance = (uint16_t)(generation - runtime->quorum_loss_generation);
+    if (runtime->quorate || advance == 0U || advance > INT16_MAX) return true;
+    (void)fprintf(stderr, "layer=cluster action=fatal_restart reason=newer_membership_generation\n");
+    runtime->fatal_cm_restart = true;
+    runtime->failed = true;
+    return false;
+}
+
 static bool local_reconnect(const struct active_peer *peer, struct mscpd_cluster_connect *offer)
 {
     if (!peer->reconnect_deadline_ms || peer->runtime->now_ms >= peer->reconnect_deadline_ms
@@ -4369,27 +4398,23 @@ static bool send_cm_message(struct active_peer *peer, const uint8_t bytes[MSCPD_
     return mscpd_cm_send(&peer->cm_stream, message, transmit_cm_message, peer);
 }
 
-static bool preferred_join_coordinator(const struct active_peer *peer, const struct active_peer *current)
+static bool outranks_coordinator(const struct mscpd_cluster_connect *candidate, const uint8_t system[6],
+    const struct mscpd_cluster_connect *current, const uint8_t current_system[6])
 {
-    if (current == NULL) {
-        return true;
-    }
-    if (peer->cm_offer.version != current->cm_offer.version) {
-        return peer->cm_offer.version > current->cm_offer.version;
-    }
-    if (peer->cm_offer.eco != current->cm_offer.eco) {
-        return peer->cm_offer.eco > current->cm_offer.eco;
-    }
-    /* The native CSB list is ordered by signed bytes, starting at offset zero.
-     * The last member at equal version and ECO wins. */
-    for (size_t i = 0; i < sizeof(peer->remote_scs_system_id); ++i) {
-        uint8_t candidate_byte = peer->remote_scs_system_id[i];
-        uint8_t current_byte = current->remote_scs_system_id[i];
-        if (candidate_byte != current_byte) {
-            return (candidate_byte ^ 0x80U) > (current_byte ^ 0x80U);
-        }
+    if (candidate->version != current->version) return candidate->version > current->version;
+    if (candidate->eco != current->eco) return candidate->eco > current->eco;
+    /* At equal version and ECO the last member in signed System ID order wins. */
+    for (size_t i = 0; i < 6U; ++i) {
+        if (system[i] != current_system[i])
+            return (system[i] ^ 0x80U) > (current_system[i] ^ 0x80U);
     }
     return false;
+}
+
+static bool preferred_join_coordinator(const struct active_peer *peer, const struct active_peer *current)
+{
+    return !current || outranks_coordinator(&peer->cm_offer, peer->remote_scs_system_id,
+        &current->cm_offer, current->remote_scs_system_id);
 }
 
 /* Draw the long JOIN timeout from 2,000 through 19,999 milliseconds. */
@@ -4527,6 +4552,7 @@ static bool candidate_status(struct active_peer *peer, struct mscpd_span input)
         runtime->admission_highest = highest;
     }
     peer->cm_has_status = true;
+    if (!observe_member_quorum(runtime)) return false;
     if (runtime->options.cluster_probe != CLUSTER_JOIN && first && !send_local_status(peer)) {
         return false;
     }
@@ -4631,6 +4657,38 @@ static bool prepare_directory(struct active_runtime *runtime, const struct mscpd
 
 static bool release_process_lock(struct active_runtime *runtime);
 
+/* A nominee may change between ENTER and delivery. Candidates retry ENTER;
+ * a receiver that is busy or outranked sends no function-specific response. */
+static bool defer_enter(struct active_peer *candidate)
+{
+    const struct active_runtime *runtime = candidate->runtime;
+    const struct mscpd_join *view = runtime->admission;
+    if (runtime->shutting_down || runtime->quorum_change.phase
+        || (runtime->addition && runtime->addition->staged.phase != MSCPD_JOIN_IDLE)
+        || member_csid(candidate) || !candidate->cluster_link.connected || !candidate->cm_has_status
+        || candidate->reconnect_deadline_ms
+        || (view->released_step < 12U && view->rebuild_type && !candidate->cm_status.lock_directory_weight))
+        return true;
+
+    struct mscpd_cluster_connect local = initial_offer(&runtime->options);
+    uint32_t candidate_votes = 0U;
+    for (size_t i = 0; i < runtime->peer_count; ++i) {
+        const struct active_peer *p = &runtime->peers[i];
+        if (member_csid(p)) {
+            if (!p->cluster_link.connected || outranks_coordinator(&p->cm_offer, p->remote_scs_system_id,
+                    &local, runtime->options.local_scs_system_id)) return true;
+        } else if (p->cluster_link.connected && !p->reconnect_deadline_ms && p->cm_has_status) {
+            candidate_votes += p->cm_status.node_votes;
+        }
+    }
+    if (!candidate->cm_status.quorum_file_noaccess && !candidate->cm_status.quorum_file_active) {
+        uint16_t votes, members;
+        if (!member_votes(runtime, true, &votes, &members)
+            || votes + candidate_votes < view->quorum) return true;
+    }
+    return runtime->now_ms < runtime->reservation_until_ms;
+}
+
 static bool stage_admission_request(struct active_peer *peer, struct mscpd_span input,
     const struct mscpd_cluster_header *header)
 {
@@ -4639,6 +4697,15 @@ static bool stage_admission_request(struct active_peer *peer, struct mscpd_span 
     struct mscpd_cluster_identity endpoint;
     bool accepted = false;
     enum mscpd_wire_status status = MSCPD_WIRE_INVALID;
+    if (!header->response && header->function == 2U) {
+        struct mscpd_cluster_enter enter;
+        if (mscpd_cluster_decode_enter(input, &enter) != MSCPD_WIRE_OK) return false;
+        if (join->phase != MSCPD_JOIN_REBUILD) return true;
+        if (enter.generation_valid && enter.formation_time == join->proposal.formation_time
+            && memcmp(enter.founder, join->proposal.founder, sizeof(enter.founder)) == 0
+            && !check_join_generation(runtime, enter.generation)) return false;
+        if (defer_enter(peer)) return true;
+    }
     if (!header->response && join->phase == MSCPD_JOIN_REBUILD && runtime->addition) {
         struct mscpd_join_addition *change = runtime->addition;
         uint32_t sender = member_csid(peer);
@@ -4664,12 +4731,18 @@ static bool stage_admission_request(struct active_peer *peer, struct mscpd_span 
             }
             accepted = status == MSCPD_WIRE_OK;
             break;
-        case 9U:
+        case 9U: {
+            struct mscpd_cluster_join proposal;
+            if (sender != 0U && sender == change->coordinator
+                && mscpd_cluster_decode_join(input, &proposal) == MSCPD_WIRE_OK
+                && (proposal.flags & MSCPD_CM_PROPOSE_GENERATION_VALID)
+                && !check_join_generation(runtime, proposal.generation)) return false;
             collect_active_disk_paths(runtime, &change->staged);
             status = mscpd_addition_prepare(change, join, sender, input);
             accepted = status == MSCPD_WIRE_OK && prepare_directory(runtime, &change->staged, true);
             runtime->addition_prepared = accepted;
             break;
+        }
         case 4U:
             if (mscpd_addition_cancel(change, sender, input) != MSCPD_WIRE_OK) {
                 return false;
@@ -5246,6 +5319,7 @@ static bool recovery_message(struct active_peer *peer, struct mscpd_span input,
         } else if (mscpd_join_phase_two(join, input) != MSCPD_WIRE_OK) {
             return false;
         }
+        if (!observe_member_quorum(runtime)) return false;
         (void)printf("layer=cluster action=committed transaction=%" PRIu32 " directory_sequence=%u\n",
             join->transaction, (unsigned int)join->directory_sequence);
     } else {
@@ -5808,6 +5882,7 @@ static bool receive_candidate_message(struct active_peer *peer, struct mscpd_spa
         ok = mscpd_quorum_change_receive(&runtime->quorum_change, runtime->admission, member_csid(peer),
             &runtime->admission_highest, ready, &peer->cm_stream, input, (struct mscpd_mut_span){reply, sizeof(reply)},
             &send_reply) == MSCPD_WIRE_OK && (!send_reply || send_cm_message(peer, reply));
+        if (ok && header.function == 10U) ok = observe_member_quorum(runtime);
         if (ok && header.function == 10U)
             (void)printf("layer=cluster action=quorum_commit quorum=%u disk_votes=%u\n",
                 (unsigned int)runtime->admission->quorum, (unsigned int)runtime->admission->disk_votes);
@@ -5942,6 +6017,7 @@ static bool finish_reconnect(struct active_peer *peer, const struct mscpd_scs_ac
     peer->outbound_connection = action->handle;
     peer->reconnect_deadline_ms = 0U;
     peer->cm_offer = offer;
+    if (!observe_member_quorum(peer->runtime)) return false;
     (void)printf("layer=cluster node=%s action=reconnected csid=%08" PRIx32
         " received=%u peer_ack=%u replay=%zu\n", peer->remote_node_name, member_csid(peer),
         (unsigned int)peer->cm_stream.received, (unsigned int)offer.last_received, peer->cm_stream.count);
@@ -5986,6 +6062,7 @@ static bool tick_quorum_disk(struct active_runtime *runtime)
     }
     if (error || io->active) runtime->disk_error = error;
     if (active == io->active && watcher == io->watcher) return true;
+    if (!observe_member_quorum(runtime)) return false;
     (void)printf("layer=cluster action=quorum_disk_state active=%u watcher=%u\n",
         (unsigned int)io->active, (unsigned int)io->watcher);
     for (size_t i = 0; i < runtime->peer_count; ++i) {
@@ -6113,6 +6190,7 @@ static bool handle_cluster_connect(struct active_peer *peer, const struct mscpd_
     case MSCPD_SCS_ACTION_DISCONNECTED:
         peer->cluster_link.outbound_pending = false;
         peer->cluster_link.connected = false;
+        if (!observe_member_quorum(peer->runtime)) return false;
         if (!peer->runtime->shutting_down && !peer->outbound_verified && recovering_same_member(peer)) {
             wait_for_member(peer);
             return true;

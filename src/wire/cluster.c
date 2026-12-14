@@ -253,6 +253,28 @@ enum mscpd_wire_status mscpd_cluster_topology_reply(const struct mscpd_cluster_t
     return MSCPD_WIRE_OK;
 }
 
+enum mscpd_wire_status mscpd_cluster_decode_enter(struct mscpd_span input, struct mscpd_cluster_enter *result)
+{
+    struct mscpd_cluster_header header;
+    if (result == NULL) return MSCPD_WIRE_INVALID;
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(input, &header);
+    if (status != MSCPD_WIRE_OK) return status;
+    if (header.facility != 1U || header.function != 2U || header.response)
+        return MSCPD_WIRE_UNSUPPORTED;
+    if (input.size < MSCPD_CLUSTER_P27_MESSAGE_SIZE) return MSCPD_WIRE_TRUNCATED;
+    if (input.size != MSCPD_CLUSTER_P27_MESSAGE_SIZE || header.response_id) return MSCPD_WIRE_INVALID;
+
+    struct mscpd_cluster_enter enter;
+    uint16_t flags;
+    (void)mscpd_wire_read_le16(input, 20U, &flags);
+    enter.generation_valid = (flags & 1U) != 0U;
+    memcpy(enter.founder, input.data + 22U, sizeof(enter.founder));
+    (void)mscpd_wire_read_le64(input, 28U, &enter.formation_time);
+    (void)mscpd_wire_read_le32(input, 36U, &enter.generation);
+    *result = enter;
+    return MSCPD_WIRE_OK;
+}
+
 enum mscpd_wire_status mscpd_cluster_decode_join(
     struct mscpd_span input, struct mscpd_cluster_join *result)
 {

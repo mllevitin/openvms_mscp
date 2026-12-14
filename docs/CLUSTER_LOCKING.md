@@ -734,6 +734,22 @@ and verified all 16 bytes. The restarted Unix executable kept its PID, joined
 under a different incarnation and obtained a fresh exclusive lock with the
 published bytes. Fault injection is confined to the test build.
 
+### Membership generation during admission
+
+A member records its membership sequence when it joins and whenever it loses
+quorum. It retains that value across committed transitions while quorum is
+absent. An incoming ENTER can carry a saved generation from the candidate's
+previous membership. The receiver checks the founder and formation time before
+using it. An incumbent also checks the valid generation forwarded in a JOIN
+proposal from its reserved coordinator. A newer low 16-bit sequence while
+below quorum takes the participant's fatal restart path. Ordinary quorum loss
+continues to permit recovery.
+
+A competing ENTER can arrive during an existing transition or after a candidate
+selected its coordinator. Busy and outranked members can defer it while keeping
+their sessions. An elected Unix member still needs to drive the outgoing JOIN
+transaction before it can admit a new member.
+
 ### Acknowledged CM messages
 
 Each CM peer owns a FIFO of transmitted P27 messages. A cumulative CM

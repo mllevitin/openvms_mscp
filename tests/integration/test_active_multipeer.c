@@ -3748,6 +3748,95 @@ static void test_advertised_identity(void)
     destroy_peer_protocols(&runtime);
 }
 
+static void test_incoming_enter(void)
+{
+    struct active_runtime runtime = {0};
+    struct mscpd_join view = {.phase = MSCPD_JOIN_REBUILD, .released_step = 12U,
+        .membership_sequence = UINT32_C(0x1ffff), .quorum = 2U};
+    struct mscpd_join_addition addition = {0};
+    runtime.admission = &view;
+    runtime.addition = &addition;
+    runtime.peer_count = 2U;
+    runtime.options.node_votes = 1U;
+    struct active_peer *member = &runtime.peers[0], *candidate = &runtime.peers[1];
+    member->runtime = candidate->runtime = &runtime;
+    member->remote_ppd_incarnation = 9U;
+    member->remote_scs_system_id[0] = 7U;
+    member->cm_has_status = candidate->cm_has_status = true;
+    member->cluster_link.connected = candidate->cluster_link.connected = true;
+    member->cm_offer = initial_offer(&runtime.options);
+    member->cm_status.node_votes = 1U;
+    view.members[1].csid = UINT32_C(0x10001);
+    view.members[1].identity.incarnation = 9U;
+    view.members[1].identity.system_id[0] = 7U;
+    view.proposal.formation_time = UINT64_C(0x0908070605040302);
+    view.proposal.founder[5] = 93U;
+    CHECK(observe_member_quorum(&runtime) && runtime.quorate);
+    CHECK(runtime.quorum_loss_generation == view.membership_sequence);
+    uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
+    struct mscpd_mut_span out = {bytes, sizeof(bytes)};
+    struct mscpd_span input = {bytes, sizeof(bytes)};
+    CHECK(mscpd_cm_first_enter(&candidate->cm_stream, out) == MSCPD_WIRE_OK);
+    struct mscpd_cluster_header header;
+    CHECK(mscpd_cluster_decode_header(input, &header) == MSCPD_WIRE_OK);
+    /* Equal protocol levels, higher system ID at the incumbent. */
+    CHECK(defer_enter(candidate));
+    CHECK(stage_admission_request(candidate, input, &header));
+    CHECK(!candidate->cm_stream.sent && !runtime.failed);
+    runtime.options.local_scs_system_id[0] = 8U;
+    CHECK(!defer_enter(candidate));
+    runtime.reservation_until_ms = 9U;
+    CHECK(defer_enter(candidate));
+    runtime.now_ms = 9U;
+    CHECK(!defer_enter(candidate));
+    member->cm_offer.version++;
+    CHECK(defer_enter(candidate));
+    member->cm_offer.version--;
+    member->cluster_link.connected = false;
+    CHECK(observe_member_quorum(&runtime) && !runtime.quorate);
+    CHECK(defer_enter(candidate));
+    view.membership_sequence++;
+    CHECK(observe_member_quorum(&runtime) && runtime.quorum_loss_generation == UINT32_C(0x1ffff));
+    CHECK(check_join_generation(&runtime, UINT32_C(0x7fff)));
+    CHECK(check_join_generation(&runtime, UINT32_C(0xffff)));
+    CHECK(check_join_generation(&runtime, UINT32_C(0xfffe)));
+    runtime.shutting_down = true;
+    /* A different formation or founder does not supersede this generation. */
+    CHECK(mscpd_wire_write_le16(out, 20U, 1U) == MSCPD_WIRE_OK);
+    CHECK(mscpd_wire_write_le32(out, 36U, UINT32_C(0x20000)) == MSCPD_WIRE_OK);
+    CHECK(stage_admission_request(candidate, input, &header));
+    CHECK(mscpd_wire_write_le64(out, 28U, view.proposal.formation_time) == MSCPD_WIRE_OK);
+    CHECK(stage_admission_request(candidate, input, &header));
+    memcpy(bytes + 22U, view.proposal.founder, 6U);
+    bytes[20] = 0U;
+    CHECK(stage_admission_request(candidate, input, &header));
+    bytes[20] = 1U;
+    CHECK(!stage_admission_request(candidate, input, &header));
+    CHECK(runtime.fatal_cm_restart && runtime.failed);
+    runtime.fatal_cm_restart = runtime.failed = false;
+    member->cluster_link.connected = true;
+    CHECK(observe_member_quorum(&runtime) && runtime.quorate);
+    CHECK(stage_admission_request(candidate, input, &header));
+    member->cluster_link.connected = false;
+    CHECK(observe_member_quorum(&runtime) && runtime.quorum_loss_generation == view.membership_sequence);
+    CHECK(stage_admission_request(candidate, input, &header));
+    CHECK(!runtime.fatal_cm_restart && !runtime.failed);
+
+    /* A phase-one proposal from the reserved coordinator carries the same
+     * membership generation. The coordinator session stays open below quorum. */
+    member->cluster_link.connected = true;
+    CHECK(observe_member_quorum(&runtime) && runtime.quorate);
+    view.quorum = 3U;
+    CHECK(observe_member_quorum(&runtime) && !runtime.quorate);
+    addition.coordinator = view.members[1].csid;
+    struct mscpd_cluster_join proposal = {.transaction = 7U, .flags = MSCPD_CM_PROPOSE_GENERATION_VALID,
+        .generation = view.membership_sequence + 1U};
+    CHECK(mscpd_cluster_encode_join(&proposal, 1U, 0U, 12U, out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cluster_decode_header(input, &header) == MSCPD_WIRE_OK);
+    CHECK(!stage_admission_request(member, input, &header));
+    CHECK(runtime.fatal_cm_restart && runtime.failed);
+}
+
 static void test_join_coordinator_order(void)
 {
     struct active_peer first = {0}, second = {0};
@@ -3892,6 +3981,7 @@ int main(void)
     test_multiunit_runtime_initialization();
     test_advertised_identity();
     test_join_coordinator_order();
+    test_incoming_enter();
     test_incoming_member_reconnect();
     test_grant_after_conversion_cancel();
     test_remote_process_lock();

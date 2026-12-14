@@ -83,7 +83,16 @@ struct mscpd_cluster_status {
 enum mscpd_wire_status mscpd_cluster_decode_p27_status(
     struct mscpd_span input, struct mscpd_cluster_status *result);
 
+struct mscpd_cluster_enter {
+    uint8_t founder[6];
+    uint64_t formation_time;
+    uint32_t generation;
+    bool generation_valid;
+};
+enum mscpd_wire_status mscpd_cluster_decode_enter(struct mscpd_span input, struct mscpd_cluster_enter *result);
+
 #define MSCPD_CM_PROPOSE_DISK_VOTE 0x01U
+#define MSCPD_CM_PROPOSE_GENERATION_VALID 0x02U
 
 /* P27 phase one after the loss of an existing member. Its membership
  * sequence and expected votes have different offsets from a JOIN proposal. */

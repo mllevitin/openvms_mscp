@@ -9,6 +9,33 @@
 #define CHECK(condition) do { if (!(condition)) { \
     fprintf(stderr, "line %d: %s\n", __LINE__, #condition); return 1; } } while (0)
 
+static int test_membership_enter(void)
+{
+    uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE + 2U] = {0};
+    uint8_t *p = bytes + 1U;
+    struct mscpd_span input = {p, MSCPD_CLUSTER_P27_MESSAGE_SIZE};
+    struct mscpd_cluster_enter enter = {.generation = 0x13U};
+    p[8] = 1U; p[9] = 2U; p[17] = 2U;
+    p[20] = 1U; p[22] = 0x91; p[27] = 0x83;
+    p[28] = 0xab; p[35] = 0x85;
+    p[36] = 0x7d; p[39] = 0x81;
+    for (size_t n = 0U; n < input.size; ++n) {
+        CHECK(mscpd_cluster_decode_enter((struct mscpd_span){p, n}, &enter) == MSCPD_WIRE_TRUNCATED);
+        CHECK(enter.generation == 0x13U);
+    }
+    CHECK(mscpd_cluster_decode_enter(input, &enter) == MSCPD_WIRE_OK && enter.generation_valid);
+    CHECK(enter.formation_time == UINT64_C(0x85000000000000ab) && enter.generation == UINT32_C(0x8100007d));
+    CHECK(!memcmp(enter.founder, p + 22U, 6U));
+    p[20] = 2U;
+    CHECK(mscpd_cluster_decode_enter(input, &enter) == MSCPD_WIRE_OK && !enter.generation_valid);
+    CHECK(mscpd_cluster_decode_enter((struct mscpd_span){p, input.size + 1U}, &enter) == MSCPD_WIRE_INVALID);
+    p[4] = 1U;
+    CHECK(mscpd_cluster_decode_enter(input, &enter) == MSCPD_WIRE_INVALID);
+    p[8] |= 0x80U;
+    CHECK(mscpd_cluster_decode_enter(input, &enter) == MSCPD_WIRE_UNSUPPORTED);
+    return 0;
+}
+
 static int test_reconfiguration(void)
 {
     uint8_t storage[MSCPD_CLUSTER_P27_MESSAGE_SIZE + 2U] = {0};
@@ -288,6 +315,7 @@ int main(void)
     CHECK(mscpd_cluster_decode_join((struct mscpd_span){p,114},&j) == MSCPD_WIRE_UNSUPPORTED);
     p[8]=1; p[16]=0x60;
     CHECK(mscpd_cluster_decode_join((struct mscpd_span){p,114},&j) == MSCPD_WIRE_INVALID);
+    CHECK(test_membership_enter() == 0);
     CHECK(test_reconfiguration() == 0);
     CHECK(test_p27_status() == 0);
     puts("Cluster connect, status and join tests passed");
