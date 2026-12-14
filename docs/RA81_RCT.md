@@ -22,13 +22,15 @@ terminator are opaque to the validator.
 
 Run `ctest --test-dir build -R ra81 --output-on-failure` after building.
 The offline utility handles clean V1 images and existing replacement
-mappings. Online replacement, recovery and the network profile are pending.
+mappings. `recover` can repair one damaged RCT copy offline. Online
+replacement, replay of interrupted replacements and the network profile
+are pending.
 
 ## Offline conversion
 
 Use a regular raw file of exactly 456,228,864 bytes. The source must be
-idle. The tool opens the file read-only and obtains an exclusive advisory
-lock. It rejects input symlinks and existing output names. Choose a
+idle. `import`, `check` and `export` open their input read-only and obtain
+an exclusive advisory lock. It rejects input symlinks and existing output names. Choose a
 destination directory you control on a filesystem with hard links and
 directory synchronization. The utility creates a temporary file with mode
 0600 in that directory, verifies the converted bytes and publishes the
@@ -56,6 +58,121 @@ output name in place. Inspect it before retrying.
 
 **Do not serve the extended file as a plain image.** Its first sector is
 a private header. Only the exported raw file has user LBN 0 at byte zero.
+
+## Recovering one damaged RCT copy
+
+The replacement control table (RCT) tells the controller which logical
+blocks now live in spare sectors. A stale mapping can make a reader see
+old data even if every user sector is readable. V1 stores four copies of
+the table and a separate list of expected sector checksums for each copy.
+`recover` restores redundant metadata within one committed generation.
+It cannot recover the contents of a lost user block.
+
+### Operator procedure
+
+1. Stop every user of the image. Keep it offline throughout the procedure.
+   Use the regular V1 image file, never the original raw disk, a device
+   node or a mounted volume. Each invocation takes a nonblocking exclusive
+   `flock`. This only coordinates processes that honor the lock. The lock
+   is released between commands.
+2. Run the read-only check and save its output and exit status.
+
+   ```sh
+   mscpd-ra81 check disk.ra81
+   ```
+
+   A message such as `mscpd-ra81: RCT copy 2 failed CRC-32C` identifies the
+   first failure. The other copies may also be damaged. A successful
+   check needs no repair. For other errors see the table below.
+3. Preserve the entire 466,907,136-byte file, including both headers,
+   both banks and the spare pool. Make an independent backup on reliable
+   storage and verify it before attempting repair. A hard link shares
+   the same bytes. A raw export loses the metadata needed for recovery.
+4. Run the following command on the offline image or a working copy.
+   It requires read and write access even when the image is healthy.
+   It edits the named file **in place**. There is no automatic backup.
+
+   ```sh
+   mscpd-ra81 recover disk.ra81
+   ```
+
+   Example output for two damaged sectors in the second copy follows.
+
+   ```text
+   repaired_copy=2 repaired_sectors=2
+   ```
+
+   Copies are numbered 1 through 4. The count measures whole 512-byte
+   sectors rewritten, regardless of the number of bad bytes. A healthy
+   image yields `repaired_sectors=0` and no writes.
+5. After exit status 0, check the entire set of metadata again.
+
+   ```sh
+   mscpd-ra81 check disk.ra81
+   ```
+
+   For an image imported with serial 1234 and no replacements, expect
+   `serial=1234 generation=1 mappings=0 forced_errors=0`. Compare the
+   serial, generation and mapping count with the last known good report
+   if available. `forced_errors=1` means at least one LBN has invalid
+   data. A consistent RCT can still have this flag. Repair preserves it
+   and export remains blocked. Check user data separately against an
+   independent reference.
+
+All commands exit with 0 on success, 1 on an operational or validation
+failure and 64 on a usage error. Inspect the exit status even if a summary
+has already been printed. Closing the image can still fail.
+
+### How the utility decides whether to write
+
+The utility completes all of the following checks before the first write.
+
+* The two 4 KiB anchors match byte for byte and carry a valid V1 checksum.
+  The selected bank has the expected CRC-32C, serial and generation.
+  Reserved transaction fields are clear. The inactive bank plays no role.
+* Exactly one readable copy has at least one bad sector checksum. Each
+  of the three others passes all 139 of its own sector checksums. These
+  copies agree byte for byte, including the saved sector and unused bytes
+  within the 139 sectors. No sectors from different copies are combined.
+* The common table passes structural validation. Its serial matches the
+  image, no replacement phase is active, and its descriptors, terminator
+  and live LBN assignments are consistent.
+* The common bytes also pass **all 139 checksums recorded for the damaged
+  copy**. Three matching copies alone cannot override the committed bank.
+
+The utility rereads the damaged copy, writes only differing sectors,
+calls `fsync` and reads back the complete repaired copy for byte comparison.
+It leaves the other copies, padding, user area, spare pool, forced-error
+bitmap, banks and anchors untouched. It neither allocates a spare nor
+increments the generation. CRC-32C detects accidental corruption. It
+cannot authenticate an image or detect every possible change.
+
+### Refusals and interrupted repairs
+
+| Observation | Action |
+| --- | --- |
+| Lock, file type, length or permission error | Verify ownership and the exact input path. Do not bypass a competing owner. |
+| Anchors disagree, even if both checksums are valid | Keep both versions. Do not choose the larger generation or copy one header over the other. |
+| Unsupported header, invalid bank or inconsistent table | Preserve the image and use a verified full backup. The utility cannot reconstruct the committed state. |
+| Multiple damaged copies, different checksum-valid copies or conflicting donor checksums | Stop. The utility will not vote, merge sectors or regenerate checksums to make the table pass. |
+| RP1 or RP2 active | Leave the disk offline. Replaying a block replacement requires transaction state beyond this repair command. |
+| Read error, including `EIO` | Investigate the storage path first. A failed system call does not identify a defective sector. No automatic remap occurs. |
+| Write, sync, readback or close failure | Keep the backup and treat the result as unverified. Some writes may have reached storage. |
+
+A repair of several sectors is **not atomic**. If interrupted, restore
+reliable storage access and run `check` again. If only the same copy
+still fails its CRC, repeat `recover` and then `check`. Every run validates
+the sources again and skips sectors already restored. If the check passes
+after a failed sync, verify durability at the storage layer before relying
+on the result. A no-op repair issues no sync. If a new inconsistency
+appears, retain the image for diagnosis and restore a verified backup.
+
+The [integration test](../tests/integration/ra81_image.py) damages each
+copy in turn and forces a short write after one complete sector and part
+of the next. It checks the remaining repair count and compares the full
+service area with its pre-damage contents. This exercises interrupted
+file writes. Power-loss recovery of a live replacement remains a separate
+acceptance test.
 
 ## Who owns a replacement
 
@@ -212,7 +329,7 @@ independently and also checks the rejection of a newer version even when
 the header checksum is correct. A future format must use an explicit
 offline converter. Never reinterpret an unsupported version in place.
 
-## Replacement and restart
+## Replacement and restart (planned controller behavior)
 
 1. Serialize maintenance with the disk's worker. Drain grouped writes on
    this disk at a barrier. Other units continue. Identify a repeatable,

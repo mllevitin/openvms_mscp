@@ -5,6 +5,8 @@
 
 import fcntl
 import os
+import resource
+import signal
 from pathlib import Path
 import struct
 import subprocess
@@ -54,7 +56,7 @@ def read_at(f, offset, size):
     return data
 
 
-def metadata(f, copy, forced=False, generation=1, slot=0):
+def metadata(f, copy, forced=False, generation=1, slot=0, last_copy=None):
     bank = bytearray(131072)
     struct.pack_into('<8sQQ', bank, 0, b'MSCPRCT1', SERIAL, generation)
     if forced:
@@ -64,6 +66,10 @@ def metadata(f, copy, forced=False, generation=1, slot=0):
         checksums.extend(struct.pack('<I', crc32c(copy[offset:offset + 512])))
     assert len(checksums) == 556
     bank[118784:121008] = checksums * 4
+    if last_copy is not None:
+        for i in range(139):
+            sector = last_copy[512 * i:512 * (i + 1)]
+            struct.pack_into('<I', bank, 118784 + 3 * 556 + 4 * i, crc32c(sector))
     checksum = crc32c(bank[:-4])
     struct.pack_into('<I', bank, len(bank) - 4, checksum)
     anchor = bytearray(4096)
@@ -72,8 +78,79 @@ def metadata(f, copy, forced=False, generation=1, slot=0):
     write_at(f, BANK + slot * len(bank), bank)
     for offset in COPIES:
         write_at(f, offset, copy)
+    if last_copy is not None:
+        write_at(f, COPIES[-1], last_copy)
     write_at(f, 0, anchor)
     write_at(f, SIZE - 4096, anchor)
+
+
+def service_area(f):
+    return read_at(f, 0, 4096) + read_at(f, RAW + 4096, SIZE - RAW - 4096)
+
+
+def recovery(disk, f, copy):
+    baseline = service_area(f)
+    before = os.fstat(f.fileno()).st_mtime_ns
+    assert run('recover', disk) == 'repaired_sectors=0\n'
+    assert os.fstat(f.fileno()).st_mtime_ns == before
+    with disk.open('rb') as locked:
+        fcntl.flock(locked, fcntl.LOCK_EX)
+        run('recover', disk, error='lock input')
+    for i, offset in enumerate(COPIES):
+        for delta in (0, 512, 512 + 17, 139 * 512 - 1):
+            write_at(f, offset + delta, b'X')
+        bad = service_area(f)
+        run('check', disk, error='CRC-32C')
+        assert service_area(f) == bad
+        assert run('recover', disk) == f'repaired_copy={i + 1} repaired_sectors=3\n'
+        assert service_area(f) == baseline
+        run('check', disk)
+
+    for offset in COPIES[:2]:
+        write_at(f, offset, b'X')
+    bad = service_area(f)
+    run('recover', disk, error='multiple damaged')
+    assert service_area(f) == bad
+    metadata(f, copy)
+
+    # A different but valid saved sector cannot be outvoted by three copies.
+    other = bytearray(copy)
+    other[512] = 1
+    metadata(f, copy, last_copy=other)
+    for value, error in [(1, 'copies disagree'), (2, 'donor data conflicts')]:
+        write_at(f, COPIES[-1] + 512, bytes([value]))
+        bad = service_area(f)
+        run('recover', disk, error=error)
+        assert service_area(f) == bad
+
+    # Both anchors and banks pass their individual checks, but name
+    # different generations. Never select the larger number automatically.
+    metadata(f, copy)
+    old = read_at(f, 0, 4096)
+    metadata(f, copy, generation=2, slot=1)
+    write_at(f, 0, old)
+    write_at(f, COPIES[0], b'X')
+    bad = service_area(f)
+    run('recover', disk, error='anchors disagree')
+    assert service_area(f) == bad
+    metadata(f, copy)
+    baseline = service_area(f)
+
+    # Interrupt a repair after one sector and part of a second one.
+    write_at(f, COPIES[0], bytes([7]) * 1024)
+
+    def limit_output():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        limit = COPIES[0] + 700
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+    result = subprocess.run([PROGRAM, 'recover', disk], capture_output=True,
+                            preexec_fn=limit_output, timeout=30)
+    assert result.returncode == 1 and b'write' in result.stderr
+    assert read_at(f, COPIES[0], 512) == copy[:512]
+    run('check', disk, error='CRC-32C')
+    assert run('recover', disk) == 'repaired_copy=1 repaired_sectors=1\n'
+    assert service_area(f) == baseline
 
 
 def exercise():
@@ -124,12 +201,17 @@ def exercise():
         metadata(f, copy)
         assert read_at(f, 0, 4096) == original
         assert read_at(f, BANK, 131072) == original_bank
+        recovery(disk, f, copy)
         for offset, error in [(0, 'anchors disagree'), (SIZE - 1, 'anchors disagree'),
                               (BANK + 4096, 'metadata bank'),
                               *((x + 512, 'CRC-32C') for x in COPIES)]:
             before = read_at(f, offset, 1)
             write_at(f, offset, bytes([before[0] ^ 1]))
             run('check', disk, error=error)
+            if offset < 4096 or offset >= BANK:
+                before_recover = service_area(f)
+                run('recover', disk, error=error)
+                assert service_area(f) == before_recover
             run('export', disk, export, error=error)
             assert not export.exists()
             write_at(f, offset, before)
@@ -144,21 +226,30 @@ def exercise():
         struct.pack_into('<H', copy, 8, 0x8000)
         metadata(f, copy)
         run('check', disk, error='recovery required')
+        run('recover', disk, error='recovery required')
         struct.pack_into('<H', copy, 8, 0)
         struct.pack_into('<II', copy, 1024, 0x20000000, 0x30000000)
         metadata(f, copy)
         run('check', disk, error='inconsistent replacement')
+        write_at(f, COPIES[3], b'X')
+        bad = service_area(f)
+        run('recover', disk, error='inconsistent replacement')
+        assert service_area(f) == bad
         # Out of order, adjacent, primary, alternate and final-sector remaps.
         struct.pack_into('<III', copy, 1024, 0x30000033, 0x30000000, 0x30000001)
         struct.pack_into('<I', copy, 1024 + 17471 * 4, 0x200d98bf)
         for rbn, data in [(0, b'A'), (1, b'B'), (2, b'C'), (17471, b'D')]:
             write_at(f, SPARES + rbn * 512, data * 512)
         metadata(f, copy, forced=True)
+        write_at(f, COPIES[1], b'X')
+        assert run('recover', disk) == 'repaired_copy=2 repaired_sectors=1\n'
         assert 'forced_errors=1' in run('check', disk)
         run('export', disk, export, error='forced errors')
         assert not export.exists()
         metadata(f, copy, generation=2, slot=1)
         assert 'generation=2 mappings=4 forced_errors=0' in run('check', disk)
+        write_at(f, COPIES[2] + 1024, b'X')
+        assert run('recover', disk) == 'repaired_copy=3 repaired_sectors=1\n'
         run('export', disk, export)
         with export.open('rb') as out:
             for lbn, data in [(0, b'B'), (1, b'C'), (51, b'A'), (891071, b'D')]:
@@ -183,4 +274,4 @@ if __name__ == '__main__':
             exercise()
         finally:
             os.chdir(previous)
-    print('RA81 V1 import, validation, corrupt metadata and remapped export passed')
+    print('RA81 V1 import, validation, RCT repair, interrupted repair and remapped export passed')

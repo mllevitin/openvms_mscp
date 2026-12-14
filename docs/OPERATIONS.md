@@ -229,6 +229,16 @@ the volumes again. Copy or back up disk images only after confirming
 the old process has released them. Recover uncertain writes or tape
 position from the OpenVMS client and the media state.
 
+## Offline RA81 maintenance
+
+Use `mscpd-ra81 check IMAGE` for a read-only metadata check. If it reports
+a bad RCT checksum, keep the image offline and preserve a full backup.
+Follow the [recovery procedure](RA81_RCT.md#recovering-one-damaged-rct-copy)
+before running `mscpd-ra81 recover IMAGE`. This command can rewrite sectors
+of one RCT copy in place. It cannot resolve conflicting generations,
+repair user data or finish an interrupted block replacement. Never supply
+the extended image as a plain file-image disk.
+
 ## Verify COMPARE HOST DATA from OpenVMS
 
 Copy [MSCP_COMPARE.C](../tests/openvms/mscp_compare.c) to a writable

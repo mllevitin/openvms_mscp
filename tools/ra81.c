@@ -14,7 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-enum operation { IMPORT, CHECK, EXPORT };
+enum operation { IMPORT, CHECK, EXPORT, RECOVER };
 
 struct mapping {
     uint32_t lbn;
@@ -98,14 +98,46 @@ static int compare_lbn(const void *left, const void *right)
     return (a->lbn > b->lbn) - (a->lbn < b->lbn);
 }
 
-static bool read_metadata(int fd, struct mscpd_ra81_anchor *a)
+/* A damaged copy is repairable only if the committed checksums for that
+ * very copy match the three independently verified donors. */
+static bool repair_copy(int fd, uint32_t index)
+{
+    if (!mscpd_ra81_check_sectors(SPAN(image.bank), index, SPAN(image.rct))) {
+        return fail("donor data conflicts with the committed sector checksums");
+    }
+    off_t base = table_offset(index);
+    if (!transfer(fd, false, image.buffer, sizeof(image.rct), base)) {
+        return false;
+    }
+    uint32_t repaired = 0U;
+    for (size_t offset = 0U; offset < sizeof(image.rct); offset += MSCPD_RA81_SECTOR) {
+        if (memcmp(image.buffer + offset, image.rct + offset, MSCPD_RA81_SECTOR) == 0) {
+            continue;
+        }
+        if (!transfer(fd, true, image.rct + offset, MSCPD_RA81_SECTOR, base + (off_t)offset)) {
+            return false;
+        }
+        ++repaired;
+    }
+    if (fsync(fd) != 0) {
+        return io_error("sync repaired RCT");
+    }
+    if (!transfer(fd, false, image.buffer, sizeof(image.rct), base)
+        || memcmp(image.buffer, image.rct, sizeof(image.rct)) != 0) {
+        return fail("repaired RCT did not verify");
+    }
+    printf("repaired_copy=%" PRIu32 " repaired_sectors=%" PRIu32 "\n", index + 1U, repaired);
+    return true;
+}
+
+static bool read_metadata(int fd, struct mscpd_ra81_anchor *a, bool recover)
 {
     if (!transfer(fd, false, image.anchor, sizeof(image.anchor), 0)
         || !transfer(fd, false, image.buffer, sizeof(image.anchor), MSCPD_RA81_MIRROR_OFFSET)) {
         return false;
     }
     if (memcmp(image.anchor, image.buffer, sizeof(image.anchor)) != 0) {
-        return fail("anchors disagree, recovery required");
+        return fail("anchors disagree, cannot establish the committed generation");
     }
     if (!mscpd_ra81_read_anchor(SPAN(image.anchor), a)) {
         return fail("invalid or unsupported anchor");
@@ -117,27 +149,44 @@ static bool read_metadata(int fd, struct mscpd_ra81_anchor *a)
     if (!mscpd_ra81_check_bank(SPAN(image.bank), a, &image.forced)) {
         return fail("invalid or uncommitted metadata bank");
     }
+    uint32_t good = 0U;
+    uint32_t damaged = MSCPD_RA81_COPIES;
     for (uint32_t i = 0U; i < MSCPD_RA81_COPIES; ++i) {
-        uint8_t *copy = i == 0U ? image.rct : image.buffer;
+        uint8_t *copy = good == 0U ? image.rct : image.buffer;
         if (!transfer(fd, false, copy, sizeof(image.rct), table_offset(i))) {
             return false;
         }
         if (!mscpd_ra81_check_sectors(SPAN(image.bank), i,
                 (struct mscpd_span){copy, sizeof(image.rct)})) {
-            fprintf(stderr, "mscpd-ra81: RCT copy %" PRIu32 " failed CRC-32C\n", i + 1U);
-            return false;
+            if (!recover) {
+                fprintf(stderr, "mscpd-ra81: RCT copy %" PRIu32 " failed CRC-32C\n", i + 1U);
+                return false;
+            }
+            if (damaged != MSCPD_RA81_COPIES) {
+                return fail("multiple damaged RCT copies");
+            }
+            damaged = i;
+            continue;
         }
-        if (i != 0U && memcmp(image.rct, copy, sizeof(image.rct)) != 0) {
+        if (good != 0U && memcmp(image.rct, copy, sizeof(image.rct)) != 0) {
             return fail("RCT copies disagree");
         }
+        ++good;
     }
     enum mscpd_rct_status status = mscpd_ra81_validate_copy(SPAN(image.rct),
         a->volume_serial, &image.scratch);
     if (status == MSCPD_RCT_RECOVERY_REQUIRED) {
-        return fail("interrupted replacement, recovery required");
+        return fail("interrupted replacement, transaction recovery required");
     }
     if (status != MSCPD_RCT_OK) {
         return fail("inconsistent replacement table");
+    }
+    if (recover) {
+        if (good == MSCPD_RA81_COPIES) {
+            puts("repaired_sectors=0");
+            return true;
+        }
+        return good == MSCPD_RA81_COPIES - 1U && repair_copy(fd, damaged);
     }
     image.count = 0U;
     for (uint32_t i = 0U; i < MSCPD_RA81_SPARES; ++i) {
@@ -252,7 +301,7 @@ static bool convert(int src, const char *path, enum operation op, uint64_t seria
     }
     if (op == IMPORT) {
         struct mscpd_ra81_anchor a;
-        if (!read_metadata(dst, &a) || a.volume_serial != serial || image.count != 0U
+        if (!read_metadata(dst, &a, false) || a.volume_serial != serial || image.count != 0U
             || image.forced) {
             fail("import verification failed");
             goto done;
@@ -332,6 +381,7 @@ static int usage(void)
 {
     fprintf(stderr, "Usage: mscpd-ra81 import [--serial DECIMAL] RAW IMAGE\n"
         "       mscpd-ra81 check IMAGE\n"
+        "       mscpd-ra81 recover IMAGE\n"
         "       mscpd-ra81 export IMAGE RAW\n");
     return 64;
 }
@@ -343,6 +393,8 @@ int main(int argc, char **argv)
     int arg = 2;
     if (argc == 3 && strcmp(argv[1], "check") == 0) {
         op = CHECK;
+    } else if (argc == 3 && strcmp(argv[1], "recover") == 0) {
+        op = RECOVER;
     } else if (argc == 4 && strcmp(argv[1], "export") == 0) {
         op = EXPORT;
     } else if ((argc == 4 || argc == 6) && strcmp(argv[1], "import") == 0) {
@@ -365,7 +417,8 @@ int main(int argc, char **argv)
     } else {
         return usage();
     }
-    int fd = open(argv[arg], O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    int fd = open(argv[arg], (op == RECOVER ? O_RDWR : O_RDONLY)
+        | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         io_error(argv[arg]);
         return EXIT_FAILURE;
@@ -381,7 +434,9 @@ int main(int argc, char **argv)
         fail("expected a regular file of the exact RA81 size");
     } else if (op == IMPORT) {
         ok = convert(fd, argv[arg + 1], op, a.volume_serial);
-    } else if (read_metadata(fd, &a)) {
+    } else if (op == RECOVER) {
+        ok = read_metadata(fd, &a, true);
+    } else if (read_metadata(fd, &a, false)) {
         if (op == CHECK) {
             printf("serial=%" PRIu64 " generation=%" PRIu64 " mappings=%zu forced_errors=%u\n",
                 a.volume_serial, a.generation, image.count, (unsigned int)image.forced);
