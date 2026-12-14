@@ -14,6 +14,12 @@ static bool same_incarnation(const struct mscpd_cluster_identity *a, const struc
     return same_system(a, b) && a->incarnation == b->incarnation;
 }
 
+bool mscpd_join_recovered(const struct mscpd_join *view)
+{
+    return view && view->phase == MSCPD_JOIN_REBUILD
+        && (view->barrier == MSCPD_JOIN_MERGE_COMPLETE || view->released_step == 12U);
+}
+
 enum mscpd_wire_status mscpd_join_assign_ids(const struct mscpd_join *view,
     uint32_t *csid, uint16_t *node_id)
 {
@@ -270,7 +276,7 @@ enum mscpd_wire_status mscpd_join_ready(struct mscpd_join *join, uint32_t transa
     struct mscpd_mut_span output)
 {
     if (join == NULL || join->phase != MSCPD_JOIN_REBUILD || join->transaction != transaction
-        || join->barrier != MSCPD_JOIN_LOCAL_WORK || join->released_step == UINT32_MAX
+        || join->rebuild_type == 1U || join->barrier != MSCPD_JOIN_LOCAL_WORK || join->released_step == UINT32_MAX
         || step != join->released_step + 1U) {
         return MSCPD_WIRE_INVALID;
     }
@@ -332,7 +338,7 @@ enum mscpd_wire_status mscpd_addition_lock(struct mscpd_join_addition *change,
     if (status != MSCPD_WIRE_OK || !header.response_id) {
         return status == MSCPD_WIRE_OK ? MSCPD_WIRE_INVALID : status;
     }
-    status = mscpd_join_receive_lock(&change->staged, highest_seen, ready && view->released_step == 12U,
+    status = mscpd_join_receive_lock(&change->staged, highest_seen, ready && mscpd_join_recovered(view),
         &view->local, &view->members[slot].identity, input, accepted);
     if (status == MSCPD_WIRE_OK && *accepted) {
         struct mscpd_join *stage = &change->staged;
@@ -367,7 +373,7 @@ static bool addition_matches(const struct mscpd_join_addition *change, const str
 {
     return change && view && view != &change->staged && sender && change->coordinator == sender
         && view->transaction == change->base_transaction && view->phase == MSCPD_JOIN_REBUILD
-        && view->released_step == 12U;
+        && mscpd_join_recovered(view);
 }
 
 enum mscpd_wire_status mscpd_addition_prepare(struct mscpd_join_addition *change,

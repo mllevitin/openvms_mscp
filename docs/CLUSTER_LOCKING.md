@@ -384,17 +384,29 @@ sending a newer LOCK.
 ### Live recovery for a fresh Unix node
 
 With the same connections and identity settings as `--cluster-prepare`,
-`--cluster-join` accepts a directory rebuild for a fresh node.
-All proposed peers must be connected. Their votes and the local node votes must cover
-the proposed quorum. Accepting JOIN changes membership on the OpenVMS
-peers. Phase two advances the directory generation before registration.
-The candidate serves the directory while the coordinator releases the
-recovery barriers and disconnects its SCS paths after step 12. This is a
-bounded diagnostic for a node with no local lock owners or mounted volumes.
+`--cluster-join` accepts a directory rebuild or a merge. All proposed peers
+must be connected. Their votes and the local votes must cover the proposed
+quorum.
 
-Both Linux x86-64 and NetBSD amd64 completed this exchange with OpenVMS
-VAX 7.3 and Alpha 8.3. A coordinator UNLOCK before phase two ends the
-join probe unsuccessfully even if both SCS connections close normally.
+A directory rebuild advances the directory generation in phase two. At
+step 4, the node installs the new map and accepts root registrations.
+Step 12 releases recovery. Adding a node while Unix masters a root or
+waits for a lock still requires support for re-registering those roots
+when the directory changes.
+
+A merge admits a zero-weight node when an existing member has a positive
+lock directory weight. Existing members keep their directory entries,
+masters, queues and generation numbers. The new Unix member starts with
+an empty lock database. It installs the committed map in phase two and
+can then request locks. The merge path uses no numbered recovery steps.
+A changed directory map or generation prevents the incumbent from
+accepting the merge.
+
+In a virtual cluster with OpenVMS VAX 7.3 and Alpha 8.3, Linux owned the
+directory and mastered an EX lock while NetBSD joined by merge. A VAX
+waiter kept its place, received EX from the same Linux CSID after release,
+and verified the 16-byte value. Both OpenVMS systems also reported all
+four systems as members in a separate merge on the same Unix code.
 
 ### Waiting for an OpenVMS lock from Unix
 

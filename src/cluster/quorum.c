@@ -53,7 +53,7 @@ enum mscpd_wire_status mscpd_quorum_change_receive(struct mscpd_quorum_change *c
     if (h.function == 3U && phase == 0x20U && h.response_id) {
         if ((*highest - tx) & UINT32_C(0x80000000)) {
             *highest = tx;
-            if (!change->phase && ready && view->released_step == 12U) {
+            if (!change->phase && ready && mscpd_join_recovered(view)) {
                 change->phase = phase;
                 change->transaction = tx;
                 change->coordinator = coordinator;

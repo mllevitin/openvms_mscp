@@ -26,11 +26,15 @@ bool mscpd_directory_build(const struct mscpd_join *view,
 uint32_t mscpd_directory_lookup(const struct mscpd_dlm_directory *directory, uint16_t hash);
 
 /* Directory for an initially empty member during one committed recovery.
- * Create after DOSTEP 4 and discard on a new view or loss of the coordinator.
+ * Create at DOSTEP 4 of a directory rebuild, or on first admission by merge.
  * The caller serializes access and supplies the sender CSID from its SCS path. */
 struct mscpd_directory_store;
 struct mscpd_directory_store *mscpd_directory_store_create(const struct mscpd_join *view,
     const uint16_t weights[MSCPD_CLUSTER_SLOTS], size_t capacity);
+/* A merge admits a member without changing directory ownership or generations.
+ * Preparation only checks the new view. Commit updates the accepted senders. */
+bool mscpd_directory_merge(struct mscpd_directory_store *store, const struct mscpd_join *view,
+    const struct mscpd_dlm_directory *directory);
 void mscpd_directory_store_destroy(struct mscpd_directory_store *store);
 /* A valid registration returns DO_LOCAL or RETRY. An unknown sender or wrong
  * destination is a routing error and leaves the store unchanged. */

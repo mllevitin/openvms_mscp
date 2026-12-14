@@ -18,7 +18,7 @@ enum mscpd_join_phase {
 };
 
 enum mscpd_join_barrier {
-    MSCPD_JOIN_LOCAL_WORK, MSCPD_JOIN_WAIT_READY_REPLY, MSCPD_JOIN_WAIT_DOSTEP
+    MSCPD_JOIN_LOCAL_WORK, MSCPD_JOIN_WAIT_READY_REPLY, MSCPD_JOIN_WAIT_DOSTEP, MSCPD_JOIN_MERGE_COMPLETE
 };
 
 struct mscpd_cluster_member {
@@ -49,6 +49,9 @@ struct mscpd_join {
     enum mscpd_join_barrier barrier;
     uint32_t released_step, ready_response_id;
 };
+
+/* A merge finishes locally. A directory or full rebuild uses the numbered barriers. */
+bool mscpd_join_recovered(const struct mscpd_join *view);
 
 /* Compute the tentative IDs from a committed vector; a retry or cancellation
  * consumes neither ID. A free slot must have a known last sequence. */

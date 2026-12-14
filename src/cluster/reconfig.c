@@ -45,7 +45,7 @@ enum mscpd_wire_status mscpd_reconfig_begin(struct mscpd_reconfig *change, const
 {
     size_t slot = sender & UINT16_MAX;
     if (!change || !view || !highest_seen || !accepted || !slot || slot >= MSCPD_CLUSTER_SLOTS
-        || view->phase != MSCPD_JOIN_REBUILD || view->released_step != 12U
+        || !mscpd_join_recovered(view)
         || sender != view->members[slot].csid
         || memcmp(view->local.system_id, view->members[slot].identity.system_id, sizeof(view->local.system_id)) == 0) {
         return MSCPD_WIRE_INVALID;

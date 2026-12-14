@@ -26,7 +26,7 @@ struct mscpd_directory_store *mscpd_directory_store_create(const struct mscpd_jo
     const uint16_t weights[MSCPD_CLUSTER_SLOTS], size_t capacity)
 {
     const size_t max_capacity = (SIZE_MAX - sizeof(struct mscpd_directory_store)) / sizeof(struct directory_entry *);
-    if (view == NULL || view->phase != MSCPD_JOIN_REBUILD || view->released_step < 4U
+    if (view == NULL || view->phase != MSCPD_JOIN_REBUILD || (view->rebuild_type != 1U && view->released_step < 4U)
         || capacity == 0U || capacity > max_capacity) {
         return NULL;
     }
@@ -55,6 +55,30 @@ struct mscpd_directory_store *mscpd_directory_store_create(const struct mscpd_jo
     store->directory_sequence = view->directory_sequence;
     store->partial_sequence = view->partial_sequence;
     return store;
+}
+
+bool mscpd_directory_merge(struct mscpd_directory_store *store, const struct mscpd_join *view,
+    const struct mscpd_dlm_directory *directory)
+{
+    if (!store || !view || !directory || view->proposal.rebuild_type != 1U
+        || (view->phase != MSCPD_JOIN_PREPARED && view->phase != MSCPD_JOIN_REBUILD)
+        || store->rebuild_sequence != view->proposal.rebuild_sequence
+        || store->directory_sequence != view->proposal.directory_sequence
+        || store->partial_sequence != view->proposal.partial_sequence
+        || store->directory.count != directory->count) return false;
+    for (size_t i = 0U; i < directory->count; ++i) {
+        if (store->directory.ranges[i].csid != directory->ranges[i].csid
+            || store->directory.ranges[i].end != directory->ranges[i].end) return false;
+    }
+    size_t added = 0U;
+    for (size_t i = 1U; i < MSCPD_CLUSTER_SLOTS; ++i) {
+        if (store->members[i] == view->members[i].csid) continue;
+        if (store->members[i] || added || (view->members[i].csid & UINT16_MAX) != i) return false;
+        added = i;
+    }
+    if (!added) return false;
+    if (view->phase == MSCPD_JOIN_REBUILD) store->members[added] = view->members[added].csid;
+    return true;
 }
 
 void mscpd_directory_store_destroy(struct mscpd_directory_store *store)

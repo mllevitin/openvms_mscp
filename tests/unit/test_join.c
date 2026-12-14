@@ -432,6 +432,52 @@ static int test_directory_store(void)
     return 0;
 }
 
+static int test_directory_merge(void)
+{
+    const uint32_t local = 0x10001U, master = 0x20002U, entrant = 0x30003U;
+    struct mscpd_join view = {.phase = MSCPD_JOIN_REBUILD, .released_step = 12U,
+        .directory_sequence = 9U, .rebuild_type = 3U, .local = {{1U}, 12U}};
+    view.members[1].csid = local;
+    view.members[1].identity = view.local;
+    view.members[2].csid = master;
+    const uint16_t weights[MSCPD_CLUSTER_SLOTS] = {[1] = 3U};
+    struct mscpd_directory_store *store = mscpd_directory_store_create(&view, weights, 8U);
+    CHECK(store != NULL);
+    uint8_t name[] = "held";
+    struct mscpd_dlm_enter_dir key = {.directory_sequence = 9U, .name = {name, sizeof(name) - 1U}};
+    enum mscpd_dlm_dir_result result;
+    CHECK(mscpd_directory_enter(store, master, &key, &result) && result == MSCPD_DIR_DO_LOCAL);
+    struct mscpd_dlm_directory directory;
+    view.members[3].csid = entrant;
+    view.phase = MSCPD_JOIN_PREPARED;
+    view.proposal.rebuild_type = 1U;
+    view.proposal.directory_sequence = 9U;
+    CHECK(mscpd_directory_build(&view, weights, &directory));
+    CHECK(mscpd_directory_merge(store, &view, &directory));
+    CHECK(!mscpd_directory_enter(store, entrant, &key, &result));
+    view.phase = MSCPD_JOIN_REBUILD;
+    view.rebuild_type = 1U;
+    view.released_step = 0U;
+    ++directory.ranges[0].end;
+    CHECK(!mscpd_directory_merge(store, &view, &directory));
+    --directory.ranges[0].end;
+    ++view.proposal.directory_sequence;
+    CHECK(!mscpd_directory_merge(store, &view, &directory));
+    --view.proposal.directory_sequence;
+    view.members[2].csid += 0x10000U;
+    CHECK(!mscpd_directory_merge(store, &view, &directory));
+    view.members[2].csid = master;
+    CHECK(!mscpd_directory_enter(store, entrant, &key, &result));
+    CHECK(mscpd_directory_merge(store, &view, &directory));
+    CHECK(mscpd_directory_master(store, key.group, key.access_mode, key.name) == master);
+    CHECK(mscpd_directory_enter(store, entrant, &key, &result) && result == MSCPD_DIR_RETRY);
+    CHECK(!mscpd_join_recovered(&view));
+    view.barrier = MSCPD_JOIN_MERGE_COMPLETE;
+    CHECK(mscpd_join_recovered(&view) && view.released_step == 0U);
+    mscpd_directory_store_destroy(store);
+    return 0;
+}
+
 static int test_directory_routing(void)
 {
     struct mscpd_join view = {0};
@@ -1077,6 +1123,7 @@ int main(void)
     CHECK(test_admission() == 0);
     CHECK(test_replay() == 0);
     CHECK(test_directory() == 0);
+    CHECK(test_directory_merge() == 0);
     CHECK(test_directory_remaster() == 0);
     CHECK(test_directory_store() == 0);
     CHECK(test_directory_routing() == 0);
