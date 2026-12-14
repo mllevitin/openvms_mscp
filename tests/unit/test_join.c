@@ -939,10 +939,66 @@ static int test_transition_reservation(void)
     return 0;
 }
 
+static int test_outgoing_reservation(void)
+{
+    uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE + 1U], reply_bytes[sizeof(bytes)];
+    const struct mscpd_mut_span out = {bytes + 1U, sizeof(bytes) - 1U};
+    const struct mscpd_span sent = {out.data, out.size};
+    const struct mscpd_mut_span response = {reply_bytes + 1U, sizeof(reply_bytes) - 1U};
+    const struct mscpd_span reply = {response.data, response.size};
+    struct mscpd_cm_transition current = {15U, MSCPD_CM_IDLE_PHASE, 3U};
+    const struct mscpd_cm_stream stream = {.sent = UINT16_MAX, .received = 92U};
+    struct mscpd_cm_reservation pending = {0};
+    uint32_t highest = 15U;
+    const uint32_t member = UINT32_C(0x10002), id = UINT32_C(0x60301022);
+    enum mscpd_cm_reservation_result result;
+    uint64_t expiry = 0U;
+
+    CHECK(mscpd_cm_request_join_reservation(&pending, member, id, &stream, &current,
+        (struct mscpd_mut_span){out.data, out.size - 1U}) == MSCPD_WIRE_NO_SPACE);
+    CHECK(!pending.response_id);
+    CHECK(mscpd_cm_request_join_reservation(&pending, member, id, &stream, &current, out) == MSCPD_WIRE_OK);
+    CHECK(pending.member_csid == member && pending.response_id == id);
+    CHECK(mscpd_cm_request_join_reservation(&pending, member, id + 1U, &stream, &current, out) == MSCPD_WIRE_INVALID);
+    CHECK(sent.data[0] == 1U && sent.data[2] == 92U && sent.data[8] == 1U && sent.data[9] == 18U);
+    CHECK(sent.data[12] == 15U && sent.data[16] == 0x10U && sent.data[17] == 2U && !sent.data[18]);
+    CHECK(mscpd_cm_reserve_transition(&stream, sent, &current, 20U, 8U, &expiry, response) == MSCPD_WIRE_OK);
+    CHECK(reply.data[17] == 3U && reply.data[18] == 1U);
+    CHECK(mscpd_cm_finish_reservation(&pending, member, (struct mscpd_span){reply.data, reply.size - 1U},
+        &highest, &result) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_cm_finish_reservation(&pending, member, sent, &highest, &result) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_cm_finish_reservation(&pending, member + UINT32_C(0x10000), reply, &highest, &result) == MSCPD_WIRE_OK);
+    CHECK(result == MSCPD_CM_RESERVATION_STALE && pending.response_id == id && highest == 15U);
+    /* A new attempt supersedes an earlier, canceled request to the same member. */
+    pending = (struct mscpd_cm_reservation){0};
+    CHECK(mscpd_cm_request_join_reservation(&pending, member, id + 1U, &stream, &current, out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cm_finish_reservation(&pending, member, reply, &highest, &result) == MSCPD_WIRE_OK);
+    CHECK(result == MSCPD_CM_RESERVATION_STALE && pending.response_id == id + 1U && highest == 15U);
+    /* The original grant is still live at the responder, so the retry is refused. */
+    CHECK(mscpd_cm_reserve_transition(&stream, sent, &current, 20U, 9U, &expiry, response) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cm_finish_reservation(&pending, member, reply, &highest, &result) == MSCPD_WIRE_OK);
+    CHECK(result == MSCPD_CM_RESERVATION_DECLINED && !pending.response_id && highest == 15U);
+
+    uint32_t cases[][3] = {{15U, 20U, 21U}, {20U, 15U, 21U}, {20U, 20U, 21U},
+        {0U, UINT32_MAX, 1U}, {UINT32_MAX - 1U, 1U, 2U}, {UINT32_MAX, UINT32_MAX, 1U},
+        {0U, UINT32_C(0x80000000), UINT32_C(0x80000001)}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        highest = cases[i][0];
+        CHECK(mscpd_cm_request_join_reservation(&pending, member, id, &stream, &current, out) == MSCPD_WIRE_OK);
+        CHECK(mscpd_cm_reserve_transition(&stream, sent, &current, cases[i][1], expiry, &expiry, response) == MSCPD_WIRE_OK);
+        CHECK(mscpd_cm_finish_reservation(&pending, member, reply, &highest, &result) == MSCPD_WIRE_OK);
+        CHECK(result == MSCPD_CM_RESERVATION_GRANTED && !pending.response_id && highest == cases[i][2]);
+        CHECK(mscpd_cm_finish_reservation(&pending, member, reply, &highest, &result) == MSCPD_WIRE_OK);
+        CHECK(result == MSCPD_CM_RESERVATION_STALE && highest == cases[i][2]);
+    }
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_csid_allocation() == 0);
     CHECK(test_transition_reservation() == 0);
+    CHECK(test_outgoing_reservation() == 0);
     CHECK(test_quorum_transition() == 0);
     CHECK(test_cwlnm_inactive_reply() == 0);
     CHECK(test_quorum_messages() == 0);

@@ -181,6 +181,63 @@ static enum mscpd_wire_status begin_message(const struct mscpd_cm_stream *stream
     return MSCPD_WIRE_OK;
 }
 
+static void put_transition(struct mscpd_mut_span output, const struct mscpd_cm_transition *current)
+{
+    (void)mscpd_wire_write_le32(output, 12U, current->transaction);
+    output.data[16] = current->phase;
+    output.data[17] = current->code;
+}
+
+uint32_t mscpd_cm_next_transaction(uint32_t highest_seen)
+{
+    return highest_seen == UINT32_MAX ? 1U : highest_seen + 1U;
+}
+
+enum mscpd_wire_status mscpd_cm_request_join_reservation(struct mscpd_cm_reservation *pending,
+    uint32_t member_csid, uint32_t response_id, const struct mscpd_cm_stream *stream,
+    const struct mscpd_cm_transition *current, struct mscpd_mut_span request)
+{
+    if (!pending || pending->response_id || !member_csid || !response_id || !current
+        || current->phase != MSCPD_CM_IDLE_PHASE) return MSCPD_WIRE_INVALID;
+    enum mscpd_wire_status status = begin_message(stream, 1U, MSCPD_CM_RESLOCK, response_id, request);
+    if (status != MSCPD_WIRE_OK) return status;
+    /* The initiator selects JOIN before reserving; the transaction advances
+     * only after acquisition. */
+    const struct mscpd_cm_transition join = {current->transaction, current->phase, 2U};
+    put_transition(request, &join);
+    *pending = (struct mscpd_cm_reservation){member_csid, response_id};
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_cm_finish_reservation(struct mscpd_cm_reservation *pending,
+    uint32_t sender_csid, struct mscpd_span reply, uint32_t *highest_seen,
+    enum mscpd_cm_reservation_result *result)
+{
+    struct mscpd_cluster_header header;
+    if (!pending || !highest_seen || !result || !sender_csid || reply.size != MSCPD_CLUSTER_P27_MESSAGE_SIZE)
+        return MSCPD_WIRE_INVALID;
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(reply, &header);
+    if (status != MSCPD_WIRE_OK) return status;
+    if (!header.response || header.facility != 1U || header.function != MSCPD_CM_RESLOCK || !header.response_id)
+        return MSCPD_WIRE_INVALID;
+    if (pending->response_id != header.response_id || pending->member_csid != sender_csid) {
+        *result = MSCPD_CM_RESERVATION_STALE;
+        return MSCPD_WIRE_OK;
+    }
+    *pending = (struct mscpd_cm_reservation){0};
+    if (!(reply.data[18] & 1U)) {
+        *result = MSCPD_CM_RESERVATION_DECLINED;
+        return MSCPD_WIRE_OK;
+    }
+    uint32_t remote_highest;
+    (void)mscpd_wire_read_le32(reply, 20U, &remote_highest);
+    uint32_t highest = *highest_seen;
+    if ((highest - remote_highest) & UINT32_C(0x80000000)) highest = remote_highest;
+    *highest_seen = mscpd_cm_next_transaction(highest);
+    *result = MSCPD_CM_RESERVATION_GRANTED;
+    return MSCPD_WIRE_OK;
+}
+
 enum mscpd_wire_status mscpd_cm_reserve_transition(const struct mscpd_cm_stream *stream,
     struct mscpd_span request, const struct mscpd_cm_transition *current, uint32_t highest_seen,
     uint64_t now_ms, uint64_t *reserved_until_ms, struct mscpd_mut_span reply)
@@ -199,9 +256,7 @@ enum mscpd_wire_status mscpd_cm_reserve_transition(const struct mscpd_cm_stream 
     if (status != MSCPD_WIRE_OK) return status;
 
     bool granted = current->phase == MSCPD_CM_IDLE_PHASE && now_ms >= *reserved_until_ms;
-    (void)mscpd_wire_write_le32(reply, 12U, current->transaction);
-    reply.data[16] = current->phase;
-    reply.data[17] = current->code;
+    put_transition(reply, current);
     reply.data[18] = granted ? 1U : 0U;
     (void)mscpd_wire_write_le32(reply, 20U, highest_seen);
     if (granted) {

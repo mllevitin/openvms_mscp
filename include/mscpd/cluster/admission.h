@@ -46,6 +46,28 @@ struct mscpd_cm_transition {
 #define MSCPD_CM_IDLE_PHASE 0x10U
 #define MSCPD_CM_RESLOCK 18U
 
+/* One acquisition per local CM incarnation. The member CSID includes its
+ * generation. A competing accepted LOCK cancels by clearing this object.
+ * Discard it on send failure or loss of the peer incarnation. */
+struct mscpd_cm_reservation {
+    uint32_t member_csid, response_id;
+};
+
+enum mscpd_cm_reservation_result {
+    MSCPD_CM_RESERVATION_STALE, MSCPD_CM_RESERVATION_DECLINED, MSCPD_CM_RESERVATION_GRANTED
+};
+
+enum mscpd_wire_status mscpd_cm_request_join_reservation(struct mscpd_cm_reservation *pending,
+    uint32_t member_csid, uint32_t response_id, const struct mscpd_cm_stream *stream,
+    const struct mscpd_cm_transition *current, struct mscpd_mut_span request);
+/* An ACK starts the next transaction. A NAK or a canceled request leaves
+ * highest_seen intact. A reply reports the responder's own transition. */
+enum mscpd_wire_status mscpd_cm_finish_reservation(struct mscpd_cm_reservation *pending,
+    uint32_t sender_csid, struct mscpd_span reply, uint32_t *highest_seen,
+    enum mscpd_cm_reservation_result *result);
+/* A coordinator reserving itself uses the same allocation without a packet. */
+uint32_t mscpd_cm_next_transaction(uint32_t highest_seen);
+
 enum mscpd_wire_status mscpd_cm_reserve_transition(const struct mscpd_cm_stream *stream,
     struct mscpd_span request, const struct mscpd_cm_transition *current, uint32_t highest_seen,
     uint64_t now_ms, uint64_t *reserved_until_ms, struct mscpd_mut_span reply);
