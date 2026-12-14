@@ -8,6 +8,22 @@
 writable RA81 can be mounted. Do not enable the proposed profile until its
 recovery and interoperability tests pass.
 
+## Implementation status
+
+The [RA81 codec](../include/mscpd/storage/ra81.h) classifies nonempty
+physical ranges and validates one unpadded RCT copy in memory. A clean
+table must match the supplied 64-bit volume serial and have a unique LBN
+for every active mapping. Interrupted phases require recovery before the
+descriptors can be trusted. The validator deliberately returns
+`MSCPD_RCT_RECOVERY_REQUIRED` for these phases, even if the descriptors
+are incomplete. The image profile writes zeroes in unused control fields
+and rejects unsupported flags. Data in sector 1 and bytes after the
+terminator are opaque to the validator.
+
+Run `ctest --test-dir build -R ra81-rct --output-on-failure` after building.
+The image writer, persistent recovery, remapping and network profile remain
+pending. No daemon configuration selects this codec yet.
+
 ## Who owns a replacement
 
 The HSC owns bad block replacement (BBR). All hosts reach the same mapping

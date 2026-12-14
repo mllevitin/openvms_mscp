@@ -65,6 +65,7 @@ done
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/wire/dlm.c src/dlm/search.c src/dlm/process.c tests/unit/test_dlm_search.c -o "$build_dir/mscpd-dlm-search-tests"
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/wire/dlm.c src/dlm/resource.c src/dlm/master.c src/dlm/search.c src/dlm/process.c tests/unit/test_dlm_master.c -o "$build_dir/mscpd-dlm-master-tests"
 
+"$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/storage/ra81.c tests/storage/test_ra81.c -o "$build_dir/mscpd-ra81-tests"
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror -pthread src/storage/backend.c src/storage/block_backend.c src/storage/file_backend.c src/storage/optical_backend.c src/storage/range.c src/daemon/storage_worker.c tests/storage/test_storage.c -o "$build_dir/mscpd-storage-tests"
 
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/storage/backend.c src/storage/block_backend.c src/storage/file_backend.c src/storage/optical_backend.c src/storage/range.c tests/storage/test_block_backend.c -o "$build_dir/mscpd-block-storage-tests"
@@ -120,6 +121,7 @@ if [ "${MSCPD_BUILD_ONLY:-0}" != 1 ]; then
     run_test "$build_dir/mscpd-shutdown-tests"
     run_test "$build_dir/mscpd-unit-tests"
     run_test "$build_dir/mscpd-tmscp-wire-tests"
+    run_test "$build_dir/mscpd-ra81-tests"
     run_test "$build_dir/mscpd-storage-tests"
     run_test "$build_dir/mscpd-block-storage-tests"
     run_test "$build_dir/mscpd-optical-storage-tests"

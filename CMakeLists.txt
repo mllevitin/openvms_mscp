@@ -140,6 +140,7 @@ add_library(mscpd_storage STATIC
   src/storage/backend.c
   src/storage/file_backend.c
   src/storage/range.c
+  src/storage/ra81.c
 )
 # Block and optical devices use Linux ioctls; elsewhere only file images work.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -148,6 +149,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     src/storage/optical_backend.c)
 endif()
 target_include_directories(mscpd_storage PUBLIC include)
+target_link_libraries(mscpd_storage PUBLIC mscpd_wire)
 mscpd_set_warnings(mscpd_storage)
 mscpd_set_sanitizers(mscpd_storage)
 
@@ -399,6 +401,12 @@ if(BUILD_TESTING)
   )
   mscpd_set_warnings(mscpd-unit-tests)
   mscpd_set_sanitizers(mscpd-unit-tests)
+
+  add_executable(mscpd-ra81-tests tests/storage/test_ra81.c)
+  target_link_libraries(mscpd-ra81-tests PRIVATE mscpd_storage)
+  mscpd_set_warnings(mscpd-ra81-tests)
+  mscpd_set_sanitizers(mscpd-ra81-tests)
+  add_test(NAME ra81-rct COMMAND mscpd-ra81-tests)
 
   add_executable(mscpd-storage-tests tests/storage/test_storage.c)
   target_link_libraries(mscpd-storage-tests PRIVATE mscpd_daemon mscpd_storage Threads::Threads)
