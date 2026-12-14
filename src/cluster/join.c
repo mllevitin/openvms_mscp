@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Created by mlevitin & Codex.
  */
-#include "mscpd/cluster/join.h"
+#include "mscpd/cluster/admission.h"
 #include <string.h>
 
 static bool same_system(const struct mscpd_cluster_identity *a, const struct mscpd_cluster_identity *b)
@@ -324,6 +324,21 @@ enum mscpd_wire_status mscpd_join_prepare(struct mscpd_join *join, struct mscpd_
     return prepare_proposal(join, &proposal);
 }
 
+enum mscpd_wire_status mscpd_cm_begin_commit(struct mscpd_cm_commit *commit,
+    const struct mscpd_cm_descriptions *descriptions, struct mscpd_join *stage)
+{
+    if (!commit || commit->transaction || !descriptions || descriptions->phase != MSCPD_CM_DESC_COMPLETE
+        || !stage || stage->phase != MSCPD_JOIN_COLLECTING || !stage->transaction
+        || stage->transaction != descriptions->transaction || !same_incarnation(&stage->local, &stage->coordinator)
+        || (stage->proposal.rebuild_type != 1U && stage->proposal.rebuild_type != 3U))
+        return MSCPD_WIRE_INVALID;
+    enum mscpd_wire_status status = prepare_proposal(stage, &stage->proposal);
+    if (status == MSCPD_WIRE_OK) *commit = (struct mscpd_cm_commit){.transaction = stage->transaction};
+    return status;
+}
+
+static enum mscpd_wire_status commit_proposal(struct mscpd_join *join);
+
 enum mscpd_wire_status mscpd_join_phase_two(struct mscpd_join *join, struct mscpd_span input)
 {
     struct mscpd_cluster_header header;
@@ -340,6 +355,22 @@ enum mscpd_wire_status mscpd_join_phase_two(struct mscpd_join *join, struct mscp
     if (header.response_id != 0U) {
         return MSCPD_WIRE_INVALID;
     }
+    return commit_proposal(join);
+}
+
+enum mscpd_wire_status mscpd_cm_commit_local(const struct mscpd_cm_commit *commit,
+    const struct mscpd_cm_lock_sequence *locks, struct mscpd_join *stage)
+{
+    if (!commit || !locks || !stage || !locks->count || locks->count >= MSCPD_CLUSTER_SLOTS
+        || locks->canceling || locks->granted != locks->count || commit->transaction != locks->transaction
+        || commit->pending || commit->declined || commit->proposed != locks->count || commit->notified != locks->count
+        || stage->phase != MSCPD_JOIN_PREPARED || !stage->transaction || stage->transaction != commit->transaction
+        || !same_incarnation(&stage->local, &stage->coordinator)) return MSCPD_WIRE_INVALID;
+    return commit_proposal(stage);
+}
+
+static enum mscpd_wire_status commit_proposal(struct mscpd_join *join)
+{
     uint16_t full = join->proposal.rebuild_sequence;
     uint16_t directory = join->proposal.directory_sequence;
     uint16_t partial = join->proposal.partial_sequence;

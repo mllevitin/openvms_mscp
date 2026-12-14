@@ -832,8 +832,15 @@ committed generation and require no individual reply. The candidate's
 provisional slot is still free in the committed vector, so the candidate
 receives both its new CSID in DESC and the preceding generation in VEC.
 
-The CM library implements these operations. The active coordinator still
-needs to drive them through membership proposal and commit. The active Unix
+Phase one sends each locked remote participant a JOIN with its own response
+ID and send time. A refusal prevents commitment even if the remaining
+participants accept. When every recipient has accepted, the coordinator
+queues a PH2 notification on each remote stream and applies the same
+membership change locally. Directory recovery still has to finish before
+the new generation can serve requests.
+
+The CM library implements these rounds. The active Unix coordinator still
+needs to drive them from ENTER through commit and recovery. The active Unix
 candidate handles cancellation both before and after the first proposal.
 It retains its SCS connection and highest transaction number and schedules
 a new admission attempt after the short CM timeout.

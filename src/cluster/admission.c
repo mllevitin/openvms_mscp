@@ -476,6 +476,74 @@ enum mscpd_wire_status mscpd_cm_description_reply(struct mscpd_cm_descriptions *
     return MSCPD_WIRE_OK;
 }
 
+static bool commit_locked(const struct mscpd_cm_commit *commit, const struct mscpd_cm_lock_sequence *locks)
+{
+    return commit && locks && commit->transaction && commit->transaction == locks->transaction
+        && locks->count && locks->count < MSCPD_CLUSTER_SLOTS && locks->granted == locks->count
+        && !locks->canceling && commit->proposed <= locks->count;
+}
+
+enum mscpd_wire_status mscpd_cm_propose(struct mscpd_cm_commit *commit,
+    const struct mscpd_cm_lock_sequence *locks, const struct mscpd_join *stage,
+    uint32_t target, const struct mscpd_cm_stream *stream, uint32_t response_id,
+    uint64_t current_time, uint64_t time_differential, struct mscpd_mut_span output)
+{
+    if (!commit_locked(commit, locks) || !stage || !stream || !current_time || !response_id
+        || stage->phase != MSCPD_JOIN_PREPARED || stage->transaction != commit->transaction
+        || commit->proposed == locks->count || target != locks->target[commit->proposed])
+        return MSCPD_WIRE_INVALID;
+    for (size_t i = 0U; i < commit->proposed; ++i)
+        if (commit->response[i] == response_id) return MSCPD_WIRE_INVALID;
+    struct mscpd_cluster_join proposal = stage->proposal;
+    proposal.current_time = current_time;
+    proposal.time_differential = time_differential;
+    enum mscpd_wire_status status = mscpd_cluster_encode_join(&proposal,
+        mscpd_cm_next(stream->sent), stream->received, response_id, output);
+    if (status == MSCPD_WIRE_OK) {
+        commit->response[commit->proposed++] = response_id;
+        ++commit->pending;
+    }
+    return status;
+}
+
+enum mscpd_wire_status mscpd_cm_proposal_reply(struct mscpd_cm_commit *commit,
+    const struct mscpd_cm_lock_sequence *locks, uint32_t sender, struct mscpd_span input,
+    enum mscpd_cm_reply_result *result)
+{
+    if (!commit_locked(commit, locks) || !sender || !result || input.size != MSCPD_CLUSTER_P27_MESSAGE_SIZE)
+        return MSCPD_WIRE_INVALID;
+    struct mscpd_cluster_header header;
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(input, &header);
+    if (status != MSCPD_WIRE_OK) return status;
+    if (!header.response || header.facility != 1U || header.function != 9U || !header.response_id)
+        return MSCPD_WIRE_INVALID;
+    *result = MSCPD_CM_REPLY_STALE;
+    for (size_t i = 0U; i < commit->proposed; ++i) {
+        if (commit->response[i] != header.response_id || locks->target[i] != sender) continue;
+        commit->response[i] = 0U;
+        --commit->pending;
+        bool accepted = (input.data[18] & 1U) != 0U;
+        if (!accepted) commit->declined = true;
+        *result = accepted ? MSCPD_CM_REPLY_GRANTED : MSCPD_CM_REPLY_DECLINED;
+        break;
+    }
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_cm_phase_two(const struct mscpd_cm_commit *commit,
+    const struct mscpd_cm_lock_sequence *locks, uint32_t target,
+    const struct mscpd_cm_stream *stream, struct mscpd_mut_span output)
+{
+    if (!commit_locked(commit, locks) || commit->pending || commit->declined
+        || commit->proposed != locks->count || commit->notified >= locks->count
+        || target != locks->target[commit->notified]) return MSCPD_WIRE_INVALID;
+    enum mscpd_wire_status status = begin_message(stream, 1U, 10U, 0U, output);
+    if (status != MSCPD_WIRE_OK) return status;
+    const struct mscpd_cm_transition phase_two = {commit->transaction, 0x60U, 2U};
+    put_transition(output, &phase_two);
+    return MSCPD_WIRE_OK;
+}
+
 enum mscpd_wire_status mscpd_cm_reserve_transition(const struct mscpd_cm_stream *stream,
     struct mscpd_span request, const struct mscpd_cm_transition *current, uint32_t highest_seen,
     uint64_t now_ms, uint64_t *reserved_until_ms, struct mscpd_mut_span reply)

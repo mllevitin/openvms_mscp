@@ -123,6 +123,31 @@ enum mscpd_wire_status mscpd_cm_description_reply(struct mscpd_cm_descriptions *
     const struct mscpd_join *selected, uint32_t sender_csid, struct mscpd_span reply,
     enum mscpd_cm_reply_result *result);
 
+/* One vote per locked remote participant. A refusal waits for the remaining
+ * replies before UNLOCK. After a unanimous vote the decision is irrevocable.
+ * The caller counts a PH2 notification only once the stream owns its bytes. */
+struct mscpd_cm_commit {
+    uint32_t transaction;
+    size_t proposed, pending, notified;
+    uint32_t response[MSCPD_CLUSTER_SLOTS - 1U];
+    bool declined;
+};
+
+enum mscpd_wire_status mscpd_cm_begin_commit(struct mscpd_cm_commit *commit,
+    const struct mscpd_cm_descriptions *descriptions, struct mscpd_join *stage);
+enum mscpd_wire_status mscpd_cm_propose(struct mscpd_cm_commit *commit,
+    const struct mscpd_cm_lock_sequence *locks, const struct mscpd_join *stage,
+    uint32_t target, const struct mscpd_cm_stream *stream, uint32_t response_id,
+    uint64_t current_time, uint64_t time_differential, struct mscpd_mut_span output);
+enum mscpd_wire_status mscpd_cm_proposal_reply(struct mscpd_cm_commit *commit,
+    const struct mscpd_cm_lock_sequence *locks, uint32_t sender, struct mscpd_span input,
+    enum mscpd_cm_reply_result *result);
+enum mscpd_wire_status mscpd_cm_phase_two(const struct mscpd_cm_commit *commit,
+    const struct mscpd_cm_lock_sequence *locks, uint32_t target,
+    const struct mscpd_cm_stream *stream, struct mscpd_mut_span output);
+enum mscpd_wire_status mscpd_cm_commit_local(const struct mscpd_cm_commit *commit,
+    const struct mscpd_cm_lock_sequence *locks, struct mscpd_join *stage);
+
 enum mscpd_wire_status mscpd_cm_reserve_transition(const struct mscpd_cm_stream *stream,
     struct mscpd_span request, const struct mscpd_cm_transition *current, uint32_t highest_seen,
     uint64_t now_ms, uint64_t *reserved_until_ms, struct mscpd_mut_span reply);

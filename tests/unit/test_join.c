@@ -1191,6 +1191,81 @@ static int test_coordinator_descriptions(void)
     CHECK(mscpd_cm_slots_complete(&candidate) && candidate.previous_sequence[255] == 0x1234U);
     CHECK(candidate.previous_sequence[7] == 2U && (candidate.vector_received[0] & 0x80U));
     CHECK(mscpd_cm_describe(&state, &selected, &stream, 0U, out) == MSCPD_WIRE_INVALID);
+
+    selected.coordinator = selected.local;
+    selected.phase = MSCPD_JOIN_COLLECTING;
+    selected.transaction = locks.transaction;
+    selected.proposal = (struct mscpd_cluster_join){
+        .transaction = locks.transaction, .member_map = {0x94U}, .quorum = 2U,
+        .membership_sequence = 50U, .rebuild_type = 3U, .next_csid = 8U, .next_node = 514U
+    };
+    candidate.local = selected.members[7].identity;
+    candidate.coordinator = selected.local;
+    struct mscpd_join previous = {
+        .phase = MSCPD_JOIN_REBUILD, .transaction = 20U, .released_step = 12U,
+        .local = selected.members[4].identity
+    };
+    previous.members[2] = selected.members[2];
+    previous.members[4] = selected.members[4];
+    incumbent.base_transaction = previous.transaction;
+    incumbent.staged.members[2] = previous.members[2];
+    incumbent.staged.members[4] = previous.members[4];
+    incumbent.staged.local = previous.local;
+    incumbent.staged.coordinator = selected.local;
+    struct mscpd_cm_commit decision = {0};
+    struct mscpd_cm_descriptions unfinished = state;
+    unfinished.phase = MSCPD_CM_DESC_VECTOR;
+    CHECK(mscpd_cm_begin_commit(&decision, &unfinished, &selected) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_cm_begin_commit(&decision, &state, &selected) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cm_begin_commit(&decision, &state, &selected) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_cm_commit_local(&decision, &locks, &selected) == MSCPD_WIRE_INVALID);
+    for (size_t i = 0U; i < locks.count; ++i) {
+        uint32_t target = locks.target[i];
+        CHECK(mscpd_cm_propose(&decision, &locks, &selected, target, &stream,
+            11U + (uint32_t)i, 123U + i, 9U, out) == MSCPD_WIRE_OK);
+        CHECK(mscpd_cluster_decode_header(sent, &request[i]) == MSCPD_WIRE_OK);
+        if (target == joining) {
+            CHECK(mscpd_join_prepare(&candidate, sent) == MSCPD_WIRE_OK);
+            CHECK(candidate.proposal.current_time == 123U + i && candidate.proposal.time_differential == 9U);
+        } else {
+            CHECK(mscpd_addition_prepare(&incumbent, &previous, self, sent) == MSCPD_WIRE_OK);
+        }
+    }
+    CHECK(decision.pending == 2U && !previous.members[7].csid);
+    struct mscpd_cm_commit rejected = decision;
+    CHECK(mscpd_cm_phase_two(&decision, &locks, locks.target[0], &stream, out) == MSCPD_WIRE_INVALID);
+    for (size_t i = locks.count; i > 0U;) {
+        --i;
+        uint32_t target = locks.target[i];
+        struct mscpd_join *receiver = target == joining ? &candidate : &incumbent.staged;
+        CHECK(mscpd_cm_join_response(receiver, &stream, &request[i], i == 0U, reply_out) == MSCPD_WIRE_OK);
+        CHECK(mscpd_cm_proposal_reply(&rejected, &locks, target, reply, &result) == MSCPD_WIRE_OK);
+        CHECK(result == (i == 0U ? MSCPD_CM_REPLY_GRANTED : MSCPD_CM_REPLY_DECLINED));
+        CHECK(mscpd_cm_join_response(receiver, &stream, &request[i], true, reply_out) == MSCPD_WIRE_OK);
+        CHECK(mscpd_cm_proposal_reply(&decision, &locks, self, reply, &result) == MSCPD_WIRE_OK);
+        CHECK(result == MSCPD_CM_REPLY_STALE);
+        CHECK(mscpd_cm_proposal_reply(&decision, &locks, target, reply, &result) == MSCPD_WIRE_OK);
+        CHECK(result == MSCPD_CM_REPLY_GRANTED);
+        CHECK(mscpd_cm_proposal_reply(&decision, &locks, target, reply, &result) == MSCPD_WIRE_OK);
+        CHECK(result == MSCPD_CM_REPLY_STALE && decision.pending == i);
+    }
+    CHECK(rejected.declined && !rejected.pending);
+    CHECK(mscpd_cm_phase_two(&rejected, &locks, locks.target[0], &stream, out) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_cm_commit_local(&rejected, &locks, &selected) == MSCPD_WIRE_INVALID);
+    for (size_t i = 0U; i < locks.count; ++i) {
+        uint32_t target = locks.target[i];
+        CHECK(mscpd_cm_commit_local(&decision, &locks, &selected) == MSCPD_WIRE_INVALID);
+        CHECK(mscpd_cm_phase_two(&decision, &locks, target, &stream, out) == MSCPD_WIRE_OK);
+        if (target == joining) CHECK(mscpd_join_phase_two(&candidate, sent) == MSCPD_WIRE_OK);
+        else CHECK(mscpd_addition_commit(&incumbent, &previous, self, sent) == MSCPD_WIRE_OK);
+        ++decision.notified;
+    }
+    CHECK(mscpd_cm_commit_local(&decision, &locks, &selected) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cm_commit_local(&decision, &locks, &selected) == MSCPD_WIRE_INVALID);
+    CHECK(selected.membership_sequence == 51U && candidate.membership_sequence == 51U
+        && previous.membership_sequence == 51U && previous.members[7].csid == joining);
+    CHECK(selected.directory_sequence == 1U && selected.partial_sequence == 1U);
+    CHECK(!mscpd_join_recovered(&selected) && !mscpd_join_recovered(&candidate) && !mscpd_join_recovered(&previous));
     return 0;
 }
 
