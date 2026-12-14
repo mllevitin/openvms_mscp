@@ -2052,6 +2052,21 @@ static void test_removable_unit_characteristics(void)
         UINT16_C(0x4009)));
     CHECK(mscpd_mscp_target_host_unit_online(target, test_host,
         UINT16_C(0x4001)));
+    CHECK(!mscpd_mscp_target_set_removable_media(target, 0x4001U, 0U));
+    CHECK(!mscpd_mscp_target_set_removable_media(target, 0x4009U, 1024U));
+    end = controller_command(target, 0x9903U, 0x4009U, 0x08U, 0U);
+    CHECK(end.header.modifier_status == 0U);
+    CHECK(mscpd_mscp_target_set_removable_media(target, 0x4009U, 0U));
+    end = controller_command(target, 0x9904U, 0x4009U, 0x03U, 1U);
+    CHECK(end.header.unit == 0x4009U && end.header.modifier_status == 0x23U);
+    end = controller_command(target, 0x9905U, 0x4009U, 0x09U, 0U);
+    CHECK(end.header.modifier_status == 0x23U && end.unit_characteristics.unit_size == 0U);
+    CHECK(!mscpd_mscp_target_set_removable_media(target, 0x4009U, UINT64_MAX));
+    CHECK(mscpd_mscp_target_set_removable_media(target, 0x4009U, 1024U));
+    end = controller_command(target, 0x9906U, 0x4009U, 0x09U, 0U);
+    CHECK(end.header.modifier_status == 0U && end.unit_characteristics.unit_size == 1024U);
+    CHECK(!mscpd_mscp_target_set_removable_media(target, 0x4009U, 0U));
+    CHECK(mscpd_mscp_target_host_unit_online(target, test_host, 0x4001U));
     mscpd_mscp_target_destroy(target);
 }
 

@@ -7946,6 +7946,14 @@ static bool initialise_mscp_runtime(struct active_runtime *runtime)
     for (size_t index = 0U; index < runtime->unit_count; ++index) {
         struct active_unit *unit = &runtime->units[index];
 
+        if (unit->info.block_count == 0U
+            && !mscpd_mscp_target_set_removable_media(runtime->mscp,
+                mscpd_mscp_target_wire_unit(runtime->mscp, unit->unit_number), 0U)) {
+            (void)fprintf(stderr, "Unit %u rejects an empty drive\n",
+                (unsigned int)unit->unit_number);
+            destroy_mscp_runtime(runtime);
+            return false;
+        }
         if (mscpd_storage_worker_start(unit->storage,
                 MSCPD_STORAGE_WORKER_MAX_JOBS, &unit->worker,
                 &saved_error) != MSCPD_STORAGE_WORKER_OK) {

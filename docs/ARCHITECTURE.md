@@ -276,6 +276,11 @@ cluster services.
 - File images use an exclusive cooperative lock. Fixed block devices use
   an exclusive open and check capacity and device identity. Arrange exclusive
   use at the host level, including by other programs that ignore locks.
+- Linux optical drives with no disc or an open tray have zero addressable
+  blocks. The daemon keeps the exclusive device descriptor and advertises
+  the drive in GET UNIT STATUS. ONLINE reports OFFLINE with the no-volume
+  subcode. A missing device or a failing status query still fails startup.
+  A capacity of zero on a drive reporting a loaded disc is invalid.
 - A changed optical disc invalidates that unit's media state. Reopen the
   daemon after dismounting and checking the replacement media. A changed
   block or tape backend can require a new process. Device nodes are chosen

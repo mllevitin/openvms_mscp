@@ -102,6 +102,8 @@ devices:
       path: "/dev/disk/by-id/wwn-DEVICE_ID"
 
   # A removable optical device is always presented read-only.
+  # An empty drive or open tray is valid at startup. The drive must exist.
+  # OpenVMS can discover the unit before a disc is available.
   # - service: "mscp"
   #   unit: 3
   #   access: "read-only"

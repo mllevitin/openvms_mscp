@@ -55,12 +55,15 @@ static bool info_valid(
         || !mode_valid(info->mode)
         || info->identity.type == MSCPD_STORAGE_IDENTITY_INVALID
         || info->block_size != MSCPD_STORAGE_BLOCK_SIZE
-        || info->size == 0U || info->size > MSCPD_STORAGE_MAX_BACKEND_SIZE
+        || info->size > MSCPD_STORAGE_MAX_BACKEND_SIZE
         || info->size % info->block_size != 0U
         || info->block_count != info->size / info->block_size
-        || info->block_count == 0U
+        || (info->block_count == 0U
+            && (info->type != MSCPD_STORAGE_BACKEND_OPTICAL_DEVICE
+                || info->mode != MSCPD_STORAGE_READ_ONLY
+                || info->media_type != MSCPD_STORAGE_MEDIA_REMOVABLE))
         || info->block_count > (uint64_t)UINT32_MAX + UINT64_C(1)
-        || info->maximum_lbn != (uint32_t)(info->block_count - 1U)
+        || info->maximum_lbn != (info->block_count ? (uint32_t)(info->block_count - 1U) : 0U)
         || (info->capabilities & ~(MSCPD_STORAGE_CAP_READ
             | MSCPD_STORAGE_CAP_WRITE | MSCPD_STORAGE_CAP_SYNCHRONIZE)) != 0U
         || (info->capabilities & MSCPD_STORAGE_CAP_READ) == 0U
@@ -172,6 +175,14 @@ struct mscpd_storage_result mscpd_storage_open_with_io(
     };
     return mscpd_file_backend_open(&config, io, io_context, storage);
 }
+
+#ifndef __linux__
+struct mscpd_storage_result mscpd_storage_refresh_optical(struct mscpd_storage *storage)
+{
+    (void)storage;
+    return mscpd_storage_make_result(MSCPD_STORAGE_UNSUPPORTED, 0U, ENOTSUP);
+}
+#endif
 
 struct mscpd_storage_result mscpd_storage_info(
     const struct mscpd_storage *storage,

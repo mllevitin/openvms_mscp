@@ -200,6 +200,11 @@ read-only and opens `/var/lib/mscpd` for writes, subject to its ordinary
 Linux permissions. Reload systemd and apply the change using the stop and
 start procedure below. An optical backend always remains read-only.
 
+The Linux optical drive can start with its tray open or empty. In this
+state OpenVMS can list the drive as online while MOUNT reports
+`%MOUNT-F-MEDOFL`. This means the controller is reachable and has no
+volume available. A missing device path still fails preflight.
+
 OpenVMS coordinates Files-11 access within the cluster. Keep the backing
 storage unavailable to other writers. A file image's cooperative lock
 depends on other processes honoring it. A writable tape remains exclusive

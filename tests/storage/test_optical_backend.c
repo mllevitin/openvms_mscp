@@ -57,6 +57,7 @@ struct fake_optical {
     unsigned int flock_eintr;
     size_t pread_limit;
     bool pread_zero;
+    bool change_on_read;
     bool remove_path_on_pread_error;
     bool opened;
     bool locked;
@@ -118,14 +119,14 @@ static int fake_open(void *context, const char *path, int flags)
         return -1;
     }
     fake->opened = true;
-    return TEST_FD;
+    return (flags & O_EXCL) != 0 ? TEST_FD : TEST_FD + 1;
 }
 
 static int fake_fstat(void *context, int fd, struct stat *status)
 {
     struct fake_optical *fake = context;
 
-    CHECK(fd == TEST_FD);
+    CHECK(fd == TEST_FD || fd == TEST_FD + 1);
     if (fake->fstat_error != 0) {
         errno = fake->fstat_error;
         return -1;
@@ -229,6 +230,9 @@ static ssize_t fake_pread(
     if ((uint64_t)count > fake->size - (uint64_t)offset) {
         count = (size_t)(fake->size - (uint64_t)offset);
     }
+    if (fake->change_on_read) {
+        fake->changed = 1;
+    }
     memcpy(buffer, fake->data + (size_t)offset, count);
     return (ssize_t)count;
 }
@@ -261,8 +265,10 @@ static int fake_close(void *context, int fd)
 {
     struct fake_optical *fake = context;
 
-    CHECK(fd == TEST_FD);
-    fake->closed = true;
+    CHECK(fd == TEST_FD || fd == TEST_FD + 1);
+    if (fd == TEST_FD) {
+        fake->closed = true;
+    }
     if (fake->close_error != 0) {
         errno = fake->close_error;
         return -1;
@@ -393,7 +399,7 @@ static void test_open_rejections(void)
     CHECK(result.saved_errno == ENOTSUP && fake.closed);
 
     fake_init(&fake, UINT64_C(0x0b02));
-    fake.drive_status = CDS_NO_DISC;
+    fake.drive_status = CDS_DRIVE_NOT_READY;
     result = open_fake(&fake, &storage);
     CHECK(result.status == MSCPD_STORAGE_IO);
     CHECK(result.saved_errno == ENOMEDIUM && fake.closed);
@@ -505,6 +511,58 @@ static void test_read_fault_classification(void)
     CHECK(mscpd_storage_close(&storage).status == MSCPD_STORAGE_OK);
 }
 
+static void test_operator_refresh(void)
+{
+    struct fake_optical fake;
+    struct mscpd_storage *storage = NULL;
+    struct mscpd_storage_info info;
+    uint8_t bytes[512];
+
+    fake_init(&fake, UINT64_C(0x0b04));
+    fake.drive_status = CDS_NO_DISC;
+    CHECK(open_fake(&fake, &storage).status == MSCPD_STORAGE_OK);
+    CHECK(mscpd_storage_info(storage, &info).status == MSCPD_STORAGE_OK);
+    CHECK(info.block_count == 0U && info.size == 0U && fake.size_calls == 0U);
+    CHECK(fake.locked && !fake.closed);
+    fake.drive_status = CDS_DISC_OK;
+    fake.changed = 1;
+    CHECK(mscpd_storage_read_exact(storage, 0U, bytes, sizeof(bytes)).status
+        != MSCPD_STORAGE_OK);
+    CHECK(mscpd_storage_refresh_optical(storage).status == MSCPD_STORAGE_OK);
+    CHECK(mscpd_storage_info(storage, &info).status == MSCPD_STORAGE_OK);
+    CHECK(info.block_count == 8U && info.maximum_lbn == 7U && fake.locked && !fake.closed);
+    CHECK(mscpd_storage_read_exact(storage, 0U, bytes, sizeof(bytes)).status == MSCPD_STORAGE_OK);
+    fake.change_on_read = true;
+    CHECK(mscpd_storage_read_exact(storage, 0U, bytes, sizeof(bytes)).status
+        == MSCPD_STORAGE_MEDIA_CHANGED);
+    fake.change_on_read = false;
+    fake.data[0] = 42U;
+    CHECK(mscpd_storage_read_exact(storage, 0U, bytes, sizeof(bytes)).status
+        == MSCPD_STORAGE_MEDIA_CHANGED);
+    CHECK(mscpd_storage_refresh_optical(storage).status == MSCPD_STORAGE_OK);
+    CHECK(mscpd_storage_read_exact(storage, 0U, bytes, sizeof(bytes)).status == MSCPD_STORAGE_OK);
+    CHECK(bytes[0] == 42U);
+    fake.size = TEST_SIZE / 2U;
+    fake.size_error = EIO;
+    CHECK(mscpd_storage_refresh_optical(storage).status == MSCPD_STORAGE_IO);
+    CHECK(mscpd_storage_read_exact(storage, 0U, bytes, sizeof(bytes)).status
+        == MSCPD_STORAGE_MEDIA_CHANGED);
+    fake.size_error = 0;
+    CHECK(mscpd_storage_refresh_optical(storage).status == MSCPD_STORAGE_OK);
+    CHECK(mscpd_storage_info(storage, &info).status == MSCPD_STORAGE_OK);
+    CHECK(info.block_count == 4U && info.maximum_lbn == 3U);
+    fake.drive_status = CDS_TRAY_OPEN;
+    CHECK(mscpd_storage_refresh_optical(storage).status == MSCPD_STORAGE_OK);
+    CHECK(mscpd_storage_info(storage, &info).status == MSCPD_STORAGE_OK);
+    CHECK(info.block_count == 0U && fake.locked && !fake.closed);
+    fake.fd_device++;
+    CHECK(mscpd_storage_refresh_optical(storage).status == MSCPD_STORAGE_BACKEND_CHANGED);
+    fake.fd_device--;
+    CHECK(mscpd_storage_refresh_optical(storage).status == MSCPD_STORAGE_BACKEND_CHANGED);
+    CHECK(mscpd_storage_close(&storage).status == MSCPD_STORAGE_OK);
+    CHECK(!fake.locked && fake.closed);
+}
+
 static void test_identity(void)
 {
     struct fake_optical first;
@@ -543,6 +601,7 @@ int main(void)
     test_media_and_device_changes();
     test_read_fault_classification();
     test_identity();
+    test_operator_refresh();
 
     (void)printf("optical backend checks: %u, failures: %u\n", checks, failures);
     return failures == 0U ? 0 : 1;

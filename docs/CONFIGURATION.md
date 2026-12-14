@@ -113,7 +113,7 @@ field on optical and tape units.
 | --- | --- | --- |
 | `file-image` | MSCP | An existing regular file with positive size aligned to 512 bytes. The daemon presents the file as an opaque disk image. |
 | `block-device` | MSCP | A Linux block device with fixed media, including a disk or an FC LUN exposed by Linux. Use an administrator-selected stable path such as a `/dev/disk/by-id/` alias. The daemon checks device identity and claims the device at open. |
-| `optical-device` | MSCP | A Linux optical block device, for example `/dev/sr0`. Insert a readable disc before startup. The backend uses Linux CD-ROM status and media-change interfaces. |
+| `optical-device` | MSCP | A Linux optical block device, for example `/dev/sr0`. The drive may start empty or with its tray open. It must be present and respond to status requests. The backend uses Linux CD-ROM status and media-change interfaces. |
 | `tape-device` | TMSCP | A non-rewinding Linux tape character device, for example `/dev/nst0` or a stable `-nst` alias. The drive may start empty if its driver can open it and report the media status. Tape position is shared by the hardware, so only one client owns a tape unit at a time. |
 
 For writable disk images under systemd, install the opt-in drop-in described
@@ -228,8 +228,7 @@ the size of an image in service.
 
 Start from the read-only profile. Remove an entire device entry if its
 backend is absent. In the mixed template, replace placeholder paths with
-actual local paths. Uncomment the optical entry only when the drive and
-disc are available. On Linux, confirm the exact identity and type of each
+actual local paths. Uncomment the optical entry when the drive is available. On Linux, confirm the exact identity and type of each
 storage device before serving it to a client.
 
 ## Validation and diagnostic CLI

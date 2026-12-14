@@ -235,6 +235,9 @@ bool mscpd_mscp_target_host_online(
 uint16_t mscpd_mscp_target_wire_unit(const struct mscpd_mscp_target *target,
     uint16_t unit_number);
 /* Copy one unit's configuration, addressed by its wire unit number. */
+/* Zero blocks marks the drive empty. Refuse while any host or I/O owns it. */
+bool mscpd_mscp_target_set_removable_media(struct mscpd_mscp_target *target,
+    uint16_t wire_unit, uint64_t blocks);
 bool mscpd_mscp_target_unit_config(
     const struct mscpd_mscp_target *target,
     uint16_t wire_unit,
