@@ -35,6 +35,9 @@ struct mscpd_directory_store *mscpd_directory_store_create(const struct mscpd_jo
  * Preparation only checks the new view. Commit updates the accepted senders. */
 bool mscpd_directory_merge(struct mscpd_directory_store *store, const struct mscpd_join *view,
     const struct mscpd_dlm_directory *directory);
+/* A partial rebuild retains ranges and the registrations of surviving masters. */
+bool mscpd_directory_partial(struct mscpd_directory_store *store, const struct mscpd_join *view,
+    const struct mscpd_dlm_directory *directory);
 void mscpd_directory_store_destroy(struct mscpd_directory_store *store);
 /* A valid registration returns DO_LOCAL or RETRY. An unknown sender or wrong
  * destination is a routing error and leaves the store unchanged. */

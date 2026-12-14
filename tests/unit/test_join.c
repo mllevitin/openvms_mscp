@@ -474,6 +474,28 @@ static int test_directory_merge(void)
     CHECK(!mscpd_join_recovered(&view));
     view.barrier = MSCPD_JOIN_MERGE_COMPLETE;
     CHECK(mscpd_join_recovered(&view) && view.released_step == 0U);
+
+    uint8_t other_name[] = "other";
+    struct mscpd_dlm_enter_dir other = {.directory_sequence = 9U, .name = {other_name, sizeof(other_name) - 1U}};
+    CHECK(mscpd_directory_enter(store, entrant, &other, &result) && result == MSCPD_DIR_DO_LOCAL);
+    view.rebuild_type = 2U;
+    view.released_step = 4U;
+    view.members[3].csid = 0U;
+    CHECK(!mscpd_directory_partial(store, &view, &directory));
+    ++view.partial_sequence;
+    ++directory.ranges[0].end;
+    CHECK(!mscpd_directory_partial(store, &view, &directory));
+    --directory.ranges[0].end;
+    view.members[2].csid += 0x10000U;
+    CHECK(!mscpd_directory_partial(store, &view, &directory));
+    view.members[2].csid = master;
+    CHECK(mscpd_directory_master(store, other.group, other.access_mode, other.name) == entrant);
+    CHECK(mscpd_directory_partial(store, &view, &directory));
+    CHECK(!mscpd_directory_master(store, other.group, other.access_mode, other.name));
+    CHECK(mscpd_directory_master(store, key.group, key.access_mode, key.name) == master);
+    CHECK(!mscpd_directory_enter(store, entrant, &other, &result));
+    CHECK(mscpd_directory_enter(store, master, &other, &result) && result == MSCPD_DIR_DO_LOCAL);
+    CHECK(!mscpd_directory_partial(store, &view, &directory));
     mscpd_directory_store_destroy(store);
     return 0;
 }
@@ -568,27 +590,51 @@ static int test_reconfig(uint8_t rebuild, bool abort)
         msg[55] = 14;
         msg[28] = 3;
         msg[29] = 3;
-        CHECK(mscpd_reconfig_directory(&dir, &view, remote, reachable, 3U, input, &accepted)
+        CHECK(mscpd_reconfig_reachable(&dir, &view, remote, reachable, 3U, input, &accepted)
             == MSCPD_WIRE_OK && !accepted);
         msg[55] = 10;
-        CHECK(mscpd_reconfig_directory(&dir, &view, remote, all, 3U, input, &accepted)
+        CHECK(mscpd_reconfig_reachable(&dir, &view, remote, all, 3U, input, &accepted)
             == MSCPD_WIRE_OK && !accepted);
         msg[55] = 14;
         msg[48] = MSCPD_CM_PROPOSE_DISK_VOTE;
         msg[26] = 1;
         view.disk_vote_limit = 1;
-        CHECK(mscpd_reconfig_directory(&dir, &view, remote, all, 3U, input, &accepted)
+        CHECK(mscpd_reconfig_reachable(&dir, &view, remote, all, 3U, input, &accepted)
             == MSCPD_WIRE_OK && !accepted);
         view.members[1].quorum_file_active = true;
-        CHECK(mscpd_reconfig_directory(&dir, &view, remote, all, 3U, input, &accepted)
+        CHECK(mscpd_reconfig_reachable(&dir, &view, remote, all, 3U, input, &accepted)
             == MSCPD_WIRE_OK && !accepted);
         msg[29] = 4;
-        CHECK(mscpd_reconfig_directory(&dir, &view, remote, all, 3U, input, &accepted)
+        CHECK(mscpd_reconfig_reachable(&dir, &view, remote, all, 3U, input, &accepted)
             == MSCPD_WIRE_OK && accepted && dir.phase == MSCPD_RECONFIG_PREPARED);
         CHECK(view.transaction == 7U && view.released_step == 12U);
         msg[26] = 3; msg[28] = 2; msg[29] = 2; msg[48] = 0;
         view.members[1].quorum_file_active = false;
         view.disk_vote_limit = 0;
+    }
+    {
+        struct mscpd_reconfig subset = change;
+        const uint8_t without_local[MSCPD_CLUSTER_VECTOR_BYTES] = {2};
+        const uint8_t without_sender[MSCPD_CLUSTER_VECTOR_BYTES] = {8};
+        msg[55] = 2;
+        CHECK(mscpd_reconfig_reachable(&subset, &view, remote, without_local, 2U, input, &accepted)
+            == MSCPD_WIRE_OK && !accepted);
+        msg[55] = 8;
+        CHECK(mscpd_reconfig_reachable(&subset, &view, remote, without_sender, 2U, input, &accepted)
+            == MSCPD_WIRE_OK && !accepted);
+        msg[55] = 10;
+        view.members[2].quorum_file_active = true;
+        view.disk_vote_limit = 3;
+        msg[48] = MSCPD_CM_PROPOSE_DISK_VOTE;
+        msg[29] = 5;
+        CHECK(mscpd_reconfig_reachable(&subset, &view, remote, reachable, 2U, input, &accepted)
+            == MSCPD_WIRE_OK && !accepted);
+        view.members[2].quorum_file_active = false;
+        view.disk_vote_limit = 0;
+        msg[48] = 0; msg[29] = 2;
+        CHECK(mscpd_reconfig_reachable(&subset, &view, remote, reachable, 2U, input, &accepted)
+            == MSCPD_WIRE_OK && accepted == (rebuild == 2U || rebuild == 3U));
+        CHECK(view.members[2].csid == 0x80002 && view.released_step == 12);
     }
     msg[55] = 14; /* The coordinator proposes a path the receiver has lost. */
     CHECK(mscpd_reconfig_prepare(&change, &view, remote, nodes, input, &accepted) == MSCPD_WIRE_OK && !accepted);

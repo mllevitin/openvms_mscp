@@ -105,6 +105,8 @@ static int tree_test(void)
     CHECK(!mscpd_master_next(&t.master,&recipient,&grant));
     CHECK(tree_release(&t,2,13,b_other) && tree_release(&t,1,11,al) && tree_release(&t,2,11,bl));
     CHECK(t.master.root.children == 1 && tree_release(&t,2,12,b_right) && !t.master.root.first_child);
+    CHECK(mscpd_master_has_member(&t.master, 1U) && mscpd_master_has_member(&t.master, 2U));
+    CHECK(!mscpd_master_has_member(&t.master, 0x10001U));
     CHECK(tree_release(&t,1,10,ar) && tree_release(&t,2,10,br) && !t.master.copies);
     mscpd_master_destroy(&t.master);
     return 0;

@@ -34,6 +34,13 @@ struct mscpd_master_copy {
     bool has_prior_grant;
 };
 
+bool mscpd_master_has_member(const struct mscpd_dlm_master *master, uint32_t csid)
+{
+    for (const struct mscpd_master_copy *copy = master->copies; copy; copy = copy->next)
+        if (copy->member == csid) return true;
+    return false;
+}
+
 static void schedule_grants(struct mscpd_dlm_master *master, struct mscpd_master_resource *node)
 {
     if (!node->scheduled && (node->locks.waiting.first || node->locks.converting.first)) {

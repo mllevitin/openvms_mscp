@@ -38,7 +38,7 @@ enum mscpd_wire_status mscpd_reconfig_topology(struct mscpd_reconfig *change, ui
 enum mscpd_wire_status mscpd_reconfig_prepare(struct mscpd_reconfig *change, const struct mscpd_join *view,
     uint32_t sender, const struct mscpd_reconfig_node nodes[MSCPD_CLUSTER_SLOTS],
     struct mscpd_span input, bool *accepted);
-enum mscpd_wire_status mscpd_reconfig_directory(struct mscpd_reconfig *change,
+enum mscpd_wire_status mscpd_reconfig_reachable(struct mscpd_reconfig *change,
     const struct mscpd_join *view, uint32_t sender, const uint8_t reachable[MSCPD_CLUSTER_VECTOR_BYTES],
     uint16_t node_votes, struct mscpd_span input, bool *accepted);
 enum mscpd_wire_status mscpd_reconfig_finish(struct mscpd_reconfig *change, struct mscpd_join *view,

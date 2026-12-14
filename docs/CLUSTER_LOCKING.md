@@ -742,8 +742,24 @@ quorum disk. An active voting disk contributes its votes once for a group with a
 Tests cover every directed four-node topology with the coordinator link
 present. On both Unix platforms, replaying an OpenVMS exchange accepted the
 captured score of 514 and declined a modified proposal with a score of 513.
-This exercises the membership library. Recovery of a live Unix process lock
-through a departing and returning voter still requires an end-to-end test.
+The live tests below cover a narrower case in which all reachable members
+remain together.
+
+In two four-member virtual cluster runs, one Unix member voted and held
+an EX lock at an OpenVMS master. The other Unix member released its own
+lock, left and rejoined with the same system ID, a different software
+incarnation and a new CSID. Linux retained its lock at Alpha in one run.
+NetBSD retained its lock at VAX in the other. The waiting OpenVMS request
+stayed queued through removal and readmission. It obtained EX once after
+release and verified all 16 value bytes. These runs used directory rebuilds.
+Partial directory cleanup has unit test coverage.
+
+The selection of the surviving group matters. In a separate run, all three
+remaining nodes reported identical connectivity. The two OpenVMS nodes
+could count one disk vote together. Adding a nonvoting Unix member without
+a path to that disk cost the group that vote. The coordinator selected
+the two-node group (770 points) over the three-node group (515 points).
+A connected node can therefore be excluded before phase one.
 
 ### Fatal local membership errors
 
@@ -857,11 +873,18 @@ root at a remote directory must finish before the local node is ready
 for step five.
 
 A MERGE can be followed by a separate RECONFIG initiated by OpenVMS.
-The active Unix receiver handles a directory rebuild with unchanged
-membership. It reports its own reachable slots in TOPOLOGY, checks the
-formation, generation, participants, quorum and merit, and waits for PH2.
-It then follows the remote coordinator through recovery. Removing a
-member and rebuilding locks from a failed master require separate handling.
+The Unix receiver reports its own reachable slots in TOPOLOGY. It accepts a
+directory or partial rebuild when the proposed set matches all its reachable
+members, includes the receiver and coordinator, and fits the coordinator's
+map. It checks formation, generation, quorum and merit before agreeing.
+A proposal that needs a replacement for a failed lock master or cleanup
+of that member's locks at the Unix master remains unsupported.
+
+Phase two retires the departed connection and preserves its slot generation.
+At step four a directory rebuild redistributes the ranges. A partial rebuild
+keeps the existing ranges and removes registrations owned by departed masters.
+Local release resumes after step twelve if the remaining votes meet quorum.
+An isolated node cannot elect itself by expiring a reconnect timer.
 
 In separate virtual cluster tests, OpenVMS Alpha 8.3 selected Linux x86-64
 and NetBSD amd64 as JOIN coordinators alongside VAX/VMS 7.3. Each Unix
@@ -925,10 +948,12 @@ all 16 bytes of the value block. A second Linux run delayed the local dial
 in the test build. Both OpenVMS peers then initiated reconnects and the
 running Linux member accepted them with the same held lock.
 
-These results cover a fixed committed membership. Expiration of the
-short-break interval reports `long_break_recovery_required`. A changed
-peer incarnation, membership replacement and voting quorum disks require
-their respective recovery paths.
+During a longer outage, expiration of the reconnect interval stops retries
+for the old connection. The member records `long_break` and waits for a
+coordinator decision. A timeout alone cannot release a lock, acknowledge
+a DEQUEUE or remove a member. The member logs `removal_complete` after
+the last recovery step. If OpenVMS excludes the Unix node itself, this
+path cannot restore that node to membership.
 
 ### Adding a member while Unix holds a lock
 

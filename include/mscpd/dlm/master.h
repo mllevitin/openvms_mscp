@@ -28,6 +28,7 @@ struct mscpd_dlm_master {
     bool pending_notifications;
 };
 
+bool mscpd_master_has_member(const struct mscpd_dlm_master *master, uint32_t csid);
 bool mscpd_master_start(struct mscpd_dlm_master *master, uint16_t rebuild, uint16_t directory);
 /* A newly elected master keeps the existing full-range process lock and
  * resource value. The process LKID remains owned by its original caller. */

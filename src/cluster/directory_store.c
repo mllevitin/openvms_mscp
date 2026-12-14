@@ -57,6 +57,47 @@ struct mscpd_directory_store *mscpd_directory_store_create(const struct mscpd_jo
     return store;
 }
 
+static bool same_ranges(const struct mscpd_dlm_directory *a, const struct mscpd_dlm_directory *b)
+{
+    if (a->count != b->count) return false;
+    for (size_t i = 0U; i < a->count; ++i) {
+        if (a->ranges[i].csid != b->ranges[i].csid || a->ranges[i].end != b->ranges[i].end) return false;
+    }
+    return true;
+}
+
+bool mscpd_directory_partial(struct mscpd_directory_store *store, const struct mscpd_join *view,
+    const struct mscpd_dlm_directory *directory)
+{
+    if (!store || !view || !directory || store->moving || view->phase != MSCPD_JOIN_REBUILD
+        || view->rebuild_type != 2U || view->released_step != 4U
+        || store->rebuild_sequence != view->rebuild_sequence
+        || store->directory_sequence != view->directory_sequence
+        || (uint16_t)(store->partial_sequence + 1U) != view->partial_sequence
+        || !same_ranges(&store->directory, directory)) return false;
+    for (size_t i = 1U; i < MSCPD_CLUSTER_SLOTS; ++i) {
+        uint32_t id = view->members[i].csid;
+        if (id != store->members[i] && (id || store->members[i] == store->local)) return false;
+    }
+    for (size_t i = 1U; i < MSCPD_CLUSTER_SLOTS; ++i) store->members[i] = view->members[i].csid;
+    for (size_t i = 0U; i < store->capacity && store->size; ++i) {
+        struct directory_entry **link = &store->buckets[i];
+        while (*link) {
+            struct directory_entry *entry = *link;
+            size_t slot = entry->master & UINT16_MAX;
+            if (slot < MSCPD_CLUSTER_SLOTS && store->members[slot] == entry->master) {
+                link = &entry->next;
+            } else {
+                *link = entry->next;
+                free(entry);
+                --store->size;
+            }
+        }
+    }
+    store->partial_sequence = view->partial_sequence;
+    return true;
+}
+
 bool mscpd_directory_merge(struct mscpd_directory_store *store, const struct mscpd_join *view,
     const struct mscpd_dlm_directory *directory)
 {
@@ -65,11 +106,7 @@ bool mscpd_directory_merge(struct mscpd_directory_store *store, const struct msc
         || store->rebuild_sequence != view->proposal.rebuild_sequence
         || store->directory_sequence != view->proposal.directory_sequence
         || store->partial_sequence != view->proposal.partial_sequence
-        || store->directory.count != directory->count) return false;
-    for (size_t i = 0U; i < directory->count; ++i) {
-        if (store->directory.ranges[i].csid != directory->ranges[i].csid
-            || store->directory.ranges[i].end != directory->ranges[i].end) return false;
-    }
+        || !same_ranges(&store->directory, directory)) return false;
     size_t added = 0U;
     for (size_t i = 1U; i < MSCPD_CLUSTER_SLOTS; ++i) {
         if (store->members[i] == view->members[i].csid) continue;

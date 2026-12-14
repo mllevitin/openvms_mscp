@@ -244,11 +244,10 @@ enum mscpd_wire_status mscpd_reconfig_prepare(struct mscpd_reconfig *change, con
     return MSCPD_WIRE_OK;
 }
 
-/* A directory rebuild can immediately follow a merge. The coordinator
- * exchanged topology with every member. A receiver only knows its own
- * row and the coordinator's row. For unchanged membership an upper bound
- * on merit suffices, without inventing connectivity between third parties. */
-enum mscpd_wire_status mscpd_reconfig_directory(struct mscpd_reconfig *change,
+/* A receiver knows its own row and the coordinator's row. When all
+ * reachable members are retained their combined merit is an upper bound
+ * on any alternative, without assuming paths between third parties. */
+enum mscpd_wire_status mscpd_reconfig_reachable(struct mscpd_reconfig *change,
     const struct mscpd_join *view, uint32_t sender, const uint8_t reachable[MSCPD_CLUSTER_VECTOR_BYTES],
     uint16_t node_votes, struct mscpd_span input, bool *accepted)
 {
@@ -263,18 +262,24 @@ enum mscpd_wire_status mscpd_reconfig_directory(struct mscpd_reconfig *change,
     if (proposal.membership_sequence != view->membership_sequence
         || proposal.formation_time != view->proposal.formation_time
         || memcmp(proposal.founder, view->proposal.founder, sizeof(proposal.founder))
-        || proposal.rebuild_type != 3U || !proposal.quorum || (proposal.member_map[0] & 1U)
-        || !contains(change->remote_map, proposal.member_map) || !contains(reachable, proposal.member_map))
+        || (proposal.rebuild_type != 2U && proposal.rebuild_type != 3U)
+        || !proposal.quorum || (proposal.member_map[0] & 1U)
+        || !contains(change->remote_map, proposal.member_map)
+        || memcmp(reachable, proposal.member_map, sizeof(proposal.member_map)))
         return MSCPD_WIRE_OK;
-    bool active = false;
+    bool active = false, local = false, coordinator = false;
     uint32_t count = 0U;
     for (size_t i = 1U; i < MSCPD_CLUSTER_SLOTS; ++i) {
         const struct mscpd_cluster_member *m = &view->members[i];
-        if (mapped(proposal.member_map, i) != (m->csid != 0U)) return MSCPD_WIRE_OK;
-        if (!m->csid) continue;
+        if (!mapped(proposal.member_map, i)) continue;
+        if ((m->csid & UINT16_MAX) != i) return MSCPD_WIRE_OK;
+        coordinator |= m->csid == sender;
+        local |= m->identity.incarnation == view->local.incarnation
+            && !memcmp(m->identity.system_id, view->local.system_id, sizeof(view->local.system_id));
         ++count;
         active |= m->quorum_file_active;
     }
+    if (!local || !coordinator) return MSCPD_WIRE_OK;
     bool disk = (proposal.flags & MSCPD_CM_PROPOSE_DISK_VOTE) != 0U;
     if (disk && (!active || proposal.quorum_disk_votes > view->disk_vote_limit)) return MSCPD_WIRE_OK;
     uint32_t votes = node_votes + (disk ? proposal.quorum_disk_votes : 0U);
