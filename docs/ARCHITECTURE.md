@@ -74,6 +74,18 @@ write data, durable storage completion, or a final ACK can be skipped.
 GTCMD can report the status of a waiting command. ABORT can remove it
 from the disk queue. Both look up the command in its client connection.
 
+`COMPARE HOST DATA` (opcode 0x20) requests the client buffer once, then
+compares it with a fresh disk read. It runs on read-only and writable
+disks. A difference returns Compare Error and the byte count preceding
+the first difference. It causes no retry, error datagram or disk write.
+
+`READ` and `COMPARE HOST DATA` accept Express Request (0x8000), Suppress
+Error Correction (0x0200) and Suppress Error Recovery (0x0100). Express
+requests retain disk queue order. The controller performs no software
+ECC correction and cannot disable correction inside the drive. Suppressing
+recovery disables the controller's comparison retry on a verified READ.
+A subscribed client still receives one final event on a failed verification.
+
 For `WRITE` with `MD_COMP`, the controller fetches the client buffer, writes
 the data and waits for durable completion. It then requests the same client
 range again and compares those bytes with a fresh read of the disk. The

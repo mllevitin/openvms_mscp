@@ -49,7 +49,7 @@ enum mscpd_mscp_action_type {
     MSCPD_MSCP_ACTION_ERASE_STORAGE,
     MSCPD_MSCP_ACTION_WRITE_GROUP,
     MSCPD_MSCP_ACTION_RELEASE_WRITE,
-    /* Re-fetch host memory after READ delivery or durable WRITE. */
+    /* Fetch host memory for COMP or re-fetch after READ or durable WRITE. */
     MSCPD_MSCP_ACTION_COMPARE_TRANSFER,
     /* Compare a fresh unit read with the newly received host data. */
     MSCPD_MSCP_ACTION_COMPARE_STORAGE,

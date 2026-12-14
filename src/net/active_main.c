@@ -152,13 +152,13 @@ struct active_runtime;
 struct active_peer;
 
 struct active_read {
-    /* One I/O slot for READ, WRITE, or FLUSH; buffer lives through completion. */
+    /* The disk I/O slot owns its buffer through completion. */
     bool used;
     bool buffer_registered;
     bool transfer_started;
     bool packet_waiting;
     bool receiving;
-    /* A second host transfer for READ or WRITE with MD_COMP. */
+    /* Host data for COMP or verification after READ or WRITE. */
     bool fetching;
     struct mscpd_mscp_request_handle request;
     uint32_t storage_channel;
@@ -3005,7 +3005,9 @@ static void execute_mscp_action(
             return;
         }
         read = action->verify ? read_from_request(runtime, action->request) : NULL;
-        if (refetch && read == NULL) {
+        /* Only verification after READ/WRITE needs a previous transfer.
+         * Standalone COMP starts here with a fresh host receive buffer. */
+        if (refetch && action->verify && read == NULL) {
             runtime->failed = true;
             return;
         }
@@ -3591,7 +3593,9 @@ static void finish_transfer(
         runtime->failed = true;
     }
     bool finished = !mscpd_mscp_target_request_info(runtime->mscp, request, &info);
-    if (!runtime->failed && success && read->used && !read->receiving && (fetched || finished)) {
+    /* COMP receives host data too, but cannot satisfy a READ probe. */
+    if (!runtime->failed && success && read->used && !read->receiving
+        && (finished ? !fetched : fetched && info.opcode == 0x21U)) {
         ++active_peer->mscp_reads_completed;
     }
     /* A submitted storage job still owns the slot and its buffer. */

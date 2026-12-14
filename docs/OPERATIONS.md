@@ -229,6 +229,25 @@ the volumes again. Copy or back up disk images only after confirming
 the old process has released them. Recover uncertain writes or tape
 position from the OpenVMS client and the media state.
 
+## Verify COMPARE HOST DATA from OpenVMS
+
+Copy [MSCP_COMPARE.C](../tests/openvms/mscp_compare.c) to a writable
+OpenVMS directory. Choose an idle, foreign-mounted MSCP scratch disk
+with at least 66 blocks. Use its device name in place of the example.
+
+```text
+$ CC MSCP_COMPARE.C
+$ LINK MSCP_COMPARE.OBJ
+$ MSCP_COMPARE :== $'F$ENVIRONMENT("DEFAULT")'MSCP_COMPARE.EXE
+$ MSCP_COMPARE $1$DUA1:
+```
+
+The test reads 1,024 bytes at LBN 64, then uses `IO$_WRITECHECK` three
+times. Only the local buffer changes. Expect a match, `SS$_DATACHECK`
+with a count of 777, and another match after restoring the byte.
+`RESULT=1` indicates success. The test passed on emulated OpenVMS VAX
+7.3 and Alpha 8.3 with both read-only and writable images.
+
 ## HSC console
 
 With `controller.console: true`, a VMS node can open the controller's
