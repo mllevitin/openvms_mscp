@@ -4050,6 +4050,7 @@ static void test_local_master_replacement(void)
     view.members[1].identity = view.local;
     runtime->admission = &view;
     runtime->options.lock_name = "replacement";
+    runtime->options.lock_directory_weight = 1U;
     runtime->incumbent_rebuild = true;
     runtime->removing_members = true;
     runtime->replacing_master = true;
@@ -4063,12 +4064,12 @@ static void test_local_master_replacement(void)
             .flags = 0x11U, .requested_end = UINT32_MAX}
     };
     CHECK(rebuild_root_directory(runtime));
-    CHECK(!restore_local_root(runtime));
+    CHECK(!restore_local_root(runtime, NULL));
     view.released_step = 5U;
-    CHECK(restore_local_root(runtime));
+    CHECK(restore_local_root(runtime, NULL));
     CHECK(copy->grant.process_lock == 27U && copy->grant.master_lock == 27U);
     CHECK(copy->master_csid == view.members[1].csid && runtime->lock_phase == LOCK_MASTER_WAITING);
-    CHECK(!restore_local_root(runtime));
+    CHECK(!restore_local_root(runtime, NULL));
     mscpd_master_finish_remaster(&runtime->master, false);
     CHECK(drain_master(runtime) && runtime->lock_phase == LOCK_MASTER_WAITING);
     view.released_step = 8U;
@@ -4079,6 +4080,102 @@ static void test_local_master_replacement(void)
     CHECK(mscpd_master_release(&runtime->master, NULL));
     mscpd_master_destroy(&runtime->master);
     mscpd_directory_store_destroy(runtime->directory_store);
+    free(runtime);
+}
+
+static void test_remote_master_replacement(bool local)
+{
+    struct active_runtime *runtime = calloc(1U, sizeof(*runtime));
+    CHECK(runtime != NULL);
+    if (!runtime) return;
+    struct mscpd_join view = {.phase = MSCPD_JOIN_REBUILD, .released_step = 4U,
+        .transaction = 17U, .directory_sequence = 3U, .rebuild_sequence = 1U,
+        .local = {{1U}, 13U}, .rebuild_type = 3U};
+    view.members[1].csid = 0x10001U;
+    view.members[1].identity = view.local;
+    runtime->admission = &view;
+    runtime->options.cluster_probe = CLUSTER_JOIN;
+    runtime->options.lock_name = "test root";
+    runtime->incumbent_rebuild = true;
+    runtime->lock_phase = LOCK_WAITING;
+    runtime->peer_count = 2U;
+    for (size_t i = 0; i < runtime->peer_count; ++i) {
+        struct active_peer *p = &runtime->peers[i];
+        p->runtime = runtime;
+        p->remote_scs_system_id[0] = (uint8_t)(i + 2U);
+        p->remote_ppd_incarnation = p->cluster_link.open_incarnation = 19U + i;
+        p->reconnect_deadline_ms = 1000U;
+        view.members[i + 2U].csid = 0x10002U + (uint32_t)i;
+        view.members[i + 2U].identity.system_id[0] = p->remote_scs_system_id[0];
+        view.members[i + 2U].identity.incarnation = p->remote_ppd_incarnation;
+    }
+    struct active_peer *directory = &runtime->peers[0], *coord = &runtime->peers[1];
+    runtime->admission_coordinator = coord;
+    runtime->directory_weights[2] = 1U;
+    runtime->replacing_master = runtime->removing_members = true;
+    CHECK(rebuild_root_directory(runtime));
+    CHECK(runtime->lock_directory_csid == view.members[2].csid);
+    struct mscpd_dlm_process_copy *copy = &runtime->process_copy;
+    *copy = (struct mscpd_dlm_process_copy){
+        .state = MSCPD_LOCK_WAITING, .master_csid = 0x10004U, .request_sequence = 37U,
+        .grant = {.process_lock = 27U, .master_lock = 99U},
+        .request = {.process_lock = 27U, .requested_mode = MSCPD_LOCK_EX, .access_mode = 3U,
+            .name = probe_lock_name(runtime), .flags = 0x11U, .requested_end = UINT32_MAX}
+    };
+    struct mscpd_dlm_rebuild_lock lock;
+    CHECK(describe_process_copy(copy, &lock) && lock.state == MSCPD_REBUILT_WAITING);
+    CHECK(lock.request_sequence == 37U);
+    view.released_step = 5U;
+    CHECK(!restore_local_root(runtime, directory)); /* zero weight waits for late recovery */
+    view.released_step = 6U;
+    CHECK(!restore_local_root(runtime, NULL));
+    CHECK(!restore_local_root(runtime, coord));
+    runtime->lock_master = directory;
+    runtime->replacement_response_id = 67U;
+    uint8_t bytes[MSCPD_DLM_P27_SIZE];
+    struct mscpd_mut_span output = {bytes, sizeof(bytes)};
+    struct mscpd_span input = {bytes, sizeof(bytes)};
+    struct mscpd_directory_route route = {.kind = MSCPD_ROUTE_RETRY};
+    CHECK(mscpd_dlm_encode_root_reply(1U, 0U, 67U, 1U, 3U, &route, output) == MSCPD_WIRE_OK);
+    CHECK(!replacement_reply(coord, input));
+    CHECK(replacement_reply(directory, input) && runtime->replacement_retry_at_ms == 1000U);
+    CHECK(!coord->cm_stream.count && !runtime->replacement_response_id);
+    CHECK(!replacement_reply(directory, input));
+    runtime->replacement_retry_at_ms = 0U;
+    runtime->replacement_response_id = 69U;
+    if (local) {
+        route.kind = MSCPD_ROUTE_DO_LOCAL;
+        CHECK(mscpd_dlm_encode_root_reply(2U, 0U, 69U, 1U, 3U, &route, output) == MSCPD_WIRE_OK);
+        CHECK(replacement_reply(directory, input));
+        CHECK(runtime->replacing_master && runtime->lock_master == directory);
+        CHECK(runtime->lock_phase == LOCK_MASTER_WAITING && copy->master_csid == view.members[1].csid);
+        CHECK(copy->grant.master_lock == 27U);
+    } else {
+        struct mscpd_dlm_master remote = {0};
+        CHECK(mscpd_master_start(&remote, 1U, 3U));
+        CHECK(mscpd_master_restore_remote(&remote, view.members[1].csid, &lock, 2U, 0U, 69U, 3U, output));
+        bytes[14] ^= 1U;
+        CHECK(!replacement_reply(directory, input));
+        bytes[14] ^= 1U;
+        bytes[24] ^= 1U;
+        CHECK(!replacement_reply(directory, input));
+        bytes[24] ^= 1U;
+        bytes[4] ^= 1U;
+        CHECK(!replacement_reply(directory, input));
+        bytes[4] ^= 1U;
+        CHECK(!coord->cm_stream.count && copy->master_csid == 0x10004U && copy->grant.master_lock == 99U);
+        CHECK(replacement_reply(directory, input));
+        CHECK(!runtime->replacing_master && runtime->lock_phase == LOCK_WAITING);
+        CHECK(copy->master_csid == view.members[2].csid && copy->grant.master_lock != 99U);
+        CHECK(copy->grant.rebuild_sequence == 1U && copy->grant.directory_sequence == 3U);
+        mscpd_master_destroy(&remote);
+    }
+    CHECK(!runtime->replacement_response_id && !replacement_reply(directory, input));
+    CHECK(copy->grant.process_lock == 27U && copy->request_sequence == 37U && copy->state == MSCPD_LOCK_WAITING);
+    CHECK(coord->cm_stream.count == 1U && view.barrier == MSCPD_JOIN_WAIT_READY_REPLY);
+    mscpd_cm_stream_clear(&coord->cm_stream);
+    mscpd_directory_store_destroy(runtime->directory_store);
+    mscpd_master_destroy(&runtime->master);
     free(runtime);
 }
 
@@ -4386,6 +4483,8 @@ int main(void)
     test_candidate_disconnect_keeps_member();
     test_departing_member_with_closed_peer();
     test_local_master_replacement();
+    test_remote_master_replacement(true);
+    test_remote_master_replacement(false);
     test_master_directory_registration();
     test_grant_after_conversion_cancel();
     test_remote_process_lock();

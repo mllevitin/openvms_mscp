@@ -892,8 +892,8 @@ directory or partial rebuild when the proposed set matches all its reachable
 members, includes the receiver and coordinator, and fits the coordinator's
 map. It checks formation, generation, quorum and merit before agreeing.
 When a process copy loses its master, the participant checks the proposed
-directory before voting. The local replacement path below requires a
-nonzero directory weight and local ownership of the root's range.
+directory before voting. The proposed map must assign the root to a
+surviving member. A zero directory weight permits late recovery.
 
 Phase two retires the departed connection and preserves its slot generation.
 At step four a directory rebuild redistributes the ranges. A partial rebuild
@@ -930,22 +930,32 @@ until explicit release. The OpenVMS client then read all 16 original bytes.
 
 ### Loss of the resource master
 
-The participant projects the directory using the reachable membership
-and the committed directory weights. It accepts local replacement for a
-held or queued process copy. After step four it checks the rebuilt
-directory for a surviving master. If the root is free, at step five it
-restores the local grant or queue entry with the same process lock ID.
-Remote survivors can then send `REBLDLOCK` for this tree. Failover uses
-the directory generation in the second sequence field. A planned move
-uses the partial generation. The receiver checks the operation, both
-sequence fields, the member and the resource before installing a copy.
+The participant projects the directory using reachable members and their
+committed weights. At step four surviving masters register their roots.
+Members with a positive weight rebuild their process copies at step five.
+Members with a zero weight do so at step six. A local directory can assign
+an unclaimed root to the first survivor to request it, including a remote
+member that arrives before the local process starts recovery.
 
-The new master checks value validity and processes eligible waiters at
-step eight. A surviving EX preserves its value. When the old master held
-EX and only waiters remain, the next grant carries an invalid value.
-The participant still declines a proposal if its own copy would have
-to move to a remote replacement master. This path covers the named
-root of the lock probe and its remote child locks.
+With a remote directory or a known replacement master the process sends
+`REBLDLOCK`. The request includes the process lock ID, current and requested
+modes, queue state, request sequence and value information. The second
+generation field contains the directory generation during failover and the
+partial generation during a planned move.
+
+The process waits for a correlated reply before reporting readiness for
+the next recovery step. The directory can authorize local ownership or
+redirect the request to the selected master. A retry restarts the directory
+lookup after one second. A successful remote rebuild updates the master
+CSID and master lock ID. A waiter retains its queue state until a separate
+grant arrives. A new local master keeps the remote directory association
+so it can remove the registration when the last copy goes away.
+
+At step eight a new local master checks value validity and processes eligible
+waiters. A surviving EX preserves its value. When the old master held EX
+and only waiters remain, the next grant carries an invalid value. The
+participant handles one named process root and remote copies of that tree.
+It does not provide a general application lock interface.
 
 ### Acknowledged CM messages
 

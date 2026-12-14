@@ -741,16 +741,16 @@ enum mscpd_wire_status mscpd_dlm_decode_remaster_lock(struct mscpd_span input, s
     return decode_rebuild_lock(input, lock, MSCPD_DLM_RM_RBLD_LOCK);
 }
 
-enum mscpd_wire_status mscpd_dlm_encode_remaster_lock(uint16_t sequence, uint16_t ack, uint32_t response_id,
-    const struct mscpd_dlm_rebuild_lock *lock, struct mscpd_mut_span output)
+static enum mscpd_wire_status encode_rebuild_lock(uint16_t sequence, uint16_t ack, uint32_t response_id,
+    const struct mscpd_dlm_rebuild_lock *lock, struct mscpd_mut_span output, uint8_t function)
 {
     if (!sequence || !lock || !valid_rebuilt_state(lock->state) ||
         (lock->state != MSCPD_REBUILT_WAITING && lock->granted_mode > 5U)) return MSCPD_WIRE_INVALID;
     struct mscpd_dlm_root_request common = lock->request;
-    common.directory_sequence = lock->partial_sequence;
+    if (function == MSCPD_DLM_RM_RBLD_LOCK) common.directory_sequence = lock->partial_sequence;
     enum mscpd_wire_status status = mscpd_dlm_encode_root_request(sequence, ack, response_id, &common, output);
     if (status != MSCPD_WIRE_OK) return status;
-    output.data[9] = MSCPD_DLM_RM_RBLD_LOCK;
+    output.data[9] = function;
     output.data[31] = lock->granted_mode;
     (void)mscpd_wire_write_le32(output, 36U, lock->parent_process_lock);
     (void)mscpd_wire_write_le32(output, 40U, lock->parent_master_lock);
@@ -765,6 +765,18 @@ enum mscpd_wire_status mscpd_dlm_encode_remaster_lock(uint16_t sequence, uint16_
     (void)mscpd_wire_write_le32(output, 116U, lock->granted_end);
     (void)mscpd_wire_write_le32(output, 128U, lock->hash);
     return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_dlm_encode_failover_lock(uint16_t sequence, uint16_t ack, uint32_t response_id,
+    const struct mscpd_dlm_rebuild_lock *lock, struct mscpd_mut_span output)
+{
+    return encode_rebuild_lock(sequence, ack, response_id, lock, output, MSCPD_DLM_REBLDLOCK);
+}
+
+enum mscpd_wire_status mscpd_dlm_encode_remaster_lock(uint16_t sequence, uint16_t ack, uint32_t response_id,
+    const struct mscpd_dlm_rebuild_lock *lock, struct mscpd_mut_span output)
+{
+    return encode_rebuild_lock(sequence, ack, response_id, lock, output, MSCPD_DLM_RM_RBLD_LOCK);
 }
 
 enum mscpd_wire_status mscpd_dlm_decode_rebuilt_grant(struct mscpd_span input, uint32_t response_id,

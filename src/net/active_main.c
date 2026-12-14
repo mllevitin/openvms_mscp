@@ -336,6 +336,8 @@ struct active_runtime {
     struct mscpd_join_addition *addition;
     bool incumbent_rebuild, addition_prepared, removing_members;
     bool replacing_master;
+    uint32_t replacement_response_id;
+    uint64_t replacement_retry_at_ms;
     struct active_peer *admission_coordinator;
     struct active_peer *lock_master;
     enum { LOCK_IDLE, LOCK_MASTER_HELD, LOCK_MASTER_WAITING, LOCK_MASTER_DRAINING, LOCK_REQUESTED, LOCK_WAITING, LOCK_HELD, LOCK_DEQUEUING, LOCK_RETURNING_DIRECTORY, LOCK_DONE, LOCK_UNAVAILABLE } lock_phase;
@@ -5466,14 +5468,64 @@ static bool rebuild_root_directory(struct active_runtime *runtime)
     return runtime->lock_master && register_master_root(runtime, runtime->lock_master);
 }
 
-/* The local directory can claim a surviving process copy once the
- * surviving masters have registered their roots. */
-static bool restore_local_root(struct active_runtime *runtime)
+static unsigned int replacement_step(const struct active_runtime *runtime)
+{
+    return runtime->options.lock_directory_weight ? 5U : 6U;
+}
+
+static bool describe_process_copy(const struct mscpd_dlm_process_copy *process,
+    struct mscpd_dlm_rebuild_lock *copy)
+{
+    const struct mscpd_dlm_grant *held = &process->grant;
+    *copy = (struct mscpd_dlm_rebuild_lock){.request = process->request,
+        .request_sequence = process->request_sequence, .granted_mode = held->granted_mode,
+        .granted_start = held->granted_start, .granted_end = held->granted_end,
+        .value_sequence = held->value_sequence, .resource_status = held->value_invalid ? 2U : 0U};
+    switch (process->state) {
+    case MSCPD_LOCK_GRANTED: copy->state = MSCPD_REBUILT_GRANTED; break;
+    case MSCPD_LOCK_WAITING: copy->state = MSCPD_REBUILT_WAITING; break;
+    case MSCPD_LOCK_CONVERTING: copy->state = MSCPD_REBUILT_CONVERTING; break;
+    default: return false;
+    }
+    copy->request.lock_status_high = held->lock_status_high;
+    copy->lock_status = (uint8_t)(held->lock_status & 0x0cU); /* ASYNC and BLKASTQED */
+    if (copy->request.blocking_ast) copy->rebuild_flags |= 1U;
+    memcpy(copy->value, held->value, sizeof(copy->value));
+    return mscpd_dlm_root_hash(copy->request.group, copy->request.access_mode, copy->request.name,
+        &copy->hash) == MSCPD_WIRE_OK;
+}
+
+static bool send_replacement_copy(struct active_runtime *runtime, uint32_t target)
+{
+    struct active_peer *peer = destination_member(runtime, target);
+    const struct mscpd_join *view = runtime->admission;
+    struct mscpd_dlm_rebuild_lock copy;
+    if (!peer || !runtime->replacing_master || runtime->replacement_response_id
+        || view->released_step != replacement_step(runtime)
+        || !describe_process_copy(&runtime->process_copy, &copy)) return false;
+    copy.request.rebuild_sequence = view->rebuild_sequence;
+    copy.request.directory_sequence = view->directory_sequence;
+    uint8_t bytes[MSCPD_DLM_P27_SIZE];
+    uint32_t id = next_response_id(runtime);
+    if (mscpd_dlm_encode_failover_lock(mscpd_cm_next(peer->cm_stream.sent), peer->cm_stream.received,
+            id, &copy, (struct mscpd_mut_span){bytes, sizeof(bytes)}) != MSCPD_WIRE_OK
+        || !send_cm_message(peer, bytes)) return false;
+    runtime->lock_master = peer;
+    runtime->replacement_response_id = id;
+    runtime->replacement_retry_at_ms = 0U;
+    (void)printf("layer=dlm action=rebuild_copy target=%08" PRIx32 " process_lock=%08" PRIx32
+        " state=%u\n", target, copy.request.process_lock, (unsigned int)copy.state);
+    return true;
+}
+
+/* If the directory is remote, only its DO_LOCAL reply grants authority. */
+static bool restore_local_root(struct active_runtime *runtime, struct active_peer *directory)
 {
     const struct mscpd_join *view = runtime->admission;
     uint32_t local = mscpd_directory_local(runtime->directory_store);
     struct mscpd_dlm_process_copy *copy = &runtime->process_copy;
-    if (!runtime->replacing_master || view->released_step != 5U || !local || runtime->lock_directory_csid != local
+    if (!runtime->replacing_master || view->released_step != replacement_step(runtime) || !local
+        || runtime->lock_directory_csid != (directory ? member_csid(directory) : local)
         || mscpd_directory_master(runtime->directory_store, 0U, 3U, probe_lock_name(runtime))
         || !mscpd_master_restore_process(&runtime->master, view->rebuild_sequence, view->directory_sequence, copy))
         return false;
@@ -5484,9 +5536,61 @@ static bool restore_local_root(struct active_runtime *runtime)
     copy->grant.master_lock = copy->grant.process_lock;
     copy->grant.rebuild_sequence = view->rebuild_sequence;
     copy->grant.directory_sequence = view->directory_sequence;
-    runtime->lock_master = NULL;
+    runtime->lock_master = directory;
     runtime->lock_phase = copy->state == MSCPD_LOCK_GRANTED ? LOCK_MASTER_HELD : LOCK_MASTER_WAITING;
     return true;
+}
+
+static bool rebuild_process_root(struct active_runtime *runtime)
+{
+    uint32_t target = runtime->lock_directory_csid;
+    if (target == mscpd_directory_local(runtime->directory_store)) {
+        target = mscpd_directory_master(runtime->directory_store, 0U, 3U, probe_lock_name(runtime));
+        if (!target) return restore_local_root(runtime, NULL);
+    }
+    return send_replacement_copy(runtime, target);
+}
+
+/* A successful rebuild installs a master lock ID. It does not grant
+ * the requested mode to a waiting or converting process. */
+static bool replacement_reply(struct active_peer *peer, struct mscpd_span input)
+{
+    struct active_runtime *runtime = peer->runtime;
+    const struct mscpd_join *view = runtime->admission;
+    uint32_t sender = member_csid(peer), id = runtime->replacement_response_id;
+    if (!sender || !id || !runtime->replacing_master || peer != runtime->lock_master
+        || view->released_step != replacement_step(runtime) || input.size != MSCPD_DLM_P27_SIZE) return false;
+    if (input.data[34] == MSCPD_DLM_REPLY_GRANTED) {
+        struct mscpd_dlm_process_copy *copy = &runtime->process_copy;
+        struct mscpd_dlm_rebuild_reply reply;
+        if (mscpd_dlm_decode_rebuilt_grant(input, id, copy->grant.process_lock, &reply) != MSCPD_WIRE_OK
+            || reply.rebuild_sequence != view->rebuild_sequence
+            || reply.partial_sequence != view->directory_sequence) return false;
+        (void)printf("layer=dlm action=replace_remote previous=%08" PRIx32 " master=%08" PRIx32
+            " process_lock=%08" PRIx32 " master_lock=%08" PRIx32 "\n",
+            copy->master_csid, sender, reply.process_lock, reply.master_lock);
+        copy->master_csid = sender;
+        copy->grant.master_lock = reply.master_lock;
+        copy->grant.rebuild_sequence = view->rebuild_sequence;
+        copy->grant.directory_sequence = view->directory_sequence;
+        runtime->replacement_response_id = 0U;
+        runtime->replacing_master = false;
+    } else {
+        struct mscpd_dlm_root_reply reply;
+        if (mscpd_dlm_decode_root_reply(input, &reply) != MSCPD_WIRE_OK || reply.header.response_id != id
+            || reply.rebuild_sequence != view->rebuild_sequence
+            || reply.directory_sequence != view->directory_sequence) return false;
+        runtime->replacement_response_id = 0U;
+        if (reply.route.kind == MSCPD_ROUTE_RETRY) {
+            runtime->replacement_retry_at_ms = deadline_after_ms(runtime->now_ms, 1000U);
+            return true;
+        }
+        if (sender != runtime->lock_directory_csid) return false;
+        if (reply.route.kind == MSCPD_ROUTE_RESEND)
+            return reply.route.destination != sender && send_replacement_copy(runtime, reply.route.destination);
+        if (reply.route.kind != MSCPD_ROUTE_DO_LOCAL || !restore_local_root(runtime, peer)) return false;
+    }
+    return send_next_ready(runtime);
 }
 
 static bool release_local_barrier(struct active_runtime *runtime)
@@ -5644,7 +5748,10 @@ static bool recovery_message(struct active_peer *peer, struct mscpd_span input,
             if (runtime->directory_registration_id) return true;
         }
         if (!header->response && runtime->replacing_master) {
-            if (join->released_step == 5U && !restore_local_root(runtime)) return false;
+            if (join->released_step == replacement_step(runtime)) {
+                if (!rebuild_process_root(runtime)) return false;
+                if (runtime->replacement_response_id) return true;
+            }
             if (join->released_step == 8U) {
                 mscpd_master_finish_remaster(&runtime->master, false);
                 runtime->replacing_master = false;
@@ -6028,19 +6135,11 @@ static bool remaster_value(struct active_peer *peer, struct mscpd_span input)
 static bool rebuild_held_copy(struct active_runtime *runtime, struct active_peer *new_master)
 {
     struct active_remaster *move = &runtime->remaster;
-    const struct mscpd_dlm_grant *held = &runtime->process_copy.grant;
-    struct mscpd_dlm_rebuild_lock copy = {.request = runtime->process_copy.request,
-        .partial_sequence = move->original_partial, .granted_mode = held->granted_mode,
-        .granted_start = held->granted_start, .granted_end = held->granted_end, .state = MSCPD_REBUILT_GRANTED,
-        .value_sequence = held->value_sequence, .resource_status = held->value_invalid ? 2U : 0U,
-        .rebuild_flags = move->value_current ? 4U : 0U};
+    struct mscpd_dlm_rebuild_lock copy;
+    if (!describe_process_copy(&runtime->process_copy, &copy)) return false;
+    copy.partial_sequence = move->original_partial;
     copy.request.rebuild_sequence = move->original_rebuild;
-    copy.request.lock_status_high = held->lock_status_high;
-    copy.lock_status = (uint8_t)(held->lock_status & 0x0cU); /* ASYNC and BLKASTQED */
-    if (copy.request.blocking_ast) copy.rebuild_flags |= 1U;
-    memcpy(copy.value, held->value, sizeof(copy.value));
-    if (mscpd_dlm_root_hash(copy.request.group, copy.request.access_mode, copy.request.name, &copy.hash) != MSCPD_WIRE_OK)
-        return false;
+    if (move->value_current) copy.rebuild_flags |= 4U;
     uint8_t bytes[MSCPD_DLM_P27_SIZE];
     move->copy_response_id = next_response_id(runtime);
     if (mscpd_dlm_encode_remaster_lock(mscpd_cm_next(new_master->cm_stream.sent), new_master->cm_stream.received,
@@ -6135,7 +6234,7 @@ static bool receive_rebuilt_lock(struct active_peer *peer, struct mscpd_span inp
     bool failover = header->function == MSCPD_DLM_REBLDLOCK;
     if (!sender || slot >= MSCPD_CLUSTER_SLOTS || view->members[slot].csid != sender) return false;
     if (failover) {
-        if (!runtime->replacing_master || !runtime->master.next_id || view->released_step < 5U
+        if (!runtime->removing_members || view->released_step < 4U
             || view->released_step >= 8U || mscpd_dlm_decode_failover_lock(input, &copy) != MSCPD_WIRE_OK
             || copy.request.directory_sequence != view->directory_sequence) return false;
     } else if (move->phase != RM_REBUILDING || move->member[slot].done
@@ -6143,14 +6242,29 @@ static bool receive_rebuilt_lock(struct active_peer *peer, struct mscpd_span inp
         || mscpd_dlm_decode_remaster_lock(input, &copy) != MSCPD_WIRE_OK
         || copy.partial_sequence != view->partial_sequence) return false;
     if (copy.request.rebuild_sequence != view->rebuild_sequence) return false;
-    if (!copy.parent_process_lock && !copy.parent_master_lock) {
-        struct mscpd_span key = probe_lock_name(runtime);
-        uint32_t hash;
-        if (key.size != copy.request.name.size || memcmp(key.data, copy.request.name.data, key.size)
-            || mscpd_dlm_root_hash(copy.request.group, copy.request.access_mode, key, &hash) != MSCPD_WIRE_OK
-            || hash != copy.hash) return false;
-    }
     uint8_t bytes[MSCPD_DLM_P27_SIZE];
+    if (!copy.parent_process_lock && !copy.parent_master_lock) {
+        uint32_t hash;
+        if (mscpd_dlm_root_hash(copy.request.group, copy.request.access_mode, copy.request.name,
+                &hash) != MSCPD_WIRE_OK || hash != copy.hash) return false;
+        struct mscpd_span key = runtime->options.lock_name ? probe_lock_name(runtime) : (struct mscpd_span){0};
+        bool matching = key.size && !copy.request.group && copy.request.access_mode == 3U
+            && key.size == copy.request.name.size && !memcmp(key.data, copy.request.name.data, key.size);
+        if (failover && (!matching || !runtime->master.next_id || !runtime->replacing_master)) {
+            /* The first survivor to reach the directory can become master
+             * before this node starts rebuilding its own process copy. */
+            mscpd_dlm_directory_record record = {.hash = hash, .name = copy.request.name,
+                .group = copy.request.group, .access_mode = copy.request.access_mode,
+                .rebuild_sequence = view->rebuild_sequence, .directory_sequence = view->directory_sequence};
+            struct mscpd_directory_route route;
+            return mscpd_directory_route_root(runtime->directory_store, sender, &record, &route)
+                && mscpd_dlm_encode_root_reply(mscpd_cm_next(peer->cm_stream.sent), peer->cm_stream.received,
+                    header->response_id, view->rebuild_sequence, view->directory_sequence, &route,
+                    (struct mscpd_mut_span){bytes, sizeof(bytes)}) == MSCPD_WIRE_OK && send_cm_message(peer, bytes);
+        }
+        if (!matching) return false;
+    }
+    if (failover && (!runtime->replacing_master || !runtime->master.next_id)) return false;
     if (!mscpd_master_restore_remote(&runtime->master, sender, &copy, mscpd_cm_next(peer->cm_stream.sent),
             peer->cm_stream.received, header->response_id, failover ? view->directory_sequence : view->partial_sequence,
             (struct mscpd_mut_span){bytes, sizeof(bytes)}) || !send_cm_message(peer, bytes)) return false;
@@ -6441,12 +6555,10 @@ static bool receive_reconfiguration(struct active_peer *peer, struct mscpd_span 
     if (replace && (header->function == 8U || header->function == 10U)) {
         struct mscpd_dlm_directory projected;
         uint32_t hash;
-        /* Until a remote replacement can acknowledge rebuilt copies, only
-         * accept a transition that assigns this root to our directory. */
-        if (!runtime->options.lock_directory_weight || runtime->master.next_id
+        if (runtime->master.next_id
             || !mscpd_directory_project(view, map, runtime->directory_weights, &projected)
             || mscpd_dlm_root_hash(0U, 3U, probe_lock_name(runtime), &hash) != MSCPD_WIRE_OK
-            || mscpd_directory_lookup(&projected, (uint16_t)(hash >> 16U)) != local) recoverable = false;
+            || !mscpd_directory_lookup(&projected, (uint16_t)(hash >> 16U))) recoverable = false;
     }
     uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
     struct mscpd_mut_span output = {bytes, sizeof(bytes)};
@@ -6567,6 +6679,9 @@ static bool receive_candidate_message(struct active_peer *peer, struct mscpd_spa
         ok = issue_search_timestamp(peer, input);
     } else if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && header.response && header.function == MSCPD_DLM_RM_RESP) {
         ok = remaster_acknowledged(peer, input);
+    } else if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && header.response
+        && runtime->replacement_response_id && header.response_id == runtime->replacement_response_id) {
+        ok = replacement_reply(peer, input);
     } else if (header.facility == MSCPD_CLUSTER_LOCK_MANAGER && header.response
         && runtime->remaster.phase == RM_COPY_REQUESTED && header.response_id == runtime->remaster.copy_response_id) {
         ok = remaster_rebuilt_copy(peer, input);
@@ -6745,6 +6860,9 @@ static bool tick_quorum_disk(struct active_runtime *runtime)
 
 static bool tick_member(struct active_peer *peer)
 {
+    struct active_runtime *state = peer->runtime;
+    if (state->replacement_retry_at_ms && state->now_ms >= state->replacement_retry_at_ms
+        && state->lock_master == peer && !rebuild_process_root(state)) return false;
     finish_departing_peer(peer);
     if (peer->reconnect_deadline_ms) {
         if (peer->runtime->now_ms >= peer->reconnect_deadline_ms) {
