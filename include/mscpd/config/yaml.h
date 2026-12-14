@@ -5,6 +5,8 @@
 #ifndef MSCPD_CONFIG_YAML_H
 #define MSCPD_CONFIG_YAML_H
 
+#include "mscpd/mscp/drive.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -48,8 +50,19 @@ struct mscpd_config_device {
     uint16_t unit;
     enum mscpd_config_access access;
     enum mscpd_config_backend backend;
+    const struct mscpd_drive_profile *drive_profile; /* Static, NULL for generic. */
     char path[MSCPD_CONFIG_PATH_SIZE];
 };
+
+/* PPD hardware and software labels, independent of the MSCP model.
+ * The two four-character strings include a terminator for the DUP console. */
+struct mscpd_controller_identity {
+    char hardware_type[5];
+    char software_version[5];
+    uint8_t hardware_version[12]; /* Binary bytes in PPD order. */
+};
+
+extern const struct mscpd_controller_identity mscpd_default_controller_identity;
 
 struct mscpd_config {
     uint32_t version;
@@ -60,6 +73,7 @@ struct mscpd_config {
     uint8_t scs_system_id[6];
     char password_file[MSCPD_CONFIG_PATH_SIZE];
     char controller_profile[32];
+    struct mscpd_controller_identity identity;
     char node_name[MSCPD_CONFIG_NODE_NAME_SIZE];
     uint8_t allocation_class;
     uint16_t mscp_credits;

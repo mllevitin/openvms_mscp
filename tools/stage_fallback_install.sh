@@ -27,7 +27,7 @@ if [ "$destination" = / ]; then
     exit 64
 fi
 
-for name in mscpd-nisca-active mscpd-nisca-passive mscpd-wire-decode; do
+for name in mscpd-nisca-active mscpd-nisca-passive mscpd-wire-decode mscpd-ra81; do
     if [ ! -x "$build_dir/$name" ]; then
         echo "Missing executable $build_dir/$name" >&2
         exit 66
@@ -36,6 +36,7 @@ done
 
 install -D -m 0755 "$build_dir/mscpd-nisca-active" "$destination$prefix/sbin/mscpd-nisca-active"
 install -D -m 0755 "$build_dir/mscpd-nisca-passive" "$destination$prefix/sbin/mscpd-nisca-passive"
+install -D -m 0755 "$build_dir/mscpd-ra81" "$destination$prefix/bin/mscpd-ra81"
 install -D -m 0755 "$build_dir/mscpd-wire-decode" "$destination$prefix/bin/mscpd-wire-decode"
 
 install -d -m 0755 "$destination$prefix/lib/systemd/system"
@@ -48,7 +49,7 @@ install -D -m 0644 configs/mscpd.yaml.example "$destination$prefix/share/doc/msc
 install -D -m 0644 configs/mscpd-service.yaml.example "$destination$prefix/share/doc/mscpd/examples/mscpd-service.yaml.example"
 install -D -m 0644 third_party/libyaml/License "$destination$prefix/share/doc/mscpd/licenses/libyaml-LICENSE"
 install -m 0644 packaging/mscpd-write.conf.example "$destination$prefix/share/doc/mscpd/examples/mscpd-write.conf.example"
-for document in README.md LICENSE NOTICE docs/ARCHITECTURE.md docs/CONFIGURATION.md docs/HISTORY.md docs/OPERATIONS.md docs/COMPOSE.md docs/CLUSTER_LOCKING.md docs/TODO.md; do
+for document in README.md LICENSE NOTICE docs/ARCHITECTURE.md docs/CONFIGURATION.md docs/RA81_RCT.md docs/HISTORY.md docs/OPERATIONS.md docs/COMPOSE.md docs/CLUSTER_LOCKING.md docs/TODO.md; do
     install -m 0644 "$document" "$destination$prefix/share/doc/mscpd/$(basename "$document")"
 done
 

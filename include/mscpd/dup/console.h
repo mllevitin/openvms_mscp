@@ -28,6 +28,7 @@ struct mscpd_dup_disk {
     uint16_t unit;
     char type[8];
     bool online;
+    bool offline;
     uint16_t microcode_version;
     uint16_t hardware_version;
 };
@@ -58,6 +59,17 @@ struct mscpd_dup_status {
 /* Fills the snapshot; the console zeroes it first. */
 typedef void (*mscpd_dup_status_fn)(void *context, struct mscpd_dup_status *status);
 
+enum mscpd_dup_refresh_result {
+    MSCPD_DUP_REFRESH_STARTED,
+    MSCPD_DUP_REFRESH_BUSY,
+    MSCPD_DUP_REFRESH_NOT_OPTICAL,
+    MSCPD_DUP_REFRESH_FAILED
+};
+
+/* A successful submission returns a nonzero ID unique across sessions. */
+typedef enum mscpd_dup_refresh_result (*mscpd_dup_refresh_fn)(
+    void *context, uint16_t unit, uint64_t *id);
+
 struct mscpd_dup_console_info {
     const char *node_name;
     const char *model;
@@ -67,6 +79,8 @@ struct mscpd_dup_console_info {
     /* Optional source for SHOW DISKS and SHOW CONNECTIONS. */
     mscpd_dup_status_fn status;
     void *status_context;
+    mscpd_dup_refresh_fn refresh;
+    void *refresh_context;
 };
 
 struct mscpd_dup_console {
@@ -76,6 +90,9 @@ struct mscpd_dup_console {
     size_t output_length;
     char line[80];
     size_t line_length;
+    bool line_overflow;
+    uint64_t refresh_id;
+    uint16_t refresh_unit;
 };
 
 /* The console stays silent until the host's first Ctrl/C or Ctrl/Y. */
@@ -89,6 +106,15 @@ void mscpd_dup_console_input(
     size_t size,
     uint64_t now_seconds
 );
+enum mscpd_dup_refresh_status {
+    MSCPD_DUP_DISC_CHECKED,
+    MSCPD_DUP_DISC_CHANGED,
+    MSCPD_DUP_DISC_ERROR
+};
+
+/* Ignore completions from a previous or different console session. */
+void mscpd_dup_console_refresh_done(struct mscpd_dup_console *console,
+    uint64_t id, enum mscpd_dup_refresh_status status, uint64_t blocks);
 bool mscpd_dup_console_pending(const struct mscpd_dup_console *console);
 /* Move up to capacity bytes of queued text to output; returns the count. */
 size_t mscpd_dup_console_read(

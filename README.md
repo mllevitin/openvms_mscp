@@ -38,6 +38,8 @@ or additional software on your OpenVMS nodes.
   read and write it concurrently.
 - Give an OpenVMS node access to a disk image, a modern block device,
   a Fibre Channel LUN or a physical CD-ROM drive.
+- Let OpenVMS [watch a quorum disk served by mscpd](docs/OPERATIONS.md#serving-a-quorum-disk)
+  over a direct HSC50 path.
 - Put a SCSI or Fibre Channel LTO drive on a Linux host and make it
   available to OpenVMS through TMSCP.
 - Type `SET HOST/HSC` at a DCL prompt and inspect the controller.
@@ -135,15 +137,30 @@ and coordination between nodes.
 | Physical CD-ROM drives, read-only | Yes | — |
 | SCSI and Fibre Channel tape drives | Yes | — |
 
+Choose [native HSC50 or EMULA disk addressing](docs/CONFIGURATION.md#disk-profiles).
+OpenVMS sees the capacity of the backing disk in 512-byte blocks. Geometry
+adjusts per unit, so a large FC LUN and a small image can share a controller.
+On HSC50, choose [RA81, RA82, RA90 or RA92](docs/CONFIGURATION.md#drive-profiles)
+per disk to see the model and geometry in `SHOW DEVICE/FULL`. A size mismatch
+warns and preserves the full disk as generic DU media.
+The storage device or array handles physical bad blocks.
+
 Each disk has one ordered command queue shared by its clients and an
-independent worker. Up to 16 ready writes to the same disk can share a
-single storage synchronization. Each command completes individually
-after synchronization succeeds.
+independent worker. The controller accepts READ, WRITE and COMPARE HOST DATA
+commands up to 16 MiB, using at most 1 MiB of disk data buffer per command.
+Up to 16 ready writes of 1 MiB or less can share one synchronization.
+Larger writes run individually and synchronize each chunk before requesting
+the next. The client receives one completion per command.
 
 MSCP READ and WRITE support the compare modifier. By default, the
 controller retries a mismatch once and can send Compare Error log
 datagrams to subscribed clients. COMPARE HOST DATA checks a host buffer
 against the disk without writing to either one. [Disk command handling](docs/ARCHITECTURE.md)
+
+The offline [mscpd-ra81 utility](docs/RA81_RCT.md#offline-conversion)
+imports, checks and exports RA81 images with replacement tables.
+It can [repair one damaged table copy](docs/RA81_RCT.md#recovering-one-damaged-rct-copy)
+from three verified copies. The extended image format is not yet a daemon backend.
 
 ### Tape storage — TMSCP
 
@@ -159,8 +176,11 @@ So do we.
 ![An OpenVMS SET HOST/HSC session listing two available disk units with SHOW DISKS](docs/screenshots/hsc-console.svg)
 
 Enable `controller.console` to connect from DCL through `MSCP$DUP`.
-The read-only console supports `SHOW SYSTEM`, `SHOW DISKS`,
-`SHOW CONNECTIONS`, `SHOW LINES` and other familiar commands.
+Use `SHOW SYSTEM`, `SHOW DISKS` and `SHOW CONNECTIONS` to inspect the controller.
+Changing a CD? Dismount it on every host, swap discs and type
+[`REFRESH DU9`](docs/OPERATIONS.md#changing-an-optical-disc) at the
+`HSC>` prompt for optical unit 9. The controller reports the new capacity
+without restarting or interrupting other units.
 
 No browser required.
 
@@ -319,6 +339,7 @@ Linux target host. See [Docker's multi-stage build documentation](https://docs.d
 ## Documentation
 
 - [Architecture and request lifecycle](docs/ARCHITECTURE.md)
+- [Run the P01–P08 OpenVMS disk benchmark on two cluster members](docs/BENCHMARK.md)
 - [Performance TODO and zero-copy plan](docs/TODO.md)
 - [Native DLM, quorum disk watching and OpenVMS RMS tests](docs/CLUSTER_LOCKING.md)
 - [Complete YAML and CLI configuration reference](docs/CONFIGURATION.md)

@@ -8,6 +8,56 @@ over Ethernet. The server host owns the backing storage. OpenVMS owns Files-11
 metadata, mounts, and cluster-wide filesystem coordination. The daemon
 participates as a storage endpoint and runs outside cluster membership.
 
+The [disk profile](CONFIGURATION.md#disk-profiles) controls how OpenVMS
+addresses a unit. File images and physical disks share the same MSCP
+transfer path.
+
+## Generic MSCP disks
+
+OpenVMS learns the media ID and exact user block count from ONLINE.
+GET UNIT STATUS (GTUNT) supplies geometry. Both controllers default to
+DUX00 media. In HSC50 mode an exact [RA drive profile](CONFIGURATION.md#drive-profiles)
+sets the media ID, model byte and geometry together before the first
+connection. A mismatch selects the complete generic profile below.
+The eight-byte HSC50 drive identifier uses disk class 2 and, for generic
+disks, the historical model byte 5 (RA81). Its low 48 bits encode
+the allocation class shifted left by 16 and the unit number. This identifies
+the virtual drive slot. Changing the effective model can change the
+identifier. A serial derived from that slot cannot detect a media swap.
+
+The OpenVMS geometry has one byte each for sectors per track and tracks
+per cylinder, and two bytes for cylinder count. For each generic unit select the
+first row that satisfies `floor(last_lbn / blocks_per_cylinder) < 65535`.
+The group count per cylinder is one.
+
+| Sectors per track | Tracks per group | Blocks per cylinder |
+| ---: | ---: | ---: |
+| 128 | 32 | 4,096 |
+| 128 | 64 | 8,192 |
+| 128 | 128 | 16,384 |
+| 128 | 255 | 32,640 |
+| 255 | 255 | 65,025 |
+
+Only the cylinder count rounds up. The last LBN stays at the end of the
+backend. For 146 GB the second row gives 34,810 cylinders. Requests past
+block 285,156,249 fail even though that last cylinder has unused positions.
+The geometry representation reaches 4,261,413,375 blocks. Larger disks
+fail validation. Client and filesystem limits may be lower.
+
+In HSC50 mode STCON sets CF_REPLC. GTUNT, ONLINE and SET UNIT
+CHARACTERISTICS set UF_REPLC and retain any write protection. The client
+leaves physical defect handling to the storage stack. The drive or array
+owns physical spares and remapping. No replacement sectors or RCT copies
+are exposed to the host. A file image inherits the guarantees of its
+underlying storage. An I/O error still reaches the MSCP error path and
+never triggers a guessed remap. The [offline RA81 tool](RA81_RCT.md)
+operates on a separate container format.
+
+A WRITE with Suppress Error Recovery (SEREC) still waits for storage
+synchronization. If a requested compare fails, the target reports the
+mismatch without repeating the write. This is the path used by an
+OpenVMS logical block write with IO$M_INHRETRY.
+
 ## Storage and membership profiles
 
 The executable selects one role at startup. The packaged service uses the
@@ -157,6 +207,16 @@ OpenVMS client
     TMSCP tape target -> per-device worker -> non-rewinding tape device
 ```
 
+**Disk command size.** READ, WRITE and COMPARE HOST DATA accept up to 16 MiB.
+The target checks the entire disk range and host buffer offset before I/O.
+A command keeps one request slot, one command reference and one buffer of
+at most 1 MiB. Each chunk advances both offsets. Only the final plain READ
+transfer carries the END. A verified transfer compares each chunk before
+advancing and retries a mismatch on that chunk alone. The reported mismatch
+offset counts bytes from the start of the command. The 16 MiB limit is a
+server capability. The EMULA STCON reply still omits MAXBCNT, so a client
+may issue much smaller commands.
+
 **Disk reads.** The target validates the unit, access state, byte count, and
 logical block range. The backend reads the requested bytes. The event loop
 then sends the data through the SCS block-transfer engine and completes the
@@ -166,15 +226,23 @@ worker and transport stages are finished.
 **Disk writes.** The target validates write access, requests the data from the
 client, and waits for the receive transfer to finish. Only then does it submit
 the local write. When the disk worker is available, the target takes the
-ready prefix of the disk queue, up to sixteen ordinary writes, with no timer
-to collect a larger group. The worker writes each range and synchronizes the
-file or block device once. Each client receives its own successful end only
-after that synchronization. A write or synchronization error fails the group
+ready prefix of the disk queue, up to sixteen ordinary writes of at most
+1 MiB each. It does not wait for more writes to arrive. The worker writes
+each range and synchronizes the file or block device once. Each client
+receives its own successful end only after that synchronization.
+A write or synchronization error fails the group
 with zero confirmed bytes and takes the unit offline. Earlier writes may have
 modified storage. A comparison write runs individually and verifies the data
-after synchronization. A lost connection or reply can leave the client uncertain whether the
-write reached storage. The protocol path does not guarantee exactly-once
-execution or survival through physical power loss.
+after synchronization.
+
+A larger WRITE runs alone on its disk. Each chunk completes a storage sync
+before the controller requests the next chunk. Other disks can keep working.
+On a write or sync failure the END counts only previously completed chunks.
+ABORT stops further work once the current operation drains. Neither ABORT
+nor disconnect rolls back data already written. A lost connection or reply
+can leave the client uncertain whether the write reached storage. The
+protocol path does not guarantee exactly-once execution or survival
+through physical power loss.
 
 **Tape operations.** Each tape unit has an exclusive owner because the drive
 has one physical position. One worker serializes record I/O, file marks, and
@@ -208,10 +276,29 @@ cluster services.
 - File images use an exclusive cooperative lock. Fixed block devices use
   an exclusive open and check capacity and device identity. Arrange exclusive
   use at the host level, including by other programs that ignore locks.
-- A changed optical disc invalidates that unit's media state. Reopen the
-  daemon after dismounting and checking the replacement media. A changed
-  block or tape backend can require a new process. Device nodes are chosen
-  from the configured paths.
+- Linux optical drives with no disc or an open tray have zero addressable
+  blocks. The daemon keeps the exclusive device descriptor and advertises
+  the drive in GET UNIT STATUS. ONLINE reports OFFLINE with the no-volume
+  subcode. A missing device or a failing status query still fails startup.
+  A capacity of zero on a drive reporting a loaded disc is invalid.
+- The optical backend checks the medium before and after reading. A detected
+  change invalidates the result. Existing claims on that disc must be released
+  by AVAILABLE or disconnect before the server can accept a new disc.
+- The [`REFRESH DUn` console command](OPERATIONS.md#changing-an-optical-disc)
+  addresses one configured optical unit. The event loop checks host claims,
+  queued and running requests, worker jobs and outstanding transfer buffers.
+  It takes the unit offline before submitting the check to its own worker.
+  While the worker runs, ONLINE reports no volume. The network loop keeps
+  servicing other drives.
+- The worker retains the exclusive descriptor and lock. A brief second
+  read-only open lets Linux revalidate the device capacity and cached blocks.
+  The worker checks device identity and rejects a further media change during
+  inspection. A successful check publishes the new size and geometry together.
+  A failed check leaves the unit offline. Changing the device itself can
+  require a daemon restart.
+- Each submitted check has an ID. The completion updates the drive even if the
+  operator has disconnected. Only the console session holding that ID gets
+  the reply. A reconnect cannot collect another session's response.
 - The main loop runs periodic transport and transfer checks. When stopping
   it attempts to drain pending work, closes paths, joins device workers,
   then releases their backends. A blocked kernel I/O can outlast the

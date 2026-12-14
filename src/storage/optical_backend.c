@@ -159,12 +159,12 @@ static struct mscpd_storage_result optical_info(
 {
     uint64_t blocks;
 
-    if (info == NULL || size == 0U || size > MSCPD_STORAGE_MAX_BACKEND_SIZE
+    if (info == NULL || size > MSCPD_STORAGE_MAX_BACKEND_SIZE
         || size % block_size != 0U) {
         return mscpd_storage_make_result(MSCPD_STORAGE_INVALID_RANGE, 0U, EINVAL);
     }
     blocks = size / block_size;
-    if (blocks == 0U || blocks > (uint64_t)UINT32_MAX + UINT64_C(1)) {
+    if (blocks > (uint64_t)UINT32_MAX + UINT64_C(1)) {
         return mscpd_storage_make_result(MSCPD_STORAGE_INVALID_RANGE, 0U, EOVERFLOW);
     }
     memset(info, 0, sizeof(*info));
@@ -175,7 +175,7 @@ static struct mscpd_storage_result optical_info(
     store_identity_u64(info->identity.value, device);
     info->size = size;
     info->block_count = blocks;
-    info->maximum_lbn = (uint32_t)(blocks - 1U);
+    info->maximum_lbn = blocks != 0U ? (uint32_t)(blocks - 1U) : 0U;
     info->block_size = block_size;
     info->mode = MSCPD_STORAGE_READ_ONLY;
     return mscpd_storage_make_result(MSCPD_STORAGE_OK, 0U, 0);
@@ -412,6 +412,11 @@ static struct mscpd_storage_result optical_read_exact(
         }
         transferred += (uint64_t)count;
     }
+    /* Never send a buffer across a change reported during pread. */
+    result = check_unchanged(optical);
+    if (result.status != MSCPD_STORAGE_OK) {
+        return result;
+    }
     return mscpd_storage_make_result(MSCPD_STORAGE_OK, transferred, 0);
 }
 
@@ -445,6 +450,101 @@ static const struct mscpd_storage_backend_ops optical_ops = {
     optical_close
 };
 
+static struct mscpd_storage_result inspect_disc(struct mscpd_optical_backend *optical,
+    struct mscpd_storage_info *info)
+{
+    int status = CDS_NO_INFO;
+    int changed = 0;
+    uint64_t size = 0U;
+    struct mscpd_storage_result result = get_drive_status(optical, &status);
+
+    if (result.status != MSCPD_STORAGE_OK) {
+        return result;
+    }
+    if (status == CDS_NO_DISC || status == CDS_TRAY_OPEN) {
+        return optical_info(optical->device, 0U, MSCPD_STORAGE_BLOCK_SIZE, info);
+    }
+    if (status == CDS_NO_INFO) {
+        return mscpd_storage_make_result(MSCPD_STORAGE_UNSUPPORTED, 0U, ENOTSUP);
+    }
+    if (status != CDS_DISC_OK) {
+        return mscpd_storage_make_result(MSCPD_STORAGE_IO, 0U, ENOMEDIUM);
+    }
+    /* Only initial open and an explicit refresh may accept a new baseline. */
+    result = get_media_changed(optical, &changed);
+    if (result.status != MSCPD_STORAGE_OK) {
+        return result;
+    }
+    result = get_size(optical, &size);
+    if (result.status != MSCPD_STORAGE_OK) {
+        return result;
+    }
+    if (size == 0U) {
+        return mscpd_storage_make_result(MSCPD_STORAGE_INVALID_RANGE, 0U, EINVAL);
+    }
+    return optical_info(optical->device, size, MSCPD_STORAGE_BLOCK_SIZE, info);
+}
+
+struct mscpd_storage_result mscpd_storage_refresh_optical(struct mscpd_storage *storage)
+{
+    struct mscpd_optical_backend *optical;
+    struct mscpd_storage_info info;
+    struct mscpd_storage_result result;
+    struct stat status;
+    int fd;
+    int rc;
+
+    if (storage == NULL || storage->ops != &optical_ops) {
+        return mscpd_storage_make_result(MSCPD_STORAGE_UNSUPPORTED, 0U, ENOTSUP);
+    }
+    optical = storage->context;
+    optical->media_changed = false;
+    result = check_path_identity(optical);
+    optical->media_changed = true; /* Keep reads disabled on every failure. */
+    if (result.status != MSCPD_STORAGE_OK) {
+        return result;
+    }
+    /* Opening the device again makes Linux revalidate its block cache and
+     * capacity. Keep the original exclusive descriptor and flock throughout. */
+    do {
+        fd = optical->io.open_fn(optical->io_context, optical->path,
+            O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        return mscpd_storage_make_result(MSCPD_STORAGE_IO, 0U, errno);
+    }
+    do {
+        rc = optical->io.fstat_fn(optical->io_context, fd, &status);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0) {
+        return close_after_error(&optical->io, optical->io_context, fd,
+            mscpd_storage_make_result(MSCPD_STORAGE_IO, 0U, errno));
+    }
+    if (!S_ISBLK(status.st_mode) || (uint64_t)status.st_rdev != optical->device) {
+        optical->backend_changed = true;
+        return close_after_error(&optical->io, optical->io_context, fd,
+            mscpd_storage_make_result(MSCPD_STORAGE_BACKEND_CHANGED, 0U, 0));
+    }
+    if (optical->io.close_fn(optical->io_context, fd) != 0) {
+        return mscpd_storage_make_result(MSCPD_STORAGE_IO, 0U, errno);
+    }
+    result = inspect_disc(optical, &info);
+    if (result.status != MSCPD_STORAGE_OK) {
+        return result;
+    }
+    optical->info = info;
+    optical->media_changed = false;
+    if (info.block_count != 0U) {
+        result = check_unchanged(optical);
+        if (result.status != MSCPD_STORAGE_OK) {
+            optical->media_changed = true;
+            return result;
+        }
+    }
+    storage->info = info;
+    return result;
+}
+
 struct mscpd_storage_result mscpd_optical_backend_open_with_io(
     const struct mscpd_storage_config *config,
     const struct mscpd_optical_io_ops *io,
@@ -458,9 +558,6 @@ struct mscpd_storage_result mscpd_optical_backend_open_with_io(
     struct mscpd_storage_result result;
     struct stat path_status;
     struct stat fd_status;
-    uint64_t size = 0U;
-    int drive_status = CDS_NO_INFO;
-    int changed = 0;
     int call_result;
     int fd;
     int saved_errno;
@@ -515,29 +612,8 @@ struct mscpd_storage_result mscpd_optical_backend_open_with_io(
     probe.fd = fd;
     probe.io = *io;
     probe.io_context = io_context;
-    result = get_drive_status(&probe, &drive_status);
-    if (result.status != MSCPD_STORAGE_OK) {
-        return close_after_error(io, io_context, fd, result);
-    }
-    if (drive_status == CDS_NO_INFO) {
-        return close_after_error(io, io_context, fd,
-            mscpd_storage_make_result(MSCPD_STORAGE_UNSUPPORTED, 0U, ENOTSUP));
-    }
-    if (drive_status != CDS_DISC_OK) {
-        return close_after_error(io, io_context, fd,
-            mscpd_storage_make_result(MSCPD_STORAGE_IO, 0U, ENOMEDIUM));
-    }
-    /* Consume the descriptor's initial media-change indication as baseline. */
-    result = get_media_changed(&probe, &changed);
-    if (result.status != MSCPD_STORAGE_OK) {
-        return close_after_error(io, io_context, fd, result);
-    }
-    result = get_size(&probe, &size);
-    if (result.status != MSCPD_STORAGE_OK) {
-        return close_after_error(io, io_context, fd, result);
-    }
-    result = optical_info((uint64_t)fd_status.st_rdev, size,
-        config->block_size, &info);
+    probe.device = (uint64_t)fd_status.st_rdev;
+    result = inspect_disc(&probe, &info);
     if (result.status != MSCPD_STORAGE_OK) {
         return close_after_error(io, io_context, fd, result);
     }

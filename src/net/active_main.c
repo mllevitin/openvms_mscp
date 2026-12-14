@@ -83,6 +83,7 @@ _Static_assert(MSCPD_MSCP_TARGET_MAX_COMMANDS <= MSCPD_STORAGE_WRITE_GROUP_MAX,
 static volatile sig_atomic_t stop_requested;
 
 struct active_unit_option {
+    const struct mscpd_drive_profile *drive_profile;
     const char *path;
     uint16_t unit_number;
     bool writable;
@@ -125,6 +126,7 @@ struct active_options {
     bool release_on_input, master_ex, convert_ex, has_release_value;
     uint8_t release_value[16];
     bool unix_node;
+    bool hsc50;
     enum cluster_probe_mode cluster_probe;
     char unix_release[8];
     bool tmscp_probe;
@@ -168,11 +170,13 @@ struct active_read {
     uint32_t waiting_sequence;
     uint8_t *buffer;
     uint32_t length;
+    uint32_t capacity;
     struct active_peer *peer;
     struct active_unit *unit;
 };
 
 struct active_unit {
+    uint64_t refresh_id;
     struct mscpd_storage *storage;
     struct mscpd_storage_worker *worker;
     struct mscpd_storage_info info;
@@ -321,6 +325,7 @@ struct active_join_coordinator {
 };
 
 struct active_runtime {
+    uint64_t next_refresh_id;
     struct active_join_coordinator coordinator;
     uint8_t ready_members[MSCPD_CLUSTER_VECTOR_BYTES];
     struct active_remaster remaster;
@@ -408,10 +413,13 @@ static time_t active_start_seconds;
 #define ACTIVE_UNIX_SOFTWARE "LNUX"
 #endif
 
-/* The controller identity mscpd announces in PPD START; VMS shows it in
- * SHOW CLUSTER, and the console's SHOW SYSTEM repeats it. */
-static const char controller_hardware_type[] = "HS50";
-static const char controller_software_version[] = "V1.0";
+/* Direct CLI launches have no YAML configuration. */
+static const struct mscpd_controller_identity *controller_identity(
+    const struct active_options *options)
+{
+    return options->loaded_config.version == 0U ? &mscpd_default_controller_identity
+        : &options->loaded_config.identity;
+}
 
 /* Keep the printable part of a space-padded PPD node name. */
 static void remember_node_name(
@@ -487,8 +495,8 @@ static void dup_status(void *context, struct mscpd_dup_status *status)
 
     for (index = 0U; index < runtime->unit_count
             && status->disk_count < MSCPD_DUP_STATUS_MAX_DISKS; ++index) {
-        uint16_t wire_unit = (uint16_t)(MSCPD_MSCP_SLUN
-            | runtime->units[index].unit_number);
+        uint16_t wire_unit = mscpd_mscp_target_wire_unit(runtime->mscp,
+            runtime->units[index].unit_number);
         struct mscpd_mscp_unit_config config;
         struct mscpd_dup_disk *disk;
         size_t peer;
@@ -499,6 +507,7 @@ static void dup_status(void *context, struct mscpd_dup_status *status)
         }
         disk = &status->disks[status->disk_count++];
         disk->unit = runtime->units[index].unit_number;
+        disk->offline = mscpd_mscp_target_unit_offline(runtime->mscp, wire_unit);
         mscpd_dup_media_name(config.media_identifier, disk->type);
         disk->microcode_version = 1U;
         disk->hardware_version = 0U;
@@ -554,6 +563,9 @@ static bool dup_same_connection(
 
 static void dup_reset(struct active_peer *active_peer);
 
+static enum mscpd_dup_refresh_result start_optical_refresh(
+    void *context, uint16_t number, uint64_t *id);
+
 /* A new MSCP$DUP connection starts with an idle server. Each host gets one
  * console; a second connection from the same host is disconnected. */
 static void dup_connected(
@@ -576,12 +588,14 @@ static void dup_connected(
     memset(&program, 0, sizeof(program));
     program.node_name = runtime->options.node_name != NULL
         ? runtime->options.node_name : "";
-    program.model = controller_hardware_type;
-    program.version = controller_software_version;
+    program.model = controller_identity(&runtime->options)->hardware_type;
+    program.version = controller_identity(&runtime->options)->software_version;
     memcpy(program.system_id, runtime->options.local_scs_system_id, 6U);
     program.boot_seconds = (uint64_t)active_start_seconds;
     program.status = dup_status;
     program.status_context = runtime;
+    program.refresh = start_optical_refresh;
+    program.refresh_context = active_peer;
     mscpd_dup_server_init(&active_peer->dup.server, &program);
     active_peer->dup.connection = handle;
     active_peer->dup.connected = true;
@@ -941,7 +955,7 @@ static void usage(const char *program)
         "--read-only-optical-unit N:/ABS/DEVICE | "
         "--writable-block-unit N:/ABS/DEVICE) [...]) "
         "--allocation-class N] "
-        "(--controller-profile cmdnas-hsc | --node-profile unix-x86-64) "
+        "(--controller-profile cmdnas-hsc|hsc50 | --node-profile unix-x86-64) "
         "--active-confirmed "
         "[--validate-config-only | --preflight-config "
         "[--preflight-wait-ms N]]\n",
@@ -1231,6 +1245,7 @@ static bool parse_yaml_options(
     result->allocation_class = result->loaded_config.allocation_class;
     result->run_forever = true;
     result->active_confirmed = true;
+    result->hsc50 = strcmp(result->loaded_config.controller_profile, "hsc50") == 0;
     result->console_enabled = result->loaded_config.console;
     if (result->loaded_config.scs_system_id_explicit) {
         memcpy(result->local_scs_system_id,
@@ -1264,6 +1279,7 @@ static bool parse_yaml_options(
                     writable, backend_type)) {
                 return false;
             }
+            result->units[result->unit_count - 1U].drive_profile = device->drive_profile;
             result->mscp_enabled = true;
             result->mscp_writable = result->mscp_writable || writable;
         }
@@ -1565,7 +1581,8 @@ static bool parse_options(int argc, char **argv, struct active_options *result)
             result->allocation_class = (uint8_t)value;
         } else if (strcmp(argv[index], "--controller-profile") == 0
             && index + 1 < argc) {
-            if (profile || strcmp(argv[++index], "cmdnas-hsc") != 0) {
+            result->hsc50 = strcmp(argv[++index], "hsc50") == 0;
+            if (profile || (!result->hsc50 && strcmp(argv[index], "cmdnas-hsc") != 0)) {
                 return false;
             }
             profile = true;
@@ -1770,6 +1787,20 @@ static void report_backend_failure(const char *kind, const char *operation,
         status, error == 0 ? "" : " - ", error == 0 ? "" : strerror(error));
 }
 
+static const struct mscpd_drive_profile *resolve_drive_profile(
+    const struct active_unit_option *option, uint64_t blocks)
+{
+    const struct mscpd_drive_profile *drive = option->drive_profile;
+
+    if (drive != NULL && blocks != drive->blocks) {
+        (void)fprintf(stderr, "Warning: unit %u drive_profile=%s expects %" PRIu32
+            " blocks, backend has %" PRIu64 " blocks, using generic\n",
+            (unsigned int)option->unit_number, drive->name, drive->blocks, blocks);
+        return NULL;
+    }
+    return drive;
+}
+
 static enum active_preflight_status preflight_runtime_backends_once(
     const struct active_options *options
 )
@@ -1814,6 +1845,14 @@ static enum active_preflight_status preflight_runtime_backends_once(
             valid = false;
             break;
         }
+        if (infos[index].block_count > MSCPD_MSCP_GEOMETRY_MAX_BLOCKS) {
+            (void)fprintf(stderr, "Disk '%s': %" PRIu64 " blocks exceed OpenVMS geometry limit %" PRIu32 "\n",
+                config.path, infos[index].block_count, MSCPD_MSCP_GEOMETRY_MAX_BLOCKS);
+            valid = false;
+            status = ACTIVE_PREFLIGHT_REJECTED;
+            break;
+        }
+        (void)resolve_drive_profile(&options->units[index], infos[index].block_count);
         for (size_t previous = 0U; previous < index; ++previous) {
             if (mscpd_storage_same_identity(
                     &infos[previous], &infos[index])) {
@@ -2243,6 +2282,8 @@ static bool send_ppd(struct active_peer *active_peer, uint16_t type)
         }
         payload_size = 4U;
     } else {
+        const struct mscpd_controller_identity *identity = controller_identity(&runtime->options);
+
         value.type = type;
         memcpy(value.system_id, runtime->options.local_scs_system_id, 6U);
         value.protocol = 1U;
@@ -2250,10 +2291,14 @@ static bool send_ppd(struct active_peer *active_peer, uint16_t type)
         value.max_message = ACTIVE_PPD_MAX_MESSAGE;
         memcpy(value.software_type, runtime->options.unix_node ? ACTIVE_UNIX_SOFTWARE : "HSC ", 4U);
         memcpy(value.software_version, runtime->options.unix_node
-            ? runtime->options.unix_release : controller_software_version, 4U);
+            ? runtime->options.unix_release : identity->software_version, 4U);
         value.software_incarnation = runtime->ppd_incarnation;
-        memcpy(value.hardware_type, runtime->options.unix_node ? "X64 " : controller_hardware_type, 4U);
-        memset(value.hardware_version, ' ', sizeof(value.hardware_version));
+        memcpy(value.hardware_type, runtime->options.unix_node ? "X64 " : identity->hardware_type, 4U);
+        if (runtime->options.unix_node) {
+            memset(value.hardware_version, ' ', sizeof(value.hardware_version));
+        } else {
+            memcpy(value.hardware_version, identity->hardware_version, sizeof(value.hardware_version));
+        }
         memset(value.node_name, ' ', sizeof(value.node_name));
         memcpy(value.node_name, runtime->options.node_name,
             strlen(runtime->options.node_name));
@@ -2399,7 +2444,7 @@ static struct active_unit *active_unit_from_wire(
     size_t index;
 
     for (index = 0U; index < runtime->unit_count; ++index) {
-        if ((uint16_t)(MSCPD_MSCP_SLUN | runtime->units[index].unit_number)
+        if (mscpd_mscp_target_wire_unit(runtime->mscp, runtime->units[index].unit_number)
             == wire_unit) {
             return &runtime->units[index];
         }
@@ -2472,7 +2517,7 @@ static void release_read(struct active_runtime *runtime, struct active_read *rea
         read->buffer_registered = false;
     }
     if (read->buffer != NULL) {
-        memset(read->buffer, 0, read->length);
+        memset(read->buffer, 0, read->capacity);
         free(read->buffer);
     }
     memset(read, 0, sizeof(*read));
@@ -2880,6 +2925,11 @@ static bool submit_write_group(struct active_runtime *runtime, const struct mscp
             || info.state != MSCPD_MSCP_REQUEST_STORAGE || read->length != info.byte_count) {
             return false;
         }
+        /* One group can contain requests from different peers. */
+        FRAME_TRACE("time_ms=%" PRIu64 " layer=mscp peer=%zu action=group_write"
+            " request=%" PRIu32 "/%" PRIu32 " bytes=%" PRIu32 "\n",
+            runtime->now_ms, read->peer->index, read->request.slot,
+            read->request.generation, info.byte_count);
         jobs[i] = disk_write_job(runtime, read,
             (uint64_t)info.logical_block * MSCPD_STORAGE_BLOCK_SIZE, info.byte_count, false);
     }
@@ -2970,6 +3020,12 @@ static void execute_mscp_action(
             && action->message[10] == 6U && action->message[11] == 0U) {
             ++active_peer->mscp_write_refusals;
         }
+        /* Verified reads return a separate END after their last comparison. */
+        if (action->message_size == 32U && action->message[8] == UINT8_C(0xa1)
+            && action->message[10] == 0U && action->message[11] == 0U
+            && action->request.generation != 0U) {
+            ++active_peer->mscp_reads_completed;
+        }
         if (action->message_size == 36U
             && action->message[8] == UINT8_C(0xa2)
             && action->message[10] == 0U && action->message[11] == 0U
@@ -3004,19 +3060,13 @@ static void execute_mscp_action(
             runtime->failed = true;
             return;
         }
-        read = action->verify ? read_from_request(runtime, action->request) : NULL;
-        /* Only verification after READ/WRITE needs a previous transfer.
-         * Standalone COMP starts here with a fresh host receive buffer. */
-        if (refetch && action->verify && read == NULL) {
-            runtime->failed = true;
-            return;
-        }
-        if (read != NULL) {
-            /* The original transfer and any storage job have completed.
-             * Reuse their buffer for the host re-fetch and for retries. */
-            if (read->peer != active_peer || read->unit != unit
+        if (action->reuse_buffer) {
+            read = read_from_request(runtime, action->request);
+            /* The prior operation has completed. Reuse its allocation for
+             * retries, verification and subsequent chunks, including a short tail. */
+            if (read == NULL || read->peer != active_peer || read->unit != unit
                 || read->transfer_started || read->buffer == NULL
-                || read->length != action->byte_count) {
+                || action->byte_count > read->capacity) {
                 runtime->failed = true;
                 return;
             }
@@ -3036,7 +3086,8 @@ static void execute_mscp_action(
             }
             memset(read, 0, sizeof(*read));
             if (!sync) {
-                read->buffer = malloc(action->byte_count);
+                read->capacity = action->byte_count;
+                read->buffer = malloc(read->capacity);
                 if (read->buffer == NULL) {
                     runtime->failed = true;
                     return;
@@ -3113,7 +3164,7 @@ static void execute_mscp_action(
         if (status != MSCPD_STORAGE_WORKER_OK) {
             release_read(runtime, read);
             runtime->failed = true;
-        } else if (!sync) {
+        } else if (!sync && !action->reuse_buffer) {
             ++active_peer->mscp_reads;
         }
         return;
@@ -3143,7 +3194,8 @@ static void execute_mscp_action(
                 return;
             }
             memset(read, 0, sizeof(*read));
-            read->buffer = calloc(1U, action->byte_count);
+            read->capacity = action->byte_count;
+            read->buffer = calloc(1U, read->capacity);
             if (read->buffer == NULL) {
                 runtime->failed = true;
                 return;
@@ -3177,15 +3229,15 @@ static void execute_mscp_action(
 
         read = read_from_request(runtime, action->request);
         if (read == NULL || read->unit == NULL
-            || (uint16_t)(MSCPD_MSCP_SLUN | read->unit->unit_number)
+            || mscpd_mscp_target_wire_unit(runtime->mscp, read->unit->unit_number)
                 != action->unit
             || !connection_valid
             || active_peer == NULL
             || !mscpd_scs_session_connection_info(active_peer->scs,
                 connection, &info)
             || action->remote_connection != info.local_connection
-            /* A compare READ sends its END only after the compare. */
-            || (!action->verify && mscpd_scs_session_prepare_reply_application(
+            /* Only the last plain READ chunk can carry the command reply. */
+            || (action->message_size != 0U && mscpd_scs_session_prepare_reply_application(
                 active_peer->scs, connection,
                 (struct mscpd_span){action->message, action->message_size},
                 runtime->now_ms,
@@ -3207,14 +3259,13 @@ static void execute_mscp_action(
                 connection.generation, info.local_connection, response_id,
                 read->buffer_handle, 0U, action->remote_buffer_name,
                 action->remote_buffer_offset, action->byte_count,
-                action->verify ? (struct mscpd_span){NULL, 0U}
-                    : (struct mscpd_span){final_message, final_size},
+                (struct mscpd_span){final_message, final_size},
                 runtime->now_ms, &read->transfer) != MSCPD_TRANSFER_OK) {
             runtime->failed = true;
             return;
         }
         read->transfer_started = true;
-        if ((!action->verify && mscpd_mscp_target_commit_read_end(runtime->mscp,
+        if ((final_size != 0U && mscpd_mscp_target_commit_read_end(runtime->mscp,
                 read->request) != MSCPD_MSCP_TARGET_OK)
             || !pump_read_transfers(active_peer)) {
             runtime->failed = true;
@@ -3254,7 +3305,7 @@ static void execute_mscp_action(
 
         read = read_from_request(runtime, action->request);
         if (read == NULL || read->unit == NULL
-            || (uint16_t)(MSCPD_MSCP_SLUN | read->unit->unit_number)
+            || mscpd_mscp_target_wire_unit(runtime->mscp, read->unit->unit_number)
                 != action->unit) {
             runtime->failed = true;
             return;
@@ -3286,7 +3337,7 @@ static void execute_mscp_action(
             return;
         }
         if (read == NULL || read->unit == NULL
-            || (uint16_t)(MSCPD_MSCP_SLUN | read->unit->unit_number)
+            || mscpd_mscp_target_wire_unit(runtime->mscp, read->unit->unit_number)
                 != action->unit
             || !read->transfer_started
             || mscpd_transfer_cancel(read->peer->transfer, read->transfer,
@@ -3395,6 +3446,100 @@ static void drain_disk_output(struct active_peer *peer)
     }
 }
 
+static enum mscpd_dup_refresh_result start_optical_refresh(
+    void *context, uint16_t number, uint64_t *id)
+{
+    struct active_peer *peer = context;
+    struct active_runtime *runtime = peer->runtime;
+    struct mscpd_storage_worker_info info;
+    struct mscpd_storage_job job = { .operation = MSCPD_STORAGE_JOB_REFRESH_OPTICAL };
+
+    if (runtime->mscp == NULL) {
+        return MSCPD_DUP_REFRESH_NOT_OPTICAL;
+    }
+    uint16_t wire = mscpd_mscp_target_wire_unit(runtime->mscp, number);
+    struct active_unit *unit = active_unit_from_wire(runtime, wire);
+
+    if (unit == NULL || unit->info.type != MSCPD_STORAGE_BACKEND_OPTICAL_DEVICE) {
+        return MSCPD_DUP_REFRESH_NOT_OPTICAL;
+    }
+    if (stop_requested || runtime->failed
+        || mscpd_storage_worker_get_info(unit->worker, &info) != MSCPD_STORAGE_WORKER_OK
+        || !info.accepting) {
+        return MSCPD_DUP_REFRESH_FAILED;
+    }
+    /* A detached request can still own a worker slot or a transfer buffer. */
+    if (unit->refresh_id != 0U || info.outstanding != 0U) {
+        return MSCPD_DUP_REFRESH_BUSY;
+    }
+    for (size_t i = 0U; i < ACTIVE_IO_SLOTS; ++i) {
+        if (runtime->reads[i].used && runtime->reads[i].unit == unit) {
+            return MSCPD_DUP_REFRESH_BUSY;
+        }
+    }
+    /* Block ONLINE before the worker touches the medium. */
+    if (!mscpd_mscp_target_set_removable_media(runtime->mscp, wire, 0U)) {
+        return MSCPD_DUP_REFRESH_BUSY;
+    }
+    job.storage = unit->storage;
+    if (++runtime->next_refresh_id == 0U) {
+        ++runtime->next_refresh_id;
+    }
+    job.local_id = runtime->next_refresh_id;
+    if (mscpd_storage_worker_submit(unit->worker, &job) != MSCPD_STORAGE_WORKER_OK) {
+        (void)fprintf(stderr, "Unit %u optical refresh submission failed, drive offline\n",
+            (unsigned int)number);
+        return MSCPD_DUP_REFRESH_FAILED;
+    }
+    unit->refresh_id = job.local_id;
+    *id = job.local_id;
+    (void)printf("layer=dup peer=%zu unit=%u action=refresh\n", peer->index, (unsigned int)number);
+    return MSCPD_DUP_REFRESH_STARTED;
+}
+
+static void finish_optical_refresh(struct active_runtime *runtime,
+    struct active_unit *unit, const struct mscpd_storage_completion *completion)
+{
+    const struct mscpd_storage_result *result = &completion->result;
+    uint16_t wire = mscpd_mscp_target_wire_unit(runtime->mscp, unit->unit_number);
+    uint64_t id = unit->refresh_id;
+    enum mscpd_dup_refresh_status status = MSCPD_DUP_DISC_ERROR;
+
+    if (id == 0U || completion->job.local_id != id || completion->job.storage != unit->storage) {
+        (void)fprintf(stderr, "Unexpected optical completion for unit %u\n",
+            (unsigned int)unit->unit_number);
+        runtime->failed = true;
+        return;
+    }
+    unit->refresh_id = 0U;
+    if (result->status != MSCPD_STORAGE_OK) {
+        if (result->status == MSCPD_STORAGE_MEDIA_CHANGED) {
+            status = MSCPD_DUP_DISC_CHANGED;
+        }
+        (void)fprintf(stderr, "layer=storage unit=%u action=refresh status=%s errno=%d offline=1\n",
+            (unsigned int)unit->unit_number, mscpd_storage_status_name(result->status),
+            result->saved_errno);
+    } else if (mscpd_storage_info(unit->storage, &unit->info).status != MSCPD_STORAGE_OK
+        || !mscpd_mscp_target_set_removable_media(runtime->mscp, wire, unit->info.block_count)) {
+        (void)fprintf(stderr, "Unit %u rejected new optical capacity, drive offline\n",
+            (unsigned int)unit->unit_number);
+    } else {
+        status = MSCPD_DUP_DISC_CHECKED;
+        (void)printf("layer=storage unit=%u action=refresh status=%s blocks=%" PRIu64 "\n",
+            (unsigned int)unit->unit_number, unit->info.block_count == 0U ? "empty" : "ready",
+            unit->info.block_count);
+    }
+    /* The initiating session can disappear while the drive spins up. */
+    for (size_t i = 0U; i < runtime->peer_count; ++i) {
+        struct active_dup *dup = &runtime->peers[i].dup;
+        if (dup->connected && dup->server.active && dup->server.console.refresh_id == id) {
+            mscpd_dup_console_refresh_done(&dup->server.console, id, status,
+                unit->info.block_count);
+            break;
+        }
+    }
+}
+
 static void process_storage_completions(
     struct active_runtime *runtime,
     struct active_unit *unit
@@ -3414,6 +3559,14 @@ static void process_storage_completions(
         if (status == MSCPD_STORAGE_WORKER_EMPTY
             || status == MSCPD_STORAGE_WORKER_STOPPED) {
             break;
+        }
+        if (status == MSCPD_STORAGE_WORKER_OK
+            && completion.job.operation == MSCPD_STORAGE_JOB_REFRESH_OPTICAL) {
+            finish_optical_refresh(runtime, unit, &completion);
+            if (storage_result_requires_restart(&completion.result)) {
+                restart_required = true;
+            }
+            continue;
         }
         if (status != MSCPD_STORAGE_WORKER_OK || completion.job.local_id == 0U) {
             runtime->failed = true;
@@ -3593,9 +3746,9 @@ static void finish_transfer(
         runtime->failed = true;
     }
     bool finished = !mscpd_mscp_target_request_info(runtime->mscp, request, &info);
-    /* COMP receives host data too, but cannot satisfy a READ probe. */
+    /* Intermediate chunks keep the same request alive. */
     if (!runtime->failed && success && read->used && !read->receiving
-        && (finished ? !fetched : fetched && info.opcode == 0x21U)) {
+        && finished && !fetched) {
         ++active_peer->mscp_reads_completed;
     }
     /* A submitted storage job still owns the slot and its buffer. */
@@ -4068,7 +4221,7 @@ static void update_ppd_open(struct active_peer *active_peer)
         (void)printf("time_ms=%" PRIu64
             " layer=ppd peer=%zu action=path_open role=%s hwtype=%s swtype=%s\n",
             runtime->now_ms, active_peer->index, runtime->options.unix_node ? "Unix" : "HSC",
-            runtime->options.unix_node ? "X64" : controller_hardware_type,
+            runtime->options.unix_node ? "X64" : controller_identity(&runtime->options)->hardware_type,
             runtime->options.unix_node ? ACTIVE_UNIX_SOFTWARE : "HSC");
         if ((runtime->options.scs_probe || runtime->options.mscp_enabled
                 || runtime->options.tmscp_enabled)
@@ -7822,9 +7975,12 @@ static struct mscpd_scs_session_config active_scs_config(
 
 static bool initialise_mscp_runtime(struct active_runtime *runtime)
 {
-    struct mscpd_mscp_target_config target_config =
-        mscpd_mscp_target_config_init(runtime->options.local_scs_system_id,
+    struct mscpd_mscp_target_config target_config = runtime->options.hsc50
+        ? mscpd_mscp_target_config_hsc50(runtime->options.local_scs_system_id,
+            runtime->options.allocation_class)
+        : mscpd_mscp_target_config_init(runtime->options.local_scs_system_id,
             runtime->options.allocation_class);
+    char media[MSCPD_MSCP_TARGET_MAX_UNITS][8];
     int saved_error = 0;
 
     for (size_t index = 0U; index < runtime->options.unit_count; ++index) {
@@ -7850,11 +8006,24 @@ static bool initialise_mscp_runtime(struct active_runtime *runtime)
         runtime->unit_count = index + 1U;
         unit->unit_number = option->unit_number;
         unit->writable = option->writable;
-        if (mscpd_storage_info(unit->storage, &unit->info).status
-                != MSCPD_STORAGE_OK
-            || !mscpd_mscp_target_config_add_unit_with_media(&target_config,
+        if (mscpd_storage_info(unit->storage, &unit->info).status != MSCPD_STORAGE_OK) {
+            (void)fprintf(stderr, "Unit %u storage inspection failed\n",
+                (unsigned int)unit->unit_number);
+            destroy_mscp_runtime(runtime);
+            return false;
+        }
+        const struct mscpd_drive_profile *drive =
+            resolve_drive_profile(option, unit->info.block_count);
+
+        if (drive == NULL) {
+            memcpy(media[index], "DUX00", sizeof("DUX00"));
+        } else {
+            mscpd_dup_media_name(drive->media_identifier, media[index]);
+        }
+        if (!mscpd_mscp_target_config_add_profiled_unit(&target_config,
                 unit->unit_number, unit->info.maximum_lbn, unit->writable,
-                unit->info.media_type == MSCPD_STORAGE_MEDIA_REMOVABLE)) {
+                unit->info.media_type == MSCPD_STORAGE_MEDIA_REMOVABLE,
+                drive)) {
             (void)fprintf(stderr, "Unit %u configuration rejected\n",
                 (unsigned int)unit->unit_number);
             destroy_mscp_runtime(runtime);
@@ -7887,6 +8056,14 @@ static bool initialise_mscp_runtime(struct active_runtime *runtime)
     for (size_t index = 0U; index < runtime->unit_count; ++index) {
         struct active_unit *unit = &runtime->units[index];
 
+        if (unit->info.block_count == 0U
+            && !mscpd_mscp_target_set_removable_media(runtime->mscp,
+                mscpd_mscp_target_wire_unit(runtime->mscp, unit->unit_number), 0U)) {
+            (void)fprintf(stderr, "Unit %u rejects an empty drive\n",
+                (unsigned int)unit->unit_number);
+            destroy_mscp_runtime(runtime);
+            return false;
+        }
         if (mscpd_storage_worker_start(unit->storage,
                 MSCPD_STORAGE_WORKER_MAX_JOBS, &unit->worker,
                 &saved_error) != MSCPD_STORAGE_WORKER_OK) {
@@ -7902,7 +8079,7 @@ static bool initialise_mscp_runtime(struct active_runtime *runtime)
 
         (void)printf("layer=storage backend=%s media_type=%s mode=%s"
             " action=open blocks=%" PRIu64
-            " maximum_lbn=%" PRIu32 " unit=$%u$DUA%u media=DUX00"
+            " maximum_lbn=%" PRIu32 " unit=$%u$DUA%u media=%s"
             " capabilities=0x%08" PRIx32
             " lane=per-backend queue_capacity=%u\n",
             mscpd_storage_backend_type_name(unit->info.type),
@@ -7910,7 +8087,7 @@ static bool initialise_mscp_runtime(struct active_runtime *runtime)
             unit->writable ? "write-sync" : "read-only",
             unit->info.block_count, unit->info.maximum_lbn,
             (unsigned int)runtime->options.allocation_class,
-            (unsigned int)unit->unit_number,
+            (unsigned int)unit->unit_number, media[index],
             unit->info.capabilities,
             (unsigned int)MSCPD_STORAGE_WORKER_MAX_JOBS);
     }
@@ -8334,6 +8511,11 @@ static bool runtime_busy(const struct active_runtime *runtime)
             return true;
         }
     }
+    for (index = 0U; index < runtime->unit_count; ++index) {
+        if (runtime->units[index].refresh_id != 0U) {
+            return true;
+        }
+    }
     if (runtime->options.mscp_enabled
         && mscpd_mscp_target_outstanding(runtime->mscp) != 0U) {
         return true;
@@ -8589,7 +8771,8 @@ int main(int argc, char **argv)
         " profile=%s node=%s group=%u peer_mode=%s peers=%zu"
         " peer_limit=%zu duration_ms=%" PRIu32
         " run_forever=%u\n",
-        start_ms, runtime.options.unix_node ? "unix-x86-64" : "cmdnas-hsc",
+        start_ms, runtime.options.unix_node ? "unix-x86-64"
+            : (runtime.options.hsc50 ? "hsc50" : "cmdnas-hsc"),
         runtime.options.node_name, (unsigned int)runtime.options.group,
         runtime.options.discover_peers ? "cluster" : "static",
         runtime.peer_count, runtime.peer_limit, runtime.options.duration_ms,

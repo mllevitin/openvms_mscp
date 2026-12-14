@@ -140,6 +140,8 @@ add_library(mscpd_storage STATIC
   src/storage/backend.c
   src/storage/file_backend.c
   src/storage/range.c
+  src/storage/ra81.c
+  src/storage/ra81_image.c
 )
 # Block and optical devices use Linux ioctls; elsewhere only file images work.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -148,8 +150,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     src/storage/optical_backend.c)
 endif()
 target_include_directories(mscpd_storage PUBLIC include)
+target_link_libraries(mscpd_storage PUBLIC mscpd_wire)
 mscpd_set_warnings(mscpd_storage)
 mscpd_set_sanitizers(mscpd_storage)
+
+add_executable(mscpd-ra81 tools/ra81.c)
+target_link_libraries(mscpd-ra81 PRIVATE mscpd_storage)
+mscpd_set_warnings(mscpd-ra81)
+mscpd_set_sanitizers(mscpd-ra81)
 
 # Developer benchmark. Build explicitly to keep it out of the runtime package.
 add_executable(mscpd-profile-file EXCLUDE_FROM_ALL tools/profile_file_io.c)
@@ -234,7 +242,7 @@ endif()
 
 install(TARGETS mscpd-nisca-active mscpd-nisca-passive
   RUNTIME DESTINATION ${CMAKE_INSTALL_SBINDIR})
-install(TARGETS mscpd-wire-decode RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS mscpd-wire-decode mscpd-ra81 RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/packaging/mscpd.service"
   DESTINATION ${MSCPD_SYSTEMD_UNIT_DIR})
 install(FILES packaging/mscpd.sysusers
@@ -250,7 +258,7 @@ install(FILES third_party/libyaml/License
 install(FILES packaging/mscpd-write.conf.example
   DESTINATION ${CMAKE_INSTALL_DOCDIR}/examples)
 install(FILES README.md LICENSE NOTICE docs/ARCHITECTURE.md docs/CONFIGURATION.md
-  docs/HISTORY.md docs/OPERATIONS.md docs/COMPOSE.md docs/CLUSTER_LOCKING.md docs/TODO.md
+  docs/RA81_RCT.md docs/HISTORY.md docs/OPERATIONS.md docs/COMPOSE.md docs/CLUSTER_LOCKING.md docs/TODO.md
   DESTINATION ${CMAKE_INSTALL_DOCDIR})
 install(FILES docs/screenshots/show-cluster.svg docs/screenshots/show-device.svg
   docs/screenshots/hsc-console.svg
@@ -399,6 +407,17 @@ if(BUILD_TESTING)
   )
   mscpd_set_warnings(mscpd-unit-tests)
   mscpd_set_sanitizers(mscpd-unit-tests)
+
+  add_executable(mscpd-ra81-tests tests/storage/test_ra81.c)
+  target_link_libraries(mscpd-ra81-tests PRIVATE mscpd_storage)
+  mscpd_set_warnings(mscpd-ra81-tests)
+  mscpd_set_sanitizers(mscpd-ra81-tests)
+  add_test(NAME ra81-rct COMMAND mscpd-ra81-tests)
+  find_program(MSCPD_PYTHON3 python3)
+  if(MSCPD_PYTHON3 AND NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME ra81-image COMMAND ${MSCPD_PYTHON3}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/ra81_image.py $<TARGET_FILE:mscpd-ra81>)
+  endif()
 
   add_executable(mscpd-storage-tests tests/storage/test_storage.c)
   target_link_libraries(mscpd-storage-tests PRIVATE mscpd_daemon mscpd_storage Threads::Threads)
