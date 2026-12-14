@@ -48,7 +48,7 @@ install -D -m 0644 configs/mscpd.yaml.example "$destination$prefix/share/doc/msc
 install -D -m 0644 configs/mscpd-service.yaml.example "$destination$prefix/share/doc/mscpd/examples/mscpd-service.yaml.example"
 install -D -m 0644 third_party/libyaml/License "$destination$prefix/share/doc/mscpd/licenses/libyaml-LICENSE"
 install -m 0644 packaging/mscpd-write.conf.example "$destination$prefix/share/doc/mscpd/examples/mscpd-write.conf.example"
-for document in README.md LICENSE NOTICE docs/ARCHITECTURE.md docs/CONFIGURATION.md docs/HISTORY.md docs/OPERATIONS.md docs/COMPOSE.md; do
+for document in README.md LICENSE NOTICE docs/ARCHITECTURE.md docs/CONFIGURATION.md docs/HISTORY.md docs/OPERATIONS.md docs/COMPOSE.md docs/CLUSTER_LOCKING.md docs/TODO.md; do
     install -m 0644 "$document" "$destination$prefix/share/doc/mscpd/$(basename "$document")"
 done
 

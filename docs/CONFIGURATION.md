@@ -95,7 +95,7 @@ Validation and preflight are mutually exclusive. The YAML form accepts only
 the extra flags listed above. Use the direct diagnostic CLI separately when
 you need a bounded run, a probe, or static peers.
 
-| Direct CLI setting | Arguments |
+| Controller CLI setting | Arguments |
 | --- | --- |
 | Interface and identity | `--interface IFACE`, `--group N`, `--node-name NAME`, `--controller-profile cmdnas-hsc`, `--cluster-password-file /PATH`. Use `--scs-system-id ID` for an explicit SCS identity. |
 | Peer selection | Use `--accept-cluster-peers N` for dynamic discovery, or supply the full static triplet `--remote-mac`, `--remote-system`, `--remote-scs-system`. For a second peer, supply the corresponding `--remote2-*` triplet. MAC, NISCA system ID, and SCS system ID are distinct fields. |
@@ -103,3 +103,42 @@ you need a bounded run, a probe, or static peers.
 | Probes | `--scs-probe` checks SCS. `--tmscp-probe` advertises the tape service for connection diagnostics. Use YAML to attach a tape backend. |
 | Disk exports | Select `--mscp-read-only` or `--mscp-read-write` with `--allocation-class N`. The single-image flags are `--read-only-image` and `--writable-image`. The numbered flags take `UNIT:/ABS/PATH` and include `--read-only-unit`, `--writable-unit`, `--read-only-block-unit`, `--writable-block-unit`, and `--read-only-optical-unit`. Use one of the two forms. A read-write profile requires at least one writable unit. |
 | Non-network diagnostics | `--validate-config-only`, `--preflight-config`, and `--preflight-wait-ms N` apply as described above. |
+
+## Native cluster member options
+
+On NetBSD/amd64 or Linux x86-64 select `--node-profile unix-x86-64` on
+the direct command line. Supply the interface, group, node name, absolute
+password file path, peer selection, lifetime and `--active-confirmed`.
+Use a unique identity for every active process. These options are separate
+from the storage service YAML. Choose one operation.
+
+| Operation | Behavior |
+| --- | --- |
+| `--lookup-process NAME` | Query the SCS directory for a counted process name of 1–16 bytes. |
+| `--cluster-connect` | Exchange and validate the initial connection data, then disconnect. |
+| `--cluster-status` | Also read the peer's membership and vote information. |
+| `--cluster-prepare` | Participate in admission up to the preparation stage. |
+| `--cluster-join` | Join an existing cluster and complete recovery. Use `--run-forever` for continuing membership without a lock probe. |
+
+Use explicit peers and a finite duration for the first four operations.
+JOIN also supports dynamic discovery with `--accept-cluster-peers N`.
+Plan for every existing member. The settings below apply to JOIN.
+
+| Option | Range and default | Purpose |
+| --- | --- | --- |
+| `--node-votes N` | 0–127, default 0 | Contribute votes for this node. A zero-vote member can still hold locks. |
+| `--expected-votes N` | 1–127, default 1 | Advertise the expected cluster total. Use the cluster's intended vote configuration. |
+| `--lock-directory-weight N` | 0–255, default 0 | Weight this member's directory share. All-zero weights divide responsibility equally. |
+| `--reconnect-seconds N` | 1–65535, default 20 | Set the local short-break interval. The peer's larger advertised timeout takes precedence. |
+
+For a direct quorum disk path, specify `--quorum-disk`, `--quorum-name`
+and `--quorum-lbn` together. Review the [watcher settings and write
+behavior](CLUSTER_LOCKING.md#unix-as-a-quorum-disk-watcher) before use.
+
+Choose at most one lock probe. Each name is 1–31 bytes.
+
+| Probe | Input behavior |
+| --- | --- |
+| `--cluster-wait-ex NAME` | Wait for EX at a remote master. By default the probe releases the grant immediately. Add `--release-on-input` to hold it. |
+| `--cluster-master-ex NAME --release-on-input` | Master a root locally and hold EX until input. Optional `--release-value HEX32` supplies 16 bytes as 32 hexadecimal digits. |
+| `--cluster-convert-ex NAME --release-on-input` | Request PR, use the first input to convert to EX and the next to release the held mode. |

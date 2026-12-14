@@ -1,9 +1,21 @@
 <!-- SPDX-License-Identifier: Apache-2.0
      Created by mlevitin & Codex. -->
 
-# Cluster locking on MSCP-served disks
+# Native cluster membership and distributed locking
 
-This plan covers two OpenVMS nodes sharing a writable Files-11 volume served by one instance of `mscpd`. The first deliverable is a two-node RMS test that detects a lost update to a single record. The indexed-file tests passed on emulated OpenVMS VAX 7.3 and Alpha 8.3.
+This guide covers two independent uses of cluster locking. OpenVMS
+applications coordinate Files-11 access through RMS and XQP when the
+storage server is a standalone HSC. A separate Unix member can participate
+directly in the same lock domain using the Connection Manager and DLM.
+
+- [OpenVMS record sharing](#running-the-first-same-record-test)
+- [Unix member and lock probes](#native-dlm-membership-on-unix)
+- [Directory placement](#resource-directory-placement) and [resource master failure](#loss-of-the-resource-master)
+- [Four-member recovery tests](#four-member-recovery-tests)
+- [Quorum disk watcher](#unix-as-a-quorum-disk-watcher)
+- [Unix application API status](#deferred-unix-application-interface)
+
+The indexed-file tests passed on emulated OpenVMS VAX 7.3 and Alpha 8.3.
 
 ## Who owns each resource?
 
@@ -91,9 +103,14 @@ Add `rundown` after the resource name (for example, `DLM_PAIR holder named02 run
 
 ## Native DLM membership on Unix
 
-The implementation target is a Linux x86-64 or NetBSD amd64 member of the same lock domain as OpenVMS VAX and Alpha. A Unix process must be able to hold a named resource that blocks an OpenVMS process, and vice versa. Test this independently of the storage service. Give each member its own identity. Keep the standalone controller usable on its own.
+Linux x86-64 and NetBSD amd64 have both joined an existing cluster with
+OpenVMS VAX and Alpha. Each Unix participant can hold a named lock that
+blocks an OpenVMS process, wait for an OpenVMS holder or master a resource.
+The [member profile](CONFIGURATION.md#native-cluster-member-options)
+requires a separate identity. Its built-in probes operate independently
+of the storage service.
 
-The first cross-platform acceptance test must use a system-wide named resource with identical name bytes on both platforms, no parent and compatible access scope. Exercise compatible grants, a conflicting no-queue request, an outstanding waiter, release, and transfer of a 16-byte value block. Repeat with the Unix and OpenVMS roles swapped. A successful RMS run with a Unix storage server does not exercise this interface.
+To repeat the first cross-platform acceptance test, use a system-wide named resource with identical name bytes on both platforms, no parent and compatible access scope. Exercise compatible grants, a conflicting no-queue request, an outstanding waiter, release, and transfer of a 16-byte value block. Repeat with the Unix and OpenVMS roles swapped. A successful RMS run with a Unix storage server does not exercise this interface.
 
 The offline utility accepts `mscpd-wire-decode cluster FILE.hex` for an SCS application payload from the cluster connection. It prints the cluster header and decodes a new-lock request, including the counted resource name in hex. For an asynchronous GRANTED message it reports both lock IDs, the granted mode, value sequence and value validity. The P27 grant codec also carries the 16-byte value and lock ranges. A member must match the IDs to an outstanding lock and check its recovery state before applying a grant. A response uses a different payload layout even when it carries the same function number.
 
@@ -956,6 +973,30 @@ waiters. A surviving EX preserves its value. When the old master held EX
 and only waiters remain, the next grant carries an invalid value. The
 participant handles one named process root and remote copies of that tree.
 It does not provide a general application lock interface.
+
+### Four-member recovery tests
+
+The same source revision ran on Linux x86-64 and NetBSD amd64 alongside
+VAX/VMS 7.3 and OpenVMS Alpha 8.3. All 14 scenarios passed in 16 attempts.
+One attempt timed out waiting for a cumulative acknowledgement and the
+VAX test program later reported an AST fault. Another stopped during JOIN
+with a kernel double fault in the emulated Linux guest. The two scenarios
+passed on repeat. The causes of the guest faults remain unresolved.
+
+| Scenarios | Change | Required result |
+| ---: | --- | --- |
+| 2 | Isolate each Unix member in turn while it holds EX. | Defer release below quorum. After reconnect, each OpenVMS waiter receives EX once with the original 16 bytes. |
+| 2 | Remove and readmit a member while another holds EX. | The returning member keeps its system ID, changes incarnation and CSID, and makes a fresh request. The surviving lock stays held. |
+| 2 | Explicitly exclude a Unix holder. | Restart the member process. Verify the invalid value warning on OpenVMS, replace the value and check the new grant after rejoining. |
+| 4 | Lose an owner or waiter at a surviving Unix master during partial or directory recovery. | Losing the EX owner invalidates the value. Losing a waiter preserves it. Check the order of the grants. |
+| 4 | Lose the master while the surviving Unix process holds EX or waits for it. | Restore the OpenVMS request and preserve queue order. Verify the 16-byte value or the warning and a replacement value. |
+
+Each accepted run checked membership and votes on both OpenVMS systems
+before and after the failure sequence. The two original OpenVMS members
+remained after the Unix processes left. Additional tests exercised remote
+directory decisions, including redirection to a third member. The separate
+[quorum disk tests](#unix-as-a-quorum-disk-watcher) cover loss of the last
+storage path.
 
 ### Acknowledged CM messages
 

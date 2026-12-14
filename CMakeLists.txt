@@ -250,7 +250,7 @@ install(FILES third_party/libyaml/License
 install(FILES packaging/mscpd-write.conf.example
   DESTINATION ${CMAKE_INSTALL_DOCDIR}/examples)
 install(FILES README.md LICENSE NOTICE docs/ARCHITECTURE.md docs/CONFIGURATION.md
-  docs/HISTORY.md docs/OPERATIONS.md docs/COMPOSE.md
+  docs/HISTORY.md docs/OPERATIONS.md docs/COMPOSE.md docs/CLUSTER_LOCKING.md docs/TODO.md
   DESTINATION ${CMAKE_INSTALL_DOCDIR})
 
 if(BUILD_TESTING)
