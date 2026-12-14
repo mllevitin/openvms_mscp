@@ -857,13 +857,14 @@ its known members cover the membership count advertised by the cluster
 before requesting entry. With `--run-forever` and no lock probe, it
 continues serving the directory after joining.
 
-In a four-member DIR test, the directory moved from Linux to NetBSD.
-A queued VAX conversion received EX from the original Linux master and
-verified its 16-byte value. An Alpha lookup initiated after the JOIN
-also found that master. Linux subsequently reported an SCS protocol
-error on disconnect. In a separate DIR test a waiting Linux process
-received EX and the original value from its Alpha master, then released
-the lock to VAX. Both Unix participants exited successfully in that run.
+A four-member virtual cluster exercised both DIR and MERGE with Linux
+and NetBSD taking turns as the incumbent. When Unix mastered the root,
+the VAX waiter kept its queue position and received EX with the original
+16-byte value. After a directory move, a new Alpha lookup found the
+original master. When Unix waited at an Alpha master instead, the
+pending conversion survived the JOIN and received the same value before
+Unix released the lock to VAX. The two Unix participants then closed
+their SCS connections and exited successfully.
 
 The Unix member links each remote process copy to its local owner until dequeue.
 An asynchronous grant addresses a copy by its process LKID and carries the LKID
