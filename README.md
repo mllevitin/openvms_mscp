@@ -38,6 +38,8 @@ or additional software on your OpenVMS nodes.
   read and write it concurrently.
 - Give an OpenVMS node access to a disk image, a modern block device,
   a Fibre Channel LUN or a physical CD-ROM drive.
+- Let OpenVMS [watch a quorum disk served by mscpd](docs/OPERATIONS.md#serving-a-quorum-disk)
+  over a direct HSC50 path.
 - Put a SCSI or Fibre Channel LTO drive on a Linux host and make it
   available to OpenVMS through TMSCP.
 - Type `SET HOST/HSC` at a DCL prompt and inspect the controller.

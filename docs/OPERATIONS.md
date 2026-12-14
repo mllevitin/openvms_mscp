@@ -229,6 +229,64 @@ the volumes again. Copy or back up disk images only after confirming
 the old process has released them. Recover uncertain writes or tape
 position from the OpenVMS client and the media state.
 
+## Serving a quorum disk
+
+With `controller.profile: hsc50`, the daemon can provide the storage
+path for an OpenVMS quorum disk. OpenVMS nodes act as the watchers and
+manage `[000000]QUORUM.DAT`. The controller remains outside membership.
+The separate [Unix watcher](CLUSTER_LOCKING.md#unix-as-a-quorum-disk-watcher)
+options are unnecessary for this role. Never open the same backend with a
+second writer.
+
+Use a dedicated writable volume with a stable identity. Verify direct
+access from each intended watcher. In `SHOW DEVICE/FULL`, check the host,
+availability, allocation class and total blocks. A path through another
+VMS node can give ordinary file access while the watcher stays remote.
+Check the OpenVMS connection manager messages for local access on each
+node. Keep the controller available before booting the watchers.
+
+Follow the OpenVMS procedures for configuring DISK_QUORUM, QDSKVOTES
+and EXPECTED_VOTES. Calculate the effect of losing the disk and its
+controller before changing any votes. Preserve the original settings
+and a boot path independent of the test disk. Let OpenVMS create and
+initialize the quorum file. Never synthesize it on the server.
+
+On each member, inspect the following values at DCL.
+
+```text
+$ SHOW CLUSTER
+$ WRITE SYS$OUTPUT F$GETSYI("CLUSTER_VOTES")
+$ WRITE SYS$OUTPUT F$GETSYI("CLUSTER_QUORUM")
+$ WRITE SYS$OUTPUT F$GETSYI("CLUSTER_EVOTES")
+```
+
+### What was verified
+
+Two virtual machines running OpenVMS VAX 7.3 and Alpha 8.3 used a
+256 MiB file image on Linux x86-64. Each node had one vote. The disk
+contributed one more. The two node votes alone could sustain quorum.
+These counts describe this test configuration only.
+
+| State | Votes | Quorum | Expected votes |
+| --- | ---: | ---: | ---: |
+| Before access to the quorum file (observed on VAX) | 2 | 2 | 3 |
+| Both watchers using the disk | 3 | 2 | 3 |
+| Controller stopped, disk host unavailable | 2 | 2 | 3 |
+| Same controller and backing image back online | 3 | 2 | 3 |
+
+The mounted volume remained attached during the interruption. The vote
+returned without a manual remount. Both machines remained members.
+This exercise verifies loss of a disk vote while the cluster retains
+quorum. It does not demonstrate a freeze below quorum or physical FC
+failover. Do not interrupt the only remaining quorum path on a live
+production cluster to reproduce this test.
+
+During initial preparation, INITIALIZE/NOERASE reported NOBADDATA on
+the blank image. One Alpha MOUNT attempt reported ACCVIO before any
+device operations were counted. Repeating the command succeeded.
+The cause remains undetermined. Both nodes subsequently mounted the
+volume with zero disk errors for the vote test.
+
 ## Offline RA81 maintenance
 
 Use `mscpd-ra81 check IMAGE` for a read-only metadata check. If it reports
