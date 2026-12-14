@@ -384,6 +384,14 @@ static void test_scs_peer_disconnect(void)
         101U, &log);
     CHECK(mscpd_scs_session_connection_info(session, handle, &info));
 
+    const uint8_t payload[] = {1U};
+    size = encode_application(bytes, sizeof(bytes), info.local_connection,
+        info.remote_connection, 0U, payload, sizeof(payload));
+    CHECK(mscpd_scs_session_receive(session, 7U,
+        (struct mscpd_span){bytes, size}, 102U, record_scs, &log) == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_release_application(session, handle, 102U, record_scs, &log)
+        == MSCPD_SCS_SESSION_OK);
+
     sent_before = log.sent_count;
     size = encode_control(bytes, MSCPD_SCS_DISC_REQ, 0U, 0U, 0U,
         info.local_connection, info.remote_connection);
@@ -403,6 +411,13 @@ static void test_scs_peer_disconnect(void)
     CHECK(control.common.destination_connection == info.remote_connection);
     CHECK(mscpd_scs_session_connection_info(session, handle, &info));
     CHECK(info.state == MSCPD_SCS_CONNECTION_DISCONNECT_MATCH);
+    CHECK(info.credit_confirmation_pending == 1U);
+    size = encode_control(bytes, MSCPD_SCS_CR_RSP, 1U, 0U, 0U,
+        info.local_connection, info.remote_connection);
+    CHECK(mscpd_scs_session_receive(session, 7U,
+        (struct mscpd_span){bytes, size}, 103U, record_scs, &log) == MSCPD_SCS_SESSION_OK);
+    CHECK(mscpd_scs_session_connection_info(session, handle, &info));
+    CHECK(info.state == MSCPD_SCS_CONNECTION_DISCONNECT_MATCH && !info.credit_confirmation_pending);
     /* The service hears of the close at once, and only once. */
     CHECK(log.counts[MSCPD_SCS_ACTION_DISCONNECTED] == 1U);
 
@@ -445,6 +460,21 @@ static void test_scs_messages_during_disconnect(void)
     CHECK(mscpd_scs_session_connection_info(session, handle, &info));
     CHECK(mscpd_scs_session_disconnect(session, handle, 0U, 102U,
         record_scs, &log) == MSCPD_SCS_SESSION_OK);
+    struct mscpd_scs_control response;
+    struct mscpd_wire_error error;
+    size_t sent = log.sent_count;
+    size = encode_control(bytes, MSCPD_SCS_CR_REQ, 1U, 0U, 0U,
+        info.local_connection, info.remote_connection);
+    CHECK(mscpd_scs_session_receive(session, 7U,
+        (struct mscpd_span){bytes, size}, 103U, record_scs, &log) == MSCPD_SCS_SESSION_OK);
+    CHECK(log.sent_count == sent + 1U);
+    CHECK(mscpd_scs_decode_control((struct mscpd_span){log.sent[sent], log.sent_size[sent]},
+        &response, &error) == MSCPD_WIRE_OK);
+    CHECK(response.common.type == MSCPD_SCS_CR_RSP && response.common.credit == 1U);
+    CHECK(response.common.source_connection == info.local_connection
+        && response.common.destination_connection == info.remote_connection);
+    CHECK(mscpd_scs_session_connection_info(session, handle, &info));
+    CHECK(info.state == MSCPD_SCS_CONNECTION_DISCONNECT_SENT);
     applications = log.counts[MSCPD_SCS_ACTION_APPLICATION];
 
     size = encode_application(bytes, sizeof(bytes), info.local_connection,

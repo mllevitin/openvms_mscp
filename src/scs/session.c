@@ -917,7 +917,10 @@ static enum mscpd_scs_session_status receive_control(
         invalidate_connection(connection, slot, MSCPD_SCS_SESSION_BAD_STATE, action, context);
         return MSCPD_SCS_SESSION_OK;
     case MSCPD_SCS_CR_REQ:
-        if (connection->state != MSCPD_SCS_CONNECTION_OPEN
+        /* The peer may have granted credit before receiving our DISC_REQ.
+         * Confirm it on the same connection while the request is in flight. */
+        if ((connection->state != MSCPD_SCS_CONNECTION_OPEN
+                && connection->state != MSCPD_SCS_CONNECTION_DISCONNECT_SENT)
             || !credit_add_valid(session, connection, control.common.credit)) {
             return protocol_failure(session, action, context);
         }
@@ -931,7 +934,8 @@ static enum mscpd_scs_session_status receive_control(
          * request. It settles the earlier credit grant until the peer closes. */
         if ((connection->state != MSCPD_SCS_CONNECTION_OPEN
                 && connection->state != MSCPD_SCS_CONNECTION_DISCONNECT_SENT
-                && connection->state != MSCPD_SCS_CONNECTION_DISCONNECT_ACK)
+                && connection->state != MSCPD_SCS_CONNECTION_DISCONNECT_ACK
+                && connection->state != MSCPD_SCS_CONNECTION_DISCONNECT_MATCH)
             || control.common.credit > connection->credit_confirmation_pending) {
             return protocol_failure(session, action, context);
         }
