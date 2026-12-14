@@ -4253,6 +4253,16 @@ static void test_departing_member_with_closed_peer(void)
     finish_departing_peer(peer);
     CHECK(!peer->outbound_closed);
     stream->replay_remaining = 0U;
+    runtime->reconfig.phase = MSCPD_RECONFIG_LOCKED;
+    CHECK(tick_member(peer));
+    CHECK(!peer->outbound_closed && peer->reconnect_deadline_ms == 3000U);
+    runtime->reconfig.phase = MSCPD_RECONFIG_TOPOLOGY;
+    CHECK(tick_member(peer));
+    CHECK(!peer->outbound_closed && peer->reconnect_deadline_ms == 3000U);
+    runtime->reconfig.phase = MSCPD_RECONFIG_PREPARED;
+    CHECK(tick_member(peer));
+    CHECK(!peer->outbound_closed && peer->reconnect_deadline_ms == 3000U);
+    runtime->reconfig.phase = MSCPD_RECONFIG_IDLE;
     finish_departing_peer(peer);
     CHECK(peer->outbound_closed && peer->reconnect_deadline_ms == 0U);
     CHECK(initial_offer().ack_limit == 8U);

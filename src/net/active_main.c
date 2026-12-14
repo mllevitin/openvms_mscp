@@ -6322,6 +6322,9 @@ static bool directory_message(struct active_peer *peer, struct mscpd_span input,
 static void finish_departing_peer(struct active_peer *peer)
 {
     struct active_runtime *runtime = peer->runtime;
+    /* A release ACK can ride on the coordinator's LOCK. Preserve the
+     * disconnected member's identity until PH2 or an explicit abort. */
+    if (runtime->reconfig.phase || runtime->removing_members) return;
     if (!peer->remote_disconnect || !peer->reconnect_deadline_ms || !runtime->admission_released
         || runtime->lock_phase != LOCK_DONE || !mscpd_join_recovered(runtime->admission)
         || peer->cluster_link.connected || peer->cm_stream.replay_remaining) return;
