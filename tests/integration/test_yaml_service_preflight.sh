@@ -39,6 +39,18 @@ expect_failure() {
     fi
 }
 
+# A named model requires native unit addressing even if its size would
+# fall back to generic. A valid HSC configuration leaves both files intact.
+sed 's/drive_profile: "generic"/drive_profile: "ra81"/' "$test_dir/mscpd.yaml" > "$test_dir/ra.yaml"
+mv "$test_dir/mscpd.yaml" "$test_dir/original.yaml"
+cp "$test_dir/ra.yaml" "$test_dir/mscpd.yaml"
+expect_failure "drive_profile 'ra81'" 'requires controller.profile: hsc50'
+sed 's/profile: "cmdnas-hsc"/profile: "hsc50"/' "$test_dir/ra.yaml" > "$test_dir/mscpd.yaml"
+"$runtime" --config "$test_dir/mscpd.yaml" --preflight-config > "$test_dir/out" 2> "$test_dir/err"
+grep -Fqx 'Warning: unit 1 drive_profile=ra81 expects 891072 blocks, backend has 8 blocks, using generic' "$test_dir/err"
+test "$(wc -c < "$test_dir/unit1.img")" -eq 4096
+mv "$test_dir/original.yaml" "$test_dir/mscpd.yaml"
+
 mv "$test_dir/password" "$test_dir/saved"
 expect_failure "$test_dir/password" 'Cannot open cluster password file'
 mv "$test_dir/saved" "$test_dir/password"

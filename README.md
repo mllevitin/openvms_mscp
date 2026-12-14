@@ -140,6 +140,9 @@ and coordination between nodes.
 Choose [native HSC50 or EMULA disk addressing](docs/CONFIGURATION.md#disk-profiles).
 OpenVMS sees the capacity of the backing disk in 512-byte blocks. Geometry
 adjusts per unit, so a large FC LUN and a small image can share a controller.
+On HSC50, choose [RA81, RA82, RA90 or RA92](docs/CONFIGURATION.md#drive-profiles)
+per disk to see the model and geometry in `SHOW DEVICE/FULL`. A size mismatch
+warns and preserves the full disk as generic DU media.
 The storage device or array handles physical bad blocks.
 
 Each disk has one ordered command queue shared by its clients and an

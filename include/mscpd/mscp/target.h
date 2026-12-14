@@ -7,6 +7,7 @@
 
 #include "mscpd/storage/backend.h"
 #include "mscpd/mscp/unit_access.h"
+#include "mscpd/mscp/drive.h"
 #include "mscpd/wire/mscp.h"
 
 #include <stdbool.h>
@@ -147,6 +148,14 @@ bool mscpd_mscp_target_config_add_unit(
     uint16_t unit_number,
     uint32_t maximum_lbn,
     bool writable
+);
+bool mscpd_mscp_target_config_add_profiled_unit(
+    struct mscpd_mscp_target_config *config,
+    uint16_t unit_number,
+    uint32_t maximum_lbn,
+    bool writable,
+    bool removable,
+    const struct mscpd_drive_profile *drive
 );
 bool mscpd_mscp_target_config_add_unit_with_media(
     struct mscpd_mscp_target_config *config,

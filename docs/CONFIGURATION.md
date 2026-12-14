@@ -105,6 +105,10 @@ directories. For the installed unit, use `/etc/mscpd/cluster-password`.
 | `backend.type` | The explicit backend type from the table below. The daemon selects a backend using this field. |
 | `backend.path` | Absolute path to the image or device. The parser accepts a path of up to 4095 bytes. Back each unit with a separate storage object. Two names for the same underlying object do not represent independent devices. |
 
+For MSCP file images and block devices, an optional
+[`drive_profile`](#drive-profiles) selects the disk model. Omit this
+field on optical and tape units.
+
 | Type | Service | Path and prerequisites |
 | --- | --- | --- |
 | `file-image` | MSCP | An existing regular file with positive size aligned to 512 bytes. The daemon presents the file as an opaque disk image. |
@@ -133,7 +137,7 @@ controller:
 | --- | --- | --- |
 | MSCP controller model | EMULA | HSC50 |
 | Disk unit 1 in MSCP packets | Server-local unit 0x4001 | Native unit 1 |
-| Disk media | Generic DU (DUX00) | Generic DU (DUX00) |
+| Disk media | Generic DU (DUX00) | Generic DU by default, optional RA81, RA82, RA90 or RA92 |
 | Tape service | EMULA / MKX00 | EMULA / MKX00 |
 
 The storage role runs outside cluster membership in both profiles.
@@ -161,6 +165,61 @@ preflight and at startup. The controller does not create or resize
 partitions, rewrite labels or reserve part of the disk for a replacement
 table. Use an ordinary raw image for `file-image`. Extended RA81 images
 belong to the separate offline tool.
+
+### Drive profiles
+
+Set `drive_profile` next to `unit` on each fixed disk. The default
+`generic` always uses generic geometry, even for an exact RA-sized disk.
+An RA model requires `controller.profile: hsc50`. With `cmdnas-hsc`, the
+same identifier byte carries addressing information, so an explicit RA
+model is a configuration error.
+
+| YAML value | 512-byte blocks | Sectors/track | Tracks/cylinder | User cylinders | Media ID | Model byte (decimal) |
+| --- | ---: | ---: | ---: | ---: | --- | ---: |
+| `ra81` | 891072 | 51 | 14 | 1248 | `0x25641051` | 5 |
+| `ra82` | 1216665 | 57 | 15 | 1423 | `0x25641052` | 11 |
+| `ra90` | 2376153 | 69 | 13 | 2649 | `0x2564105A` | 19 |
+| `ra92` | 2940951 | 73 | 13 | 3099 | `0x2564105C` | 29 |
+
+The table counts only user cylinders. Physical drive specifications
+also count service areas. Each RA geometry has one track per group.
+A profile changes identification and geometry only. Storage remains
+responsible for bad blocks. No RCT or spare cylinders are required.
+
+For example, with `controller.profile: hsc50`, use this device entry
+for an existing raw RA92 image.
+
+```yaml
+devices:
+  - service: mscp
+    unit: 4
+    drive_profile: ra92
+    access: read-only
+    backend: {type: file-image, path: /var/lib/mscpd/ra92.img}
+```
+
+`--validate-config-only` checks the spelling and controller type without
+opening the disk. Both `--preflight-config` and normal startup compare
+the requested model with the opened disk. Even a one-block difference
+in either direction produces a warning and selects generic media, model
+and geometry for that unit. All addressable blocks remain available.
+Normal disk size and alignment limits still apply. No image is created,
+resized or formatted. Check the warning log each time you replace a disk.
+
+To repeat the check on an isolated controller, use a spare allocation
+class and dismount existing volumes before changing the configuration.
+On OpenVMS, substitute the actual device name below.
+
+```text
+$ MOUNT/FOREIGN/NOWRITE/NOASSIST $1$DUA4:
+$ SHOW DEVICE/FULL $1$DUA4:
+$ DISMOUNT/NOUNLOAD $1$DUA4:
+```
+
+Expect RA92, 2940951 blocks, 73 sectors per track, 13 tracks per
+cylinder and 3099 cylinders. Repeat with an independent 2940952-block
+image to check the warning and the full generic capacity. Never change
+the size of an image in service.
 
 ## Complete examples
 

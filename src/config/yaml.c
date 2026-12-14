@@ -53,7 +53,8 @@ enum device_field {
     DEVICE_SERVICE = 1U << 0,
     DEVICE_UNIT = 1U << 1,
     DEVICE_ACCESS = 1U << 2,
-    DEVICE_BACKEND = 1U << 3
+    DEVICE_BACKEND = 1U << 3,
+    DEVICE_DRIVE_PROFILE = 1U << 4
 };
 
 enum backend_field {
@@ -626,6 +627,30 @@ invalid:
     return true;
 }
 
+static bool parse_drive_profile(const yaml_node_t *value,
+    struct mscpd_config_device *device)
+{
+    static const struct mscpd_drive_profile profiles[] = {
+        /* Name, user blocks, media ID, model, sectors/track, tracks/cylinder. */
+        {"ra81",  891072U, UINT32_C(0x25641051),  5U, 51U, 14U},
+        {"ra82", 1216665U, UINT32_C(0x25641052), 11U, 57U, 15U},
+        {"ra90", 2376153U, UINT32_C(0x2564105a), 19U, 69U, 13U},
+        {"ra92", 2940951U, UINT32_C(0x2564105c), 29U, 73U, 13U}
+    };
+
+    if (scalar_equals(value, "generic")) {
+        device->drive_profile = NULL;
+        return true;
+    }
+    for (size_t i = 0U; i < sizeof(profiles) / sizeof(profiles[0]); ++i) {
+        if (scalar_equals(value, profiles[i].name)) {
+            device->drive_profile = &profiles[i];
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool parse_device(
     yaml_document_t *document,
     const yaml_node_t *node,
@@ -683,6 +708,11 @@ static bool parse_device(
             } else {
                 goto invalid;
             }
+        } else if (strcmp(key, "drive_profile") == 0) {
+            if (!set_unique(&fields, DEVICE_DRIVE_PROFILE)
+                || !parse_drive_profile(value, device)) {
+                goto invalid;
+            }
         } else if (strcmp(key, "backend") == 0) {
             if (!set_unique(&fields, DEVICE_BACKEND)) {
                 goto invalid;
@@ -702,9 +732,17 @@ invalid:
             "invalid or duplicate device field '%s'", key);
         return false;
     }
-    if (fields != required) {
+    if ((fields & required) != required) {
         set_error(error, MSCPD_CONFIG_SCHEMA, 0U,
             "service, unit, access, and backend are required");
+        return false;
+    }
+    if ((fields & DEVICE_DRIVE_PROFILE) != 0U
+        && (device->service != MSCPD_CONFIG_SERVICE_MSCP
+            || (device->backend != MSCPD_CONFIG_BACKEND_FILE_IMAGE
+                && device->backend != MSCPD_CONFIG_BACKEND_BLOCK_DEVICE))) {
+        set_error(error, MSCPD_CONFIG_SCHEMA, 0U,
+            "drive_profile requires an MSCP file-image or block-device");
         return false;
     }
     return true;
@@ -849,6 +887,18 @@ invalid:
         set_error(error, MSCPD_CONFIG_SCHEMA, 0U,
             "required top-level fields are missing");
         return false;
+    }
+    if (strcmp(config->controller_profile, "hsc50") != 0) {
+        for (size_t i = 0U; i < config->device_count; ++i) {
+            const struct mscpd_config_device *device = &config->devices[i];
+
+            if (device->drive_profile != NULL) {
+                set_error(error, MSCPD_CONFIG_SCHEMA, 0U,
+                    "unit %u drive_profile '%s' requires controller.profile: hsc50",
+                    (unsigned int)device->unit, device->drive_profile->name);
+                return false;
+            }
+        }
     }
     return true;
 }

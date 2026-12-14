@@ -4,11 +4,11 @@
 # RA81 replacement control table design
 
 **Offline image format and historical design.** The running HSC50 profile
-uses [generic MSCP disks](ARCHITECTURE.md#generic-mscp-disks) and delegates
+supports [generic and RA disks](CONFIGURATION.md#drive-profiles) and delegates
 physical block replacement to the underlying storage. This document
 describes the independent RA81 conversion and repair utility. The proposed
-RA81 drive emulation below is deferred. Its disk contract and acceptance
-plan do not apply to the generic profile.
+online RCT support below is deferred. Its disk contract and acceptance
+plan do not apply to the identification and geometry profiles.
 
 ## Implementation status
 

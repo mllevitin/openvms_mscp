@@ -83,6 +83,7 @@ _Static_assert(MSCPD_MSCP_TARGET_MAX_COMMANDS <= MSCPD_STORAGE_WRITE_GROUP_MAX,
 static volatile sig_atomic_t stop_requested;
 
 struct active_unit_option {
+    const struct mscpd_drive_profile *drive_profile;
     const char *path;
     uint16_t unit_number;
     bool writable;
@@ -1270,6 +1271,7 @@ static bool parse_yaml_options(
                     writable, backend_type)) {
                 return false;
             }
+            result->units[result->unit_count - 1U].drive_profile = device->drive_profile;
             result->mscp_enabled = true;
             result->mscp_writable = result->mscp_writable || writable;
         }
@@ -1777,6 +1779,20 @@ static void report_backend_failure(const char *kind, const char *operation,
         status, error == 0 ? "" : " - ", error == 0 ? "" : strerror(error));
 }
 
+static const struct mscpd_drive_profile *resolve_drive_profile(
+    const struct active_unit_option *option, uint64_t blocks)
+{
+    const struct mscpd_drive_profile *drive = option->drive_profile;
+
+    if (drive != NULL && blocks != drive->blocks) {
+        (void)fprintf(stderr, "Warning: unit %u drive_profile=%s expects %" PRIu32
+            " blocks, backend has %" PRIu64 " blocks, using generic\n",
+            (unsigned int)option->unit_number, drive->name, drive->blocks, blocks);
+        return NULL;
+    }
+    return drive;
+}
+
 static enum active_preflight_status preflight_runtime_backends_once(
     const struct active_options *options
 )
@@ -1828,6 +1844,7 @@ static enum active_preflight_status preflight_runtime_backends_once(
             status = ACTIVE_PREFLIGHT_REJECTED;
             break;
         }
+        (void)resolve_drive_profile(&options->units[index], infos[index].block_count);
         for (size_t previous = 0U; previous < index; ++previous) {
             if (mscpd_storage_same_identity(
                     &infos[previous], &infos[index])) {
@@ -7853,6 +7870,7 @@ static bool initialise_mscp_runtime(struct active_runtime *runtime)
             runtime->options.allocation_class)
         : mscpd_mscp_target_config_init(runtime->options.local_scs_system_id,
             runtime->options.allocation_class);
+    char media[MSCPD_MSCP_TARGET_MAX_UNITS][8];
     int saved_error = 0;
 
     for (size_t index = 0U; index < runtime->options.unit_count; ++index) {
@@ -7878,11 +7896,24 @@ static bool initialise_mscp_runtime(struct active_runtime *runtime)
         runtime->unit_count = index + 1U;
         unit->unit_number = option->unit_number;
         unit->writable = option->writable;
-        if (mscpd_storage_info(unit->storage, &unit->info).status
-                != MSCPD_STORAGE_OK
-            || !mscpd_mscp_target_config_add_unit_with_media(&target_config,
+        if (mscpd_storage_info(unit->storage, &unit->info).status != MSCPD_STORAGE_OK) {
+            (void)fprintf(stderr, "Unit %u storage inspection failed\n",
+                (unsigned int)unit->unit_number);
+            destroy_mscp_runtime(runtime);
+            return false;
+        }
+        const struct mscpd_drive_profile *drive =
+            resolve_drive_profile(option, unit->info.block_count);
+
+        if (drive == NULL) {
+            memcpy(media[index], "DUX00", sizeof("DUX00"));
+        } else {
+            mscpd_dup_media_name(drive->media_identifier, media[index]);
+        }
+        if (!mscpd_mscp_target_config_add_profiled_unit(&target_config,
                 unit->unit_number, unit->info.maximum_lbn, unit->writable,
-                unit->info.media_type == MSCPD_STORAGE_MEDIA_REMOVABLE)) {
+                unit->info.media_type == MSCPD_STORAGE_MEDIA_REMOVABLE,
+                drive)) {
             (void)fprintf(stderr, "Unit %u configuration rejected\n",
                 (unsigned int)unit->unit_number);
             destroy_mscp_runtime(runtime);
@@ -7930,7 +7961,7 @@ static bool initialise_mscp_runtime(struct active_runtime *runtime)
 
         (void)printf("layer=storage backend=%s media_type=%s mode=%s"
             " action=open blocks=%" PRIu64
-            " maximum_lbn=%" PRIu32 " unit=$%u$DUA%u media=DUX00"
+            " maximum_lbn=%" PRIu32 " unit=$%u$DUA%u media=%s"
             " capabilities=0x%08" PRIx32
             " lane=per-backend queue_capacity=%u\n",
             mscpd_storage_backend_type_name(unit->info.type),
@@ -7938,7 +7969,7 @@ static bool initialise_mscp_runtime(struct active_runtime *runtime)
             unit->writable ? "write-sync" : "read-only",
             unit->info.block_count, unit->info.maximum_lbn,
             (unsigned int)runtime->options.allocation_class,
-            (unsigned int)unit->unit_number,
+            (unsigned int)unit->unit_number, media[index],
             unit->info.capabilities,
             (unsigned int)MSCPD_STORAGE_WORKER_MAX_JOBS);
     }

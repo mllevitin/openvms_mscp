@@ -5,6 +5,8 @@
 #ifndef MSCPD_CONFIG_YAML_H
 #define MSCPD_CONFIG_YAML_H
 
+#include "mscpd/mscp/drive.h"
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -48,6 +50,7 @@ struct mscpd_config_device {
     uint16_t unit;
     enum mscpd_config_access access;
     enum mscpd_config_backend backend;
+    const struct mscpd_drive_profile *drive_profile; /* Static, NULL for generic. */
     char path[MSCPD_CONFIG_PATH_SIZE];
 };
 

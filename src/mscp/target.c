@@ -270,33 +270,58 @@ bool mscpd_mscp_target_config_add_unit_with_media(
     bool removable
 )
 {
+    return mscpd_mscp_target_config_add_profiled_unit(config, unit_number,
+        maximum_lbn, writable, removable, NULL);
+}
+
+bool mscpd_mscp_target_config_add_profiled_unit(
+    struct mscpd_mscp_target_config *config,
+    uint16_t unit_number,
+    uint32_t maximum_lbn,
+    bool writable,
+    bool removable,
+    const struct mscpd_drive_profile *drive
+)
+{
     struct mscpd_mscp_unit_config unit;
+    uint8_t model = MSCP_HSC_DRIVE_MODEL;
 
     if (config == NULL || maximum_lbn >= MSCPD_MSCP_GEOMETRY_MAX_BLOCKS) {
         return false;
     }
     memset(&unit, 0, sizeof(unit));
     unit.unit_number = unit_number;
-    /* Keep the original geometry while it fits. ONLINE always reports the
-     * exact block count, even when the final cylinder is incomplete. */
-    unit.track = 128U;
-    unit.group = 32U;
-    unit.cylinder = 1U;
-    while (maximum_lbn / ((uint32_t)unit.track * unit.group) >= UINT16_MAX) {
-        if (unit.group < 128U) {
-            unit.group *= 2U;
-        } else if (unit.group == 128U) {
-            unit.group = UINT8_MAX;
-        } else {
-            unit.track = UINT8_MAX;
+    unit.maximum_lbn = maximum_lbn;
+    if (drive != NULL) {
+        if (!is_hsc50(config) || removable || maximum_lbn + 1U != drive->blocks) {
+            return false;
+        }
+        unit.track = drive->sectors_per_track;
+        unit.group = 1U;
+        unit.cylinder = drive->tracks_per_cylinder;
+        unit.media_identifier = drive->media_identifier;
+        model = drive->model;
+    } else {
+        unit.media_identifier = MSCP_MEDIA_GENERIC_DU;
+        /* Keep the original geometry while it fits. ONLINE always reports the
+         * exact block count, even when the final cylinder is incomplete. */
+        unit.track = 128U;
+        unit.group = 32U;
+        unit.cylinder = 1U;
+        while (maximum_lbn / ((uint32_t)unit.track * unit.group) >= UINT16_MAX) {
+            if (unit.group < 128U) {
+                unit.group *= 2U;
+            } else if (unit.group == 128U) {
+                unit.group = UINT8_MAX;
+            } else {
+                unit.track = UINT8_MAX;
+            }
         }
     }
-    unit.maximum_lbn = maximum_lbn;
-    unit.media_identifier = MSCP_MEDIA_GENERIC_DU;
     if (is_hsc50(config)) {
         unit.volume_serial = ((uint32_t)config->allocation_class << 16U) | unit_number;
         unit.unit_identifier = (uint64_t)MSCP_DISK_CLASS << 56U
-            | (uint64_t)MSCP_HSC_DRIVE_MODEL << 48U | unit.volume_serial;
+            | (uint64_t)model << 48U | unit.volume_serial;
     } else {
         unit.volume_serial = UINT32_C(0x00001350) + unit_number - 1U;
         unit.unit_identifier = (uint64_t)config->allocation_class

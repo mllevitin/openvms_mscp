@@ -354,9 +354,52 @@ static void test_file_loading(void)
     CHECK(rmdir(directory) == 0);
 }
 
+static void test_drive_profiles(void)
+{
+    /* Devices may precede the controller in YAML. */
+    static const char format[] =
+        "version: 1\n"
+        "network: {interface: en0, group: 42, accept_cluster_peers: 2}\n"
+        "authorization: {password_file: /etc/mscpd/password}\n"
+        "devices:\n"
+        "  - {service: %s, unit: 3, access: read-only, drive_profile: %s, "
+        "backend: {type: %s, path: /dev/test}}\n"
+        "controller: {profile: %s, node_name: HSC001, allocation_class: 1}\n";
+    static const struct {
+        const char *service, *profile, *backend, *controller;
+        bool valid;
+    } cases[] = {
+        {"mscp", "generic", "file-image", "cmdnas-hsc", true},
+        {"mscp", "ra92", "block-device", "hsc50", true},
+        {"mscp", "ra81", "file-image", "cmdnas-hsc", false},
+        {"mscp", "ra99", "file-image", "hsc50", false},
+        {"mscp", "ra90, drive_profile: ra90", "file-image", "hsc50", false},
+        {"mscp", "ra82", "optical-device", "hsc50", false},
+        {"tmscp", "ra82", "tape-device", "hsc50", false}
+    };
+    struct mscpd_config config;
+    struct mscpd_config_error error;
+    char text[1024];
+
+    for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        (void)snprintf(text, sizeof(text), format, cases[i].service, cases[i].profile,
+            cases[i].backend, cases[i].controller);
+        if (cases[i].valid) {
+            CHECK(load(text, &config, &error) == MSCPD_CONFIG_OK);
+            const struct mscpd_drive_profile *drive = config.devices[0].drive_profile;
+            CHECK(strcmp(drive == NULL ? "generic" : drive->name, cases[i].profile) == 0);
+        } else {
+            expect_failure(text, MSCPD_CONFIG_SCHEMA);
+        }
+    }
+    CHECK(load(current_config, &config, &error) == MSCPD_CONFIG_OK);
+    CHECK(config.devices[0].drive_profile == NULL && config.devices[1].drive_profile == NULL);
+}
+
 int main(void)
 {
     test_current_config();
+    test_drive_profiles();
     test_controller_identity();
     test_disk_credits();
     test_console();

@@ -3406,6 +3406,63 @@ static void test_runtime_file_preflight(void)
     CHECK(unlink(second_image_path) == 0);
 }
 
+static void test_drive_profiles(void)
+{
+    static const char yaml[] =
+        "version: 1\n"
+        "network: {interface: en0, group: 42, accept_cluster_peers: 2}\n"
+        "authorization: {password_file: /etc/mscpd/password}\n"
+        "controller: {profile: hsc50, node_name: HSC001, allocation_class: 17}\n"
+        "devices:\n"
+        "  - {service: mscp, unit: 4, access: read-only, drive_profile: ra81, backend: {type: file-image, path: /a}}\n"
+        "  - {service: mscp, unit: 3, access: read-only, drive_profile: ra82, backend: {type: file-image, path: /b}}\n"
+        "  - {service: mscp, unit: 2, access: read-write, drive_profile: ra90, backend: {type: file-image, path: /c}}\n"
+        "  - {service: mscp, unit: 1, access: read-write, drive_profile: ra92, backend: {type: block-device, path: /d}}\n";
+    static const uint32_t blocks[] = {891072U, 1216665U, 2376153U, 2940951U};
+    static const uint32_t ids[] = {0x25641051U, 0x25641052U, 0x2564105aU, 0x2564105cU};
+    static const uint8_t models[] = {5U, 11U, 19U, 29U};
+    static const uint8_t sectors[] = {51U, 57U, 69U, 73U};
+    static const uint8_t tracks[] = {14U, 15U, 13U, 13U};
+    const uint8_t id[6] = {1U};
+    struct mscpd_config config;
+    struct mscpd_config_error error;
+    struct mscpd_mscp_target_config hsc = mscpd_mscp_target_config_hsc50(id, 17U);
+    struct mscpd_mscp_target_config emula = mscpd_mscp_target_config_init(id, 17U);
+
+    CHECK(mscpd_config_load_text(yaml, sizeof(yaml) - 1U, &config, &error) == MSCPD_CONFIG_OK);
+    CHECK(config.device_count == 4U);
+    for (size_t i = 0U; i < 4U; ++i) {
+        const struct active_unit_option option = {
+            .unit_number = config.devices[i].unit,
+            .drive_profile = config.devices[i].drive_profile
+        };
+        const struct mscpd_drive_profile *drive = resolve_drive_profile(&option, blocks[i]);
+        uint16_t number = option.unit_number;
+        const struct mscpd_mscp_unit_config *disk = &hsc.units[0];
+
+        CHECK(drive != NULL);
+        CHECK(resolve_drive_profile(&option, blocks[i] - 1U) == NULL);
+        CHECK(resolve_drive_profile(&option, blocks[i] + 1U) == NULL);
+        CHECK(!mscpd_mscp_target_config_add_profiled_unit(&emula, number,
+            blocks[i] - 1U, false, false, drive));
+        CHECK(!mscpd_mscp_target_config_add_profiled_unit(&hsc, number,
+            blocks[i] - 1U, false, true, drive));
+        CHECK(!mscpd_mscp_target_config_add_profiled_unit(&hsc, number,
+            blocks[i], false, false, drive));
+        CHECK(mscpd_mscp_target_config_add_profiled_unit(&hsc, number,
+            blocks[i] - 1U, i >= 2U, false, drive));
+        /* Descending unit numbers insert each new disk at index zero. */
+        CHECK(disk->unit_number == number && disk->maximum_lbn == blocks[i] - 1U);
+        CHECK(disk->media_identifier == ids[i] && disk->track == sectors[i]);
+        CHECK(disk->group == 1U && disk->cylinder == tracks[i]);
+        CHECK(disk->volume_serial == (0x110000U | number));
+        CHECK(disk->unit_identifier == (UINT64_C(0x0200000000110000)
+            | (uint64_t)models[i] << 48U | number));
+        CHECK(disk->writable == (i >= 2U));
+    }
+    CHECK(mscpd_mscp_target_config_valid(&hsc));
+}
+
 static void test_multiunit_runtime_initialization(void)
 {
     char first_path[] = "/tmp/mscpd-runtime-unit1-XXXXXX";
@@ -4745,6 +4802,7 @@ int main(void)
     test_local_identity_resolution();
     test_service_options();
     test_runtime_file_preflight();
+    test_drive_profiles();
     test_multiunit_runtime_initialization();
     test_advertised_identity();
     test_join_coordinator_order();

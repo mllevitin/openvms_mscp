@@ -70,6 +70,13 @@ devices:
 
     # Unit number. Current MSCP disks use 1..255.
     unit: 1
+    # Optional per MSCP file-image or block-device. Omit for optical and tape.
+    # generic (default) uses the whole backend and never guesses a model.
+    # Only with controller.profile: "hsc50", select a model by exact size
+    # in 512-byte blocks: ra81 = 891072, ra82 = 1216665, ra90 = 2376153,
+    # ra92 = 2940951. A mismatch warns and uses generic without resizing.
+    # Example for a 2940951-block disk: drive_profile: "ra92"
+    drive_profile: "generic"
 
     # Access policy enforced independently of backend permissions.
     access: "read-only"

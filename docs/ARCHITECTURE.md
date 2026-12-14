@@ -15,16 +15,18 @@ transfer path.
 ## Generic MSCP disks
 
 OpenVMS learns the media ID and exact user block count from ONLINE.
-GET UNIT STATUS (GTUNT) supplies geometry. The daemon uses DUX00 media
-with both controller models. In HSC50 mode the eight-byte drive identifier
-retains disk class 2 and drive model byte 5 (RA81). Its low 48 bits encode
+GET UNIT STATUS (GTUNT) supplies geometry. Both controllers default to
+DUX00 media. In HSC50 mode an exact [RA drive profile](CONFIGURATION.md#drive-profiles)
+sets the media ID, model byte and geometry together before the first
+connection. A mismatch selects the complete generic profile below.
+The eight-byte HSC50 drive identifier uses disk class 2 and, for generic
+disks, the historical model byte 5 (RA81). Its low 48 bits encode
 the allocation class shifted left by 16 and the unit number. This identifies
-the virtual drive slot. The media, capacity and geometry are independent
-of the historical drive model. Changing the file at a given slot keeps the
-drive identifier. A serial derived from that slot cannot detect a media swap.
+the virtual drive slot. Changing the effective model can change the
+identifier. A serial derived from that slot cannot detect a media swap.
 
 The OpenVMS geometry has one byte each for sectors per track and tracks
-per cylinder, and two bytes for cylinder count. For each unit select the
+per cylinder, and two bytes for cylinder count. For each generic unit select the
 first row that satisfies `floor(last_lbn / blocks_per_cylinder) < 65535`.
 The group count per cylinder is one.
 
