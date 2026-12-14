@@ -137,6 +137,9 @@ struct mscpd_storage_result mscpd_storage_open_with_io(
     void *io_context,
     struct mscpd_storage **storage
 );
+/* An empty optical drive has zero blocks and no valid maximum LBN.
+ * Run refresh on the idle drive's worker, never concurrently with I/O. */
+struct mscpd_storage_result mscpd_storage_refresh_optical(struct mscpd_storage *storage);
 struct mscpd_storage_result mscpd_storage_info(
     const struct mscpd_storage *storage,
     struct mscpd_storage_info *info

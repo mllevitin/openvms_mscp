@@ -17,6 +17,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+const struct mscpd_controller_identity mscpd_default_controller_identity = {
+    .hardware_type = "HS50",
+    .software_version = "V1.0",
+    .hardware_version = "            "
+};
+
 enum root_field {
     ROOT_VERSION = 1U << 0,
     ROOT_NETWORK = 1U << 1,
@@ -37,14 +43,18 @@ enum controller_field {
     CONTROLLER_NODE = 1U << 1,
     CONTROLLER_CLASS = 1U << 2,
     CONTROLLER_CREDITS = 1U << 3,
-    CONTROLLER_CONSOLE = 1U << 4
+    CONTROLLER_CONSOLE = 1U << 4,
+    CONTROLLER_HW_TYPE = 1U << 5,
+    CONTROLLER_SW_VERSION = 1U << 6,
+    CONTROLLER_HW_VERSION = 1U << 7
 };
 
 enum device_field {
     DEVICE_SERVICE = 1U << 0,
     DEVICE_UNIT = 1U << 1,
     DEVICE_ACCESS = 1U << 2,
-    DEVICE_BACKEND = 1U << 3
+    DEVICE_BACKEND = 1U << 3,
+    DEVICE_DRIVE_PROFILE = 1U << 4
 };
 
 enum backend_field {
@@ -257,6 +267,28 @@ static bool scalar_system_id(const yaml_node_t *node, uint8_t result[6])
     return (result[0] | result[1]) != 0U;
 }
 
+static bool hardware_version(const yaml_node_t *node,
+    struct mscpd_controller_identity *identity)
+{
+    const size_t length = sizeof(identity->hardware_version);
+
+    if (node->type != YAML_SCALAR_NODE || node->data.scalar.length != length * 2U) {
+        return false;
+    }
+    /* SHOW CLUSTER prints the most significant byte first. Reverse the
+     * octets, keeping the two hex digits of each octet together. */
+    for (size_t i = 0U; i < length; ++i) {
+        int high = hex_digit(node->data.scalar.value[2U * i]);
+        int low = hex_digit(node->data.scalar.value[2U * i + 1U]);
+
+        if (high < 0 || low < 0) {
+            return false;
+        }
+        identity->hardware_version[length - 1U - i] = (uint8_t)(high * 16 + low);
+    }
+    return true;
+}
+
 static bool node_name_valid(const char *name)
 {
     size_t length;
@@ -452,7 +484,7 @@ static bool parse_controller(
         }
         if (strcmp(key, "profile") == 0) {
             if (!set_unique(&fields, CONTROLLER_PROFILE)
-                || !scalar_equals(value, "cmdnas-hsc")
+                || (!scalar_equals(value, "cmdnas-hsc") && !scalar_equals(value, "hsc50"))
                 || !scalar_copy(value, config->controller_profile,
                     sizeof(config->controller_profile))) {
                 goto invalid;
@@ -462,6 +494,31 @@ static bool parse_controller(
                 || !scalar_copy(value, config->node_name,
                     sizeof(config->node_name))
                 || !node_name_valid(config->node_name)) {
+                goto invalid;
+            }
+        } else if (strcmp(key, "hardware_type") == 0) {
+            char *type = config->identity.hardware_type;
+
+            if (!set_unique(&fields, CONTROLLER_HW_TYPE)
+                || !scalar_copy(value, type, sizeof(config->identity.hardware_type))
+                || strlen(type) != 4U || type[0] != 'H' || type[1] != 'S'
+                || !isdigit((unsigned char)type[2]) || !isdigit((unsigned char)type[3])) {
+                goto invalid;
+            }
+        } else if (strcmp(key, "software_version") == 0) {
+            char *version = config->identity.software_version;
+
+            if (!set_unique(&fields, CONTROLLER_SW_VERSION)
+                || !scalar_copy(value, version, sizeof(config->identity.software_version))
+                || strlen(version) != 4U || version[0] != 'V'
+                || !isdigit((unsigned char)version[1])
+                || (version[2] != '.' && !isdigit((unsigned char)version[2]))
+                || !isdigit((unsigned char)version[3])) {
+                goto invalid;
+            }
+        } else if (strcmp(key, "hardware_version") == 0) {
+            if (!set_unique(&fields, CONTROLLER_HW_VERSION)
+                || !hardware_version(value, &config->identity)) {
                 goto invalid;
             }
         } else if (strcmp(key, "allocation_class") == 0) {
@@ -570,6 +627,30 @@ invalid:
     return true;
 }
 
+static bool parse_drive_profile(const yaml_node_t *value,
+    struct mscpd_config_device *device)
+{
+    static const struct mscpd_drive_profile profiles[] = {
+        /* Name, user blocks, media ID, model, sectors/track, tracks/cylinder. */
+        {"ra81",  891072U, UINT32_C(0x25641051),  5U, 51U, 14U},
+        {"ra82", 1216665U, UINT32_C(0x25641052), 11U, 57U, 15U},
+        {"ra90", 2376153U, UINT32_C(0x2564105a), 19U, 69U, 13U},
+        {"ra92", 2940951U, UINT32_C(0x2564105c), 29U, 73U, 13U}
+    };
+
+    if (scalar_equals(value, "generic")) {
+        device->drive_profile = NULL;
+        return true;
+    }
+    for (size_t i = 0U; i < sizeof(profiles) / sizeof(profiles[0]); ++i) {
+        if (scalar_equals(value, profiles[i].name)) {
+            device->drive_profile = &profiles[i];
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool parse_device(
     yaml_document_t *document,
     const yaml_node_t *node,
@@ -627,6 +708,11 @@ static bool parse_device(
             } else {
                 goto invalid;
             }
+        } else if (strcmp(key, "drive_profile") == 0) {
+            if (!set_unique(&fields, DEVICE_DRIVE_PROFILE)
+                || !parse_drive_profile(value, device)) {
+                goto invalid;
+            }
         } else if (strcmp(key, "backend") == 0) {
             if (!set_unique(&fields, DEVICE_BACKEND)) {
                 goto invalid;
@@ -646,9 +732,17 @@ invalid:
             "invalid or duplicate device field '%s'", key);
         return false;
     }
-    if (fields != required) {
+    if ((fields & required) != required) {
         set_error(error, MSCPD_CONFIG_SCHEMA, 0U,
             "service, unit, access, and backend are required");
+        return false;
+    }
+    if ((fields & DEVICE_DRIVE_PROFILE) != 0U
+        && (device->service != MSCPD_CONFIG_SERVICE_MSCP
+            || (device->backend != MSCPD_CONFIG_BACKEND_FILE_IMAGE
+                && device->backend != MSCPD_CONFIG_BACKEND_BLOCK_DEVICE))) {
+        set_error(error, MSCPD_CONFIG_SCHEMA, 0U,
+            "drive_profile requires an MSCP file-image or block-device");
         return false;
     }
     return true;
@@ -794,6 +888,18 @@ invalid:
             "required top-level fields are missing");
         return false;
     }
+    if (strcmp(config->controller_profile, "hsc50") != 0) {
+        for (size_t i = 0U; i < config->device_count; ++i) {
+            const struct mscpd_config_device *device = &config->devices[i];
+
+            if (device->drive_profile != NULL) {
+                set_error(error, MSCPD_CONFIG_SCHEMA, 0U,
+                    "unit %u drive_profile '%s' requires controller.profile: hsc50",
+                    (unsigned int)device->unit, device->drive_profile->name);
+                return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -843,6 +949,7 @@ enum mscpd_config_status mscpd_config_load_text(
     }
     memset(config, 0, sizeof(*config));
     config->mscp_credits = MSCPD_MSCP_CREDITS_DEFAULT;
+    config->identity = mscpd_default_controller_identity;
     valid = parse_document(&document, config, error);
     yaml_document_delete(&document);
     yaml_parser_delete(&parser);

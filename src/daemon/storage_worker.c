@@ -45,6 +45,7 @@ static bool operation_valid(enum mscpd_storage_operation operation)
         || operation == MSCPD_STORAGE_JOB_WRITE_SYNC
         || operation == MSCPD_STORAGE_JOB_WRITE_SYNC_VERIFY
         || operation == MSCPD_STORAGE_JOB_COMPARE
+        || operation == MSCPD_STORAGE_JOB_REFRESH_OPTICAL
         || operation == MSCPD_STORAGE_JOB_SYNC;
 }
 
@@ -65,7 +66,8 @@ static bool job_valid(const struct mscpd_storage_job *job)
     if (job == NULL || job->storage == NULL || !operation_valid(job->operation)) {
         return false;
     }
-    if (job->operation == MSCPD_STORAGE_JOB_SYNC) {
+    if (job->operation == MSCPD_STORAGE_JOB_SYNC
+        || job->operation == MSCPD_STORAGE_JOB_REFRESH_OPTICAL) {
         return job->buffer == NULL && job->length == 0U && job->offset == 0U;
     }
     return job->buffer != NULL || job->length == 0U;
@@ -142,6 +144,8 @@ static struct mscpd_storage_result process_job(const struct mscpd_storage_job *j
         return mscpd_storage_write_sync_verify(job->storage, job->offset, job->buffer, job->length);
     case MSCPD_STORAGE_JOB_COMPARE:
         return mscpd_storage_compare(job->storage, job->offset, job->buffer, job->length);
+    case MSCPD_STORAGE_JOB_REFRESH_OPTICAL:
+        return mscpd_storage_refresh_optical(job->storage);
     case MSCPD_STORAGE_JOB_SYNC:
         return mscpd_storage_sync(job->storage);
     default:

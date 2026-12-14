@@ -5,6 +5,7 @@
 #include "mscpd/dup/console.h"
 
 #include <ctype.h>
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -222,7 +223,7 @@ static void say_disk(
 {
     say(console, "%7u%6s%10s      %-9s%-16s%-7s%-8sMC-%u, HV-%u",
         (unsigned int)disk->unit, "--", "--", disk->type,
-        disk->online ? "Online" : "Available", "No", "Host",
+        disk->offline ? "Offline" : disk->online ? "Online" : "Available", "No", "Host",
         (unsigned int)disk->microcode_version,
         (unsigned int)disk->hardware_version);
 }
@@ -518,12 +519,91 @@ static bool run_show(
     return true;
 }
 
+/* REFRESH is an mscpd extension. Require the full verb and a DU number. */
+static void refresh(struct mscpd_dup_console *console, const char *word)
+{
+    unsigned int unit = 0U;
+    uint64_t id = 0U;
+
+    size_t length = word != NULL ? strlen(word) : 0U;
+    if (length < 3U || length > 5U || strncmp(word, "DU", 2U) != 0) {
+        say(console, "REFRESH-E Expected REFRESH DU1 through DU255");
+        return;
+    }
+    for (size_t i = 2U; i < length; ++i) {
+        if (word[i] < '0' || word[i] > '9') {
+            say(console, "REFRESH-E Invalid unit number");
+            return;
+        }
+        unit = unit * 10U + (unsigned int)(word[i] - '0');
+    }
+    if (unit == 0U || unit > UINT8_MAX) {
+        say(console, "REFRESH-E Invalid unit number");
+        return;
+    }
+    if (console->refresh_id != 0U) {
+        say(console, "REFRESH-E DU%u refresh already in progress",
+            (unsigned int)console->refresh_unit);
+        return;
+    }
+    if (console->info.refresh == NULL) {
+        say(console, "REFRESH-E Command unavailable");
+        return;
+    }
+    switch (console->info.refresh(console->info.refresh_context, (uint16_t)unit, &id)) {
+    case MSCPD_DUP_REFRESH_STARTED:
+        if (id != 0U) {
+            console->refresh_id = id;
+            console->refresh_unit = (uint16_t)unit;
+            return;
+        }
+        break;
+    case MSCPD_DUP_REFRESH_BUSY:
+        say(console, "REFRESH-E DU%u busy, dismount on all hosts and retry", unit);
+        return;
+    case MSCPD_DUP_REFRESH_NOT_OPTICAL:
+        say(console, "REFRESH-E DU%u is not a configured optical drive", unit);
+        return;
+    case MSCPD_DUP_REFRESH_FAILED:
+        break;
+    }
+    say(console, "REFRESH-E DU%u refresh could not start", unit);
+}
+
+void mscpd_dup_console_refresh_done(struct mscpd_dup_console *console,
+    uint64_t id, enum mscpd_dup_refresh_status status, uint64_t blocks)
+{
+    if (id == 0U || id != console->refresh_id) {
+        return;
+    }
+    const unsigned int unit = console->refresh_unit;
+
+    console->refresh_id = 0U;
+    if (status == MSCPD_DUP_DISC_CHANGED) {
+        say(console, "REFRESH-E DU%u media changed during check, wait and retry", unit);
+    } else if (status != MSCPD_DUP_DISC_CHECKED) {
+        say(console, "REFRESH-E DU%u offline, check the drive and controller log", unit);
+    } else if (blocks == 0U) {
+        say(console, "REFRESH-I DU%u empty", unit);
+    } else {
+        say(console, "REFRESH-I DU%u ready, %" PRIu64 " blocks", unit, blocks);
+    }
+    queue_prompt(console);
+}
+
 static void run_line(struct mscpd_dup_console *console, uint64_t now_seconds)
 {
     char words[4][32];
     size_t count = split_words(console->line, console->line_length, words);
 
-    if (count != 0U && !((count == 2U || count == 3U)
+    if (console->line_overflow) {
+        say(console, "KMON-F Command too long");
+    } else if (count != 0U && strcmp(words[0], "REFRESH") == 0) {
+        refresh(console, count == 2U ? words[1] : NULL);
+        if (console->refresh_id != 0U) {
+            return;
+        }
+    } else if (count != 0U && !((count == 2U || count == 3U)
             && matches(words[0], "SHOW", 2U)
             && run_show(console, words[1], count == 3U ? words[2] : NULL,
                 now_seconds))) {
@@ -547,16 +627,21 @@ void mscpd_dup_console_input(
         if (byte == 0x03U || byte == 0x19U) {
             /* Ctrl/C or Ctrl/Y: abandon the line; the host echoes ^C/^Y. */
             console->line_length = 0U;
+            console->line_overflow = false;
             queue_prompt(console);
         } else if (byte == '\r') {
             run_line(console, now_seconds);
             console->line_length = 0U;
+            console->line_overflow = false;
         } else if ((byte == 0x7fU || byte == 0x08U)
             && console->line_length != 0U) {
             --console->line_length;
-        } else if (byte >= 0x20U && byte < 0x7fU
-            && console->line_length < sizeof(console->line)) {
-            console->line[console->line_length++] = (char)byte;
+        } else if ((byte >= 0x20U && byte < 0x7fU) || byte == '\t') {
+            if (console->line_length < sizeof(console->line)) {
+                console->line[console->line_length++] = (char)byte;
+            } else {
+                console->line_overflow = true;
+            }
         }
     }
 }

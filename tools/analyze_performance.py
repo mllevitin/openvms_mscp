@@ -25,12 +25,21 @@ SCENARIOS = {
     "P08": (("VAX", "READ"), ("ALPHA", "WRITE")),
 }
 
+
+def scenarios_for(clients):
+    if len(set(clients)) != 2 or "BOTH" in clients:
+        raise ValueError("need two distinct client labels other than BOTH")
+    names = dict(zip(("VAX", "ALPHA"), clients))
+    return {key: tuple((names[role], op) for role, op in pair)
+            for key, pair in SCENARIOS.items()}
+
+
 TIME_RE = re.compile(r"^time_ms=(\d+)\s+")
 COMMAND_RE = re.compile(
     r"layer=mscp peer=(\d+) action=command opcode=(READ|WRITE)\b"
 )
 SUBMIT_RE = re.compile(
-    r"layer=mscp peer=(\d+) action=(1|8) request=(\d+/\d+) bytes=(\d+)\b"
+    r"layer=mscp peer=(\d+) action=(1|8|10|group_write) request=(\d+/\d+) bytes=(\d+)\b"
 )
 COMPLETION_RE = re.compile(
     r"layer=storage peer=(\d+) unit=(\d+) action=completion operation=(\d+) "
@@ -47,10 +56,13 @@ class Boundary:
     scenario: str
     start_ms: int
     end_ms: int
-    user_ticks: int
-    system_ticks: int
-    rss_pages_start: int
-    rss_pages_end: int
+    cpu_ms: float
+    rss_kib_start: int
+    rss_kib_end: int
+    user_ticks: int | str = ""
+    system_ticks: int | str = ""
+    rss_pages_start: int | str = ""
+    rss_pages_end: int | str = ""
 
 
 @dataclass
@@ -60,7 +72,7 @@ class Stream:
     peer: int
     command_times: list[int] = field(default_factory=list)
     completions: list[tuple[int, int, str, int]] = field(default_factory=list)
-    submissions: dict[str, int] = field(default_factory=dict)
+    submissions: dict[str, tuple[str, int]] = field(default_factory=dict)
     ack_times: list[int] = field(default_factory=list)
     retransmits: int = 0
 
@@ -74,17 +86,13 @@ def percentile(values: list[int], fraction: float) -> float:
 
 
 def read_boundaries(path: Path) -> list[Boundary]:
-    pairs: dict[str, dict[str, tuple[float, int, int, int]]] = {}
+    pairs = {}
     with path.open(newline="", encoding="utf-8") as source:
         reader = csv.DictReader(source, delimiter="\t")
-        required = {
-            "label",
-            "uptime_s",
-            "utime_ticks",
-            "stime_ticks",
-            "rss_pages",
-        }
-        if reader.fieldnames is None or not required.issubset(reader.fieldnames):
+        fields = set(reader.fieldnames or ())
+        common = {"label", "uptime_s"}
+        portable = (common | {"cpu_ms", "rss_kib"}) <= fields
+        if not portable and not (common | {"utime_ticks", "stime_ticks", "rss_pages"}) <= fields:
             raise ValueError("boundary table has an unexpected header")
         for row in reader:
             label = row["label"]
@@ -96,12 +104,9 @@ def read_boundaries(path: Path) -> list[Boundary]:
                 edge = "end"
             else:
                 raise ValueError(f"unexpected boundary label: {label}")
-            pairs.setdefault(base, {})[edge] = (
-                float(row["uptime_s"]),
-                int(row["utime_ticks"]),
-                int(row["stime_ticks"]),
-                int(row["rss_pages"]),
-            )
+            if edge in pairs.setdefault(base, {}):
+                raise ValueError(f"duplicate boundary: {label}")
+            pairs[base][edge] = row
 
     result = []
     for label, edges in pairs.items():
@@ -112,18 +117,28 @@ def read_boundaries(path: Path) -> list[Boundary]:
             raise ValueError(f"incomplete boundaries for {label}")
         start = edges["start"]
         end = edges["end"]
-        result.append(
-            Boundary(
-                label=label,
-                scenario=match.group(2),
-                start_ms=round(start[0] * 1000),
-                end_ms=round(end[0] * 1000),
-                user_ticks=end[1] - start[1],
-                system_ticks=end[2] - start[2],
-                rss_pages_start=start[3],
-                rss_pages_end=end[3],
-            )
-        )
+        start_ms = round(float(start["uptime_s"]) * 1000)
+        end_ms = round(float(end["uptime_s"]) * 1000)
+        if end_ms <= start_ms:
+            raise ValueError(f"invalid time interval for {label}")
+        if portable:
+            boundary = Boundary(label, match[2], start_ms, end_ms,
+                                int(end["cpu_ms"]) - int(start["cpu_ms"]),
+                                int(start["rss_kib"]), int(end["rss_kib"]))
+        else:
+            user = int(end["utime_ticks"]) - int(start["utime_ticks"])
+            system = int(end["stime_ticks"]) - int(start["stime_ticks"])
+            first, last = int(start["rss_pages"]), int(end["rss_pages"])
+            page = os.sysconf("SC_PAGE_SIZE")
+            boundary = Boundary(label, match[2], start_ms, end_ms,
+                                (user + system) * 1000 / os.sysconf("SC_CLK_TCK"),
+                                first * page // 1024, last * page // 1024,
+                                user, system, first, last)
+        if boundary.cpu_ms < 0:
+            raise ValueError(f"CPU time went backwards for {label}")
+        result.append(boundary)
+    if not result:
+        raise ValueError("no measurement intervals")
     result.sort(key=lambda item: item.start_ms)
     for previous, current in zip(result, result[1:]):
         if previous.end_ms > current.start_ms:
@@ -146,27 +161,24 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("runtime_log", type=Path)
     parser.add_argument("boundaries", type=Path)
-    parser.add_argument("--vax-peer", type=int, required=True)
-    parser.add_argument("--alpha-peer", type=int, required=True)
+    parser.add_argument("--peer-a", "--vax-peer", type=int, required=True)
+    parser.add_argument("--peer-b", "--alpha-peer", type=int, required=True)
     parser.add_argument("--logical-bytes", type=int, required=True)
     parser.add_argument("--unit", type=int, default=1)
+    parser.add_argument("--clients", nargs=2, default=("VAX", "ALPHA"))
     args = parser.parse_args()
 
     if args.logical_bytes <= 0:
         parser.error("--logical-bytes must be positive")
-    if args.vax_peer == args.alpha_peer:
+    if args.peer_a == args.peer_b:
         parser.error("peer numbers must differ")
 
-    clock_ticks = os.sysconf("SC_CLK_TCK")
-    page_size = os.sysconf("SC_PAGE_SIZE")
-    if clock_ticks <= 0 or page_size <= 0:
-        raise ValueError("invalid host clock tick or page size")
-
+    scenarios = scenarios_for(args.clients)
     trials = read_boundaries(args.boundaries)
-    peers = {"VAX": args.vax_peer, "ALPHA": args.alpha_peer}
+    peers = dict(zip(args.clients, (args.peer_a, args.peer_b)))
     streams: dict[tuple[str, str], Stream] = {}
     for trial in trials:
-        for client, operation in SCENARIOS[trial.scenario]:
+        for client, operation in scenarios[trial.scenario]:
             streams[(trial.label, client)] = Stream(client, operation, peers[client])
 
     cursor = 0
@@ -184,7 +196,7 @@ def main() -> int:
             if command_match is not None:
                 peer = int(command_match.group(1))
                 opcode = command_match.group(2)
-                for client, _ in SCENARIOS[trial.scenario]:
+                for client, _ in scenarios[trial.scenario]:
                     stream = streams[(trial.label, client)]
                     if stream.peer == peer and stream.operation == opcode:
                         stream.command_times.append(time_ms)
@@ -195,11 +207,10 @@ def main() -> int:
                 peer = int(submit_match.group(1))
                 action = submit_match.group(2)
                 request = submit_match.group(3)
-                for client, _ in SCENARIOS[trial.scenario]:
+                for client, _ in scenarios[trial.scenario]:
                     stream = streams[(trial.label, client)]
-                    expected_action = "1" if stream.operation == "READ" else "8"
-                    if stream.peer == peer and action == expected_action:
-                        stream.submissions[request] = time_ms
+                    if stream.peer == peer:
+                        stream.submissions[request] = (action, time_ms)
                 continue
 
             completion_match = COMPLETION_RE.search(line)
@@ -212,11 +223,22 @@ def main() -> int:
                 byte_count = int(completion_match.group(6))
                 if unit != args.unit:
                     continue
-                for client, _ in SCENARIOS[trial.scenario]:
+                for client, _ in scenarios[trial.scenario]:
                     stream = streams[(trial.label, client)]
-                    allowed = {0, 5} if stream.operation == "READ" else {2, 4}
+                    # COMPARE has its own job. Files-11 can zero newly
+                    # allocated blocks using ERASE, which shares WRITE_SYNC.
+                    allowed = {0} if stream.operation == "READ" else {2, 4}
                     if stream.peer == peer and operation in allowed:
-                        stream.completions.append((time_ms, byte_count, request, operation))
+                        submission = stream.submissions.pop(request, None)
+                        if submission is None:
+                            raise ValueError(f"{trial.label}/{client}: unmatched storage completion {request}")
+                        action, submitted = submission
+                        if action == "10":
+                            continue
+                        expected = {"1"} if operation == 0 else {"8", "group_write"}
+                        if action not in expected or time_ms < submitted:
+                            raise ValueError(f"{trial.label}/{client}: invalid submission {request}")
+                        stream.completions.append((time_ms, byte_count, request, time_ms - submitted))
                         if status != "ok":
                             raise ValueError(
                                 f"{trial.label}/{client}: completion status {status}"
@@ -226,7 +248,7 @@ def main() -> int:
             ack_match = ACK_RE.search(line)
             if ack_match is not None:
                 peer = int(ack_match.group(1))
-                for client, _ in SCENARIOS[trial.scenario]:
+                for client, _ in scenarios[trial.scenario]:
                     stream = streams[(trial.label, client)]
                     if stream.peer == peer:
                         stream.ack_times.append(time_ms)
@@ -235,7 +257,7 @@ def main() -> int:
             retransmit_match = RETRANSMIT_RE.search(line)
             if retransmit_match is not None:
                 peer = int(retransmit_match.group(1))
-                for client, _ in SCENARIOS[trial.scenario]:
+                for client, _ in scenarios[trial.scenario]:
                     stream = streams[(trial.label, client)]
                     if stream.peer == peer:
                         stream.retransmits += 1
@@ -273,7 +295,7 @@ def main() -> int:
     writer.writeheader()
 
     for trial in trials:
-        for client, _ in SCENARIOS[trial.scenario]:
+        for client, _ in scenarios[trial.scenario]:
             stream = streams[(trial.label, client)]
             if not stream.command_times or not stream.completions:
                 raise ValueError(f"{trial.label}/{client}: no measured I/O")
@@ -291,20 +313,13 @@ def main() -> int:
             elapsed_ms = end_ms - first_ms
             if elapsed_ms <= 0:
                 raise ValueError(f"{trial.label}/{client}: non-positive elapsed time")
-            latencies = [
-                completed_ms - stream.submissions[request]
-                for completed_ms, _, request, _ in stream.completions
-                if request in stream.submissions
-            ]
-            if len(latencies) != len(stream.completions):
-                raise ValueError(f"{trial.label}/{client}: unmatched storage completion")
+            latencies = [item[3] for item in stream.completions]
             outer_elapsed_ms = trial.end_ms - trial.start_ms
-            cpu_percent = (
-                (trial.user_ticks + trial.system_ticks)
-                * 100000
-                / clock_ticks
-                / outer_elapsed_ms
-            )
+            cpu_percent = trial.cpu_ms * 100 / outer_elapsed_ms
+            backend_bytes = sum(item[1] for item in stream.completions)
+            if backend_bytes < args.logical_bytes:
+                raise ValueError(f"{trial.label}/{client}: only {backend_bytes} backend bytes, "
+                                 f"expected at least {args.logical_bytes}, check client caching")
             writer.writerow(
                 {
                     "trial": trial.label,
@@ -314,7 +329,7 @@ def main() -> int:
                     "logical_bytes": args.logical_bytes,
                     "commands": len(stream.command_times),
                     "backend_completions": len(stream.completions),
-                    "backend_bytes": sum(item[1] for item in stream.completions),
+                    "backend_bytes": backend_bytes,
                     "stream_start_ms": first_ms,
                     "stream_end_ms": end_ms,
                     "elapsed_ms": elapsed_ms,
@@ -331,8 +346,8 @@ def main() -> int:
                     "cpu_percent": f"{cpu_percent:.3f}",
                     "rss_pages_start": trial.rss_pages_start,
                     "rss_pages_end": trial.rss_pages_end,
-                    "rss_kib_start": trial.rss_pages_start * page_size // 1024,
-                    "rss_kib_end": trial.rss_pages_end * page_size // 1024,
+                    "rss_kib_start": trial.rss_kib_start,
+                    "rss_kib_end": trial.rss_kib_end,
                     "retransmits": stream.retransmits,
                 }
             )

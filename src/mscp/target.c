@@ -31,6 +31,7 @@
 #define MSCP_ST_ICMD UINT16_C(1)
 #define MSCP_ST_ABRTD UINT16_C(2)
 #define MSCP_ST_OFFLN UINT16_C(3)
+#define MSCP_ST_OFFLN_NOVOL UINT16_C(0x0023)
 #define MSCP_ST_AVLBL UINT16_C(4)
 #define MSCP_ST_WRTPR UINT16_C(6)
 #define MSCP_ST_COMP UINT16_C(7)
@@ -45,10 +46,18 @@
 #define MSCP_MD_EXPRS UINT16_C(0x8000)
 #define MSCP_MD_CLSEX UINT16_C(0x2000)
 #define MSCP_MD_COMP UINT16_C(0x4000)
+#define MSCP_CF_REPLC UINT16_C(0x8000)
+#define MSCP_UF_REPLC UINT16_C(0x8000)
 #define MSCP_UF_RMVBL UINT16_C(0x0080)
 #define MSCP_UF_WRTPS UINT16_C(0x1000)
 #define MSCP_MEDIA_GENERIC_DU UINT32_C(0x25495c00)
 #define MSCP_DEVICE_DUA UINT16_C(0x12a1)
+#define MSCP_CONTROLLER_CLASS UINT8_C(1)
+#define MSCP_DISK_CLASS UINT8_C(2)
+/* Keep the HSC virtual drive identity stable across changes of media. */
+#define MSCP_HSC_DRIVE_MODEL UINT8_C(5)
+#define MSCP_MODEL_HSC50 UINT8_C(1)
+#define MSCP_MODEL_EMULA UINT8_C(4)
 #define MSCP_EMULATOR_MIN_HARDWARE_REVISION UINT8_C(5)
 
 struct request {
@@ -112,14 +121,18 @@ struct target_unit {
     size_t running;
     size_t write_count;
     struct request *writes[MSCPD_MSCP_TARGET_MAX_COMMANDS];
+    uint16_t wire_unit;
     struct mscpd_mscp_unit_config config;
     struct mscpd_mscp_unit_access *access;
+    bool controller_replacement;
     bool faulted;
+    bool no_volume;
 };
 
 struct mscpd_mscp_target {
     struct mscpd_mscp_target_config config;
     struct target_unit units[MSCPD_MSCP_TARGET_MAX_UNITS];
+    uint16_t unit_prefix;
     size_t next_unit;
     uint16_t next_log_sequence;
     bool dispatching;
@@ -147,9 +160,15 @@ static uint64_t identifier_from_system(
     return result;
 }
 
-struct mscpd_mscp_target_config mscpd_mscp_target_config_init(
-    const uint8_t local_system_id[6],
-    uint8_t allocation_class
+/* MSCP identifiers have a 48-bit number, an 8-bit model and an 8-bit class. */
+static bool is_hsc50(const struct mscpd_mscp_target_config *config)
+{
+    return (uint8_t)(config->controller_identifier >> 56U) == MSCP_CONTROLLER_CLASS
+        && (uint8_t)(config->controller_identifier >> 48U) == MSCP_MODEL_HSC50;
+}
+
+static struct mscpd_mscp_target_config controller_config(
+    const uint8_t local_system_id[6], uint8_t allocation_class, uint8_t model
 )
 {
     struct mscpd_mscp_target_config config;
@@ -162,8 +181,76 @@ struct mscpd_mscp_target_config mscpd_mscp_target_config_init(
     config.credits_per_host = MSCPD_MSCP_CREDITS_DEFAULT;
     config.allocation_class = allocation_class;
     config.controller_timeout = 20U;
-    config.controller_identifier = identifier_from_system(system_id, 4U, 1U);
+    config.controller_identifier = identifier_from_system(system_id, model, MSCP_CONTROLLER_CLASS);
     return config;
+}
+
+struct mscpd_mscp_target_config mscpd_mscp_target_config_init(
+    const uint8_t local_system_id[6], uint8_t allocation_class)
+{
+    return controller_config(local_system_id, allocation_class, MSCP_MODEL_EMULA);
+}
+
+struct mscpd_mscp_target_config mscpd_mscp_target_config_hsc50(
+    const uint8_t local_system_id[6], uint8_t allocation_class)
+{
+    return controller_config(local_system_id, allocation_class, MSCP_MODEL_HSC50);
+}
+
+static bool valid_disk(const struct mscpd_mscp_target_config *config,
+    const struct mscpd_mscp_unit_config *unit, size_t prior_count)
+{
+    if (unit->unit_number == 0U
+        || unit->unit_number > MSCPD_MSCP_TARGET_MAX_UNIT_NUMBER
+        || unit->track == 0U || unit->group == 0U || unit->cylinder == 0U
+        || unit->track > UINT8_MAX || unit->group > UINT8_MAX / unit->cylinder
+        || unit->maximum_lbn / ((uint32_t)unit->track * unit->group * unit->cylinder) >= UINT16_MAX
+        || unit->media_identifier == 0U
+        || unit->unit_identifier == 0U) {
+        return false;
+    }
+    if (is_hsc50(config)) {
+        /* An EMULA SLUN tuple must never be exposed as a disk identifier. */
+        if ((uint8_t)(unit->unit_identifier >> 56U) != MSCP_DISK_CLASS
+            || (uint8_t)(unit->unit_identifier >> 48U) == 0U) {
+            return false;
+        }
+        for (size_t prior = 0U; prior < prior_count; ++prior) {
+            if (unit->unit_identifier == config->units[prior].unit_identifier) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool add_disk(struct mscpd_mscp_target_config *config, struct mscpd_mscp_unit_config unit)
+{
+    size_t index;
+
+    if (config->unit_count >= MSCPD_MSCP_TARGET_MAX_UNITS
+        || !valid_disk(config, &unit, config->unit_count)) {
+        return false;
+    }
+    for (index = 0U; index < config->unit_count; ++index) {
+        if (config->units[index].unit_number == unit.unit_number) {
+            return false;
+        }
+        if (config->units[index].unit_number > unit.unit_number) {
+            break;
+        }
+    }
+    memmove(&config->units[index + 1U], &config->units[index],
+        (config->unit_count - index) * sizeof(config->units[0]));
+    config->units[index] = unit;
+    ++config->unit_count;
+    return true;
+}
+
+bool mscpd_mscp_target_config_add_hsc_disk(struct mscpd_mscp_target_config *config,
+    const struct mscpd_mscp_unit_config *disk)
+{
+    return config != NULL && disk != NULL && is_hsc50(config) && add_disk(config, *disk);
 }
 
 bool mscpd_mscp_target_config_add_unit(
@@ -185,41 +272,72 @@ bool mscpd_mscp_target_config_add_unit_with_media(
     bool removable
 )
 {
-    struct mscpd_mscp_unit_config unit;
-    size_t index;
+    return mscpd_mscp_target_config_add_profiled_unit(config, unit_number,
+        maximum_lbn, writable, removable, NULL);
+}
 
-    if (config == NULL || config->unit_count >= MSCPD_MSCP_TARGET_MAX_UNITS
-        || unit_number == 0U
-        || unit_number > MSCPD_MSCP_TARGET_MAX_UNIT_NUMBER
-        || maximum_lbn == UINT32_MAX) {
-        return false;
+static void generic_geometry(struct mscpd_mscp_unit_config *unit, uint32_t maximum_lbn)
+{
+    /* Keep the original geometry while it fits. ONLINE always reports the
+     * exact block count, even when the final cylinder is incomplete. */
+    unit->track = 128U;
+    unit->group = 32U;
+    unit->cylinder = 1U;
+    while (maximum_lbn / ((uint32_t)unit->track * unit->group) >= UINT16_MAX) {
+        if (unit->group < 128U) {
+            unit->group *= 2U;
+        } else if (unit->group == 128U) {
+            unit->group = UINT8_MAX;
+        } else {
+            unit->track = UINT8_MAX;
+        }
     }
-    for (index = 0U; index < config->unit_count; ++index) {
-        if (config->units[index].unit_number == unit_number) {
-            return false;
-        }
-        if (config->units[index].unit_number > unit_number) {
-            break;
-        }
+}
+
+bool mscpd_mscp_target_config_add_profiled_unit(
+    struct mscpd_mscp_target_config *config,
+    uint16_t unit_number,
+    uint32_t maximum_lbn,
+    bool writable,
+    bool removable,
+    const struct mscpd_drive_profile *drive
+)
+{
+    struct mscpd_mscp_unit_config unit;
+    uint8_t model = MSCP_HSC_DRIVE_MODEL;
+
+    if (config == NULL || maximum_lbn >= MSCPD_MSCP_GEOMETRY_MAX_BLOCKS) {
+        return false;
     }
     memset(&unit, 0, sizeof(unit));
     unit.unit_number = unit_number;
-    unit.track = 128U;
-    unit.group = 32U;
-    unit.cylinder = 1U;
     unit.maximum_lbn = maximum_lbn;
-    unit.media_identifier = MSCP_MEDIA_GENERIC_DU;
-    unit.volume_serial = UINT32_C(0x00001350) + unit_number - 1U;
-    unit.unit_identifier = (uint64_t)config->allocation_class
-        | (uint64_t)unit_number << 32U
-        | (uint64_t)MSCP_DEVICE_DUA << 48U;
+    if (drive != NULL) {
+        if (!is_hsc50(config) || removable || maximum_lbn + 1U != drive->blocks) {
+            return false;
+        }
+        unit.track = drive->sectors_per_track;
+        unit.group = 1U;
+        unit.cylinder = drive->tracks_per_cylinder;
+        unit.media_identifier = drive->media_identifier;
+        model = drive->model;
+    } else {
+        unit.media_identifier = MSCP_MEDIA_GENERIC_DU;
+        generic_geometry(&unit, maximum_lbn);
+    }
+    if (is_hsc50(config)) {
+        unit.volume_serial = ((uint32_t)config->allocation_class << 16U) | unit_number;
+        unit.unit_identifier = (uint64_t)MSCP_DISK_CLASS << 56U
+            | (uint64_t)model << 48U | unit.volume_serial;
+    } else {
+        unit.volume_serial = UINT32_C(0x00001350) + unit_number - 1U;
+        unit.unit_identifier = (uint64_t)config->allocation_class
+            | (uint64_t)unit_number << 32U
+            | (uint64_t)MSCP_DEVICE_DUA << 48U;
+    }
     unit.writable = writable;
     unit.removable = removable;
-    memmove(&config->units[index + 1U], &config->units[index],
-        (config->unit_count - index) * sizeof(config->units[0]));
-    config->units[index] = unit;
-    ++config->unit_count;
-    return true;
+    return add_disk(config, unit);
 }
 
 struct mscpd_mscp_target_config mscpd_mscp_target_ro_config(
@@ -255,11 +373,7 @@ bool mscpd_mscp_target_config_valid(const struct mscpd_mscp_target_config *confi
     for (index = 0U; index < config->unit_count; ++index) {
         const struct mscpd_mscp_unit_config *unit = &config->units[index];
 
-        if (unit->unit_number == 0U
-            || unit->unit_number > MSCPD_MSCP_TARGET_MAX_UNIT_NUMBER
-            || unit->track == 0U || unit->group == 0U || unit->cylinder == 0U
-            || unit->maximum_lbn == UINT32_MAX || unit->media_identifier == 0U
-            || unit->unit_identifier == 0U
+        if (!valid_disk(config, unit, index)
             || (index != 0U
                 && config->units[index - 1U].unit_number >= unit->unit_number)) {
             return false;
@@ -292,8 +406,12 @@ enum mscpd_mscp_target_status mscpd_mscp_target_create(
     }
     target->config = *config;
     target->config.credits_per_host = credits;
+    target->unit_prefix = is_hsc50(config) ? 0U : MSCPD_MSCP_SLUN;
     for (size_t index = 0U; index < config->unit_count; ++index) {
         target->units[index].config = config->units[index];
+        target->units[index].controller_replacement = is_hsc50(config);
+        target->units[index].wire_unit = mscpd_mscp_target_wire_unit(target,
+            config->units[index].unit_number);
         if (mscpd_mscp_unit_access_create(config->maximum_hosts,
             &target->units[index].access) != MSCPD_MSCP_ACCESS_OK) {
             while (index != 0U) {
@@ -421,9 +539,10 @@ static void emit(
     action(context, &emitted);
 }
 
-static uint16_t target_unit(const struct target_unit *unit)
+uint16_t mscpd_mscp_target_wire_unit(const struct mscpd_mscp_target *target,
+    uint16_t unit_number)
 {
-    return (uint16_t)(MSCPD_MSCP_SLUN | unit->config.unit_number);
+    return (uint16_t)(target->unit_prefix | unit_number);
 }
 
 static struct target_unit *find_unit(
@@ -434,11 +553,29 @@ static struct target_unit *find_unit(
     size_t index;
 
     for (index = 0U; index < target->config.unit_count; ++index) {
-        if (target_unit(&target->units[index]) == wire_unit) {
+        if (target->units[index].wire_unit == wire_unit) {
             return &target->units[index];
         }
     }
     return NULL;
+}
+
+bool mscpd_mscp_target_set_removable_media(struct mscpd_mscp_target *target,
+    uint16_t wire_unit, uint64_t blocks)
+{
+    struct target_unit *unit = target != NULL ? find_unit(target, wire_unit) : NULL;
+
+    if (unit == NULL || !unit->config.removable || unit->config.writable
+        || blocks > MSCPD_MSCP_GEOMETRY_MAX_BLOCKS
+        || unit->first != NULL || unit->running != 0U
+        || mscpd_mscp_unit_access_any_online(unit->access)) {
+        return false;
+    }
+    unit->no_volume = blocks == 0U;
+    unit->faulted = false;
+    unit->config.maximum_lbn = blocks != 0U ? (uint32_t)(blocks - 1U) : 0U;
+    generic_geometry(&unit->config, unit->config.maximum_lbn);
+    return true;
 }
 
 static const struct target_unit *find_unit_const(
@@ -449,7 +586,7 @@ static const struct target_unit *find_unit_const(
     size_t index;
 
     for (index = 0U; index < target->config.unit_count; ++index) {
-        if (target_unit(&target->units[index]) == wire_unit) {
+        if (target->units[index].wire_unit == wire_unit) {
             return &target->units[index];
         }
     }
@@ -473,7 +610,7 @@ static struct target_unit *find_next_unit(
 
 static bool transfer_descriptor_valid(const struct mscpd_mscp_transfer *transfer)
 {
-    return transfer->byte_count <= MSCPD_STORAGE_MAX_TRANSFER
+    return transfer->byte_count <= MSCPD_MSCP_MAX_DATA_BYTES
         && transfer->buffer_name != 0U && transfer->remote_connection != 0U
         && transfer->buffer_offset <= UINT32_MAX - transfer->byte_count;
 }
@@ -485,12 +622,20 @@ static bool transfer_fits_unit(const struct mscpd_mscp_transfer *transfer, uint3
         && (transfer->byte_count - 1U) / MSCPD_STORAGE_BLOCK_SIZE <= maximum_lbn - transfer->logical_block;
 }
 
+/* A multi-chunk WRITE owns the unit until its final completion. Only
+ * single-buffer writes are eligible for a shared durability barrier. */
+static bool groupable_write(const struct mscpd_mscp_message *command)
+{
+    return command->header.opcode == MSCP_OP_WRITE && command->header.modifier_status == 0U
+        && command->transfer.byte_count > 0U
+        && command->transfer.byte_count <= MSCPD_STORAGE_MAX_TRANSFER;
+}
+
 static struct write_range plain_write_range(const struct mscpd_mscp_message *command,
     const struct target_unit *unit)
 {
     struct write_range range = {0};
-    if (command->header.opcode == MSCP_OP_WRITE && command->header.modifier_status == 0U
-        && command->transfer.byte_count != 0U && transfer_descriptor_valid(&command->transfer)
+    if (groupable_write(command) && transfer_descriptor_valid(&command->transfer)
         && transfer_fits_unit(&command->transfer, unit->config.maximum_lbn)) {
         range.offset = (uint64_t)command->transfer.logical_block * MSCPD_STORAGE_BLOCK_SIZE;
         range.bytes = command->transfer.byte_count;
@@ -686,7 +831,7 @@ static void unit_characteristics(
 
     memset(&end, 0, sizeof(end));
     end.header.command_reference = command_reference;
-    end.header.unit = target_unit(unit);
+    end.header.unit = unit->wire_unit;
     end.header.opcode = opcode;
     end.header.modifier_status = status;
     end.is_end = true;
@@ -696,7 +841,8 @@ static void unit_characteristics(
         (uint16_t)(unit->config.unit_number << 8U);
     end.unit_characteristics.unit_flags =
         (unit->config.writable ? 0U : MSCP_UF_WRTPS)
-        | (unit->config.removable ? MSCP_UF_RMVBL : 0U);
+        | (unit->config.removable ? MSCP_UF_RMVBL : 0U)
+        | (unit->controller_replacement ? MSCP_UF_REPLC : 0U);
     end.unit_characteristics.unit_identifier = unit->config.unit_identifier;
     end.unit_characteristics.media_identifier = unit->config.media_identifier;
     if (include_geometry) {
@@ -706,7 +852,7 @@ static void unit_characteristics(
         end.unit_characteristics.software_revision = 1U;
     } else {
         /* UNT_SIZE is a block count; maximum_lbn is a local bound. */
-        end.unit_characteristics.unit_size = unit->config.maximum_lbn + 1U;
+        end.unit_characteristics.unit_size = unit->no_volume ? 0U : unit->config.maximum_lbn + 1U;
         end.unit_characteristics.volume_serial = unit->config.volume_serial;
     }
     memset(result, 0, sizeof(*result));
@@ -784,7 +930,7 @@ static struct request *allocate_request(
             request->used = true;
             request->generation = generation;
             request->host = host;
-            request->unit = target_unit(unit);
+            request->unit = unit->wire_unit;
             ++unit->running;
             handle->slot = (uint32_t)index;
             handle->generation = generation;
@@ -967,9 +1113,12 @@ static bool modifier_supported(uint8_t opcode, uint16_t modifier)
         }
         return (modifier & (uint16_t)~allowed) == 0U;
     }
-    if ((opcode == MSCP_OP_WRITE || opcode == MSCP_OP_ERASE)
-        && (modifier & (uint16_t)~(MSCP_MD_COMP | MSCP_MD_CLSEX)) == 0U) {
-        return true;
+    if (opcode == MSCP_OP_WRITE || opcode == MSCP_OP_ERASE) {
+        uint16_t allowed = MSCP_MD_COMP | MSCP_MD_CLSEX;
+        if (opcode == MSCP_OP_WRITE) {
+            allowed |= MSCP_MD_SEREC;
+        }
+        return (modifier & (uint16_t)~allowed) == 0U;
     }
     if ((opcode == MSCP_OP_ONLIN || opcode == MSCP_OP_STUNT)
         && (modifier & (uint16_t)~(MSCP_MD_CLSEX | MSCP_MD_IGNMF
@@ -1016,6 +1165,9 @@ static uint16_t unit_status(
     struct mscpd_mscp_host_handle host
 )
 {
+    if (unit->no_volume) {
+        return MSCP_ST_OFFLN_NOVOL;
+    }
     return unit->faulted ? MSCP_ST_OFFLN
         : mscpd_mscp_unit_access_host_online(unit->access, host)
             ? MSCP_ST_SUCC : MSCP_ST_AVLBL;
@@ -1073,7 +1225,7 @@ static enum mscpd_mscp_target_status handle_abort(
 
     (void)mscpd_wire_read_le32(raw, 12U, &target_reference);
     struct pending_command *pending = find_pending(target, host, target_reference);
-    if (pending != NULL && target_unit(pending->unit) == command->header.unit) {
+    if (pending != NULL && pending->unit->wire_unit == command->header.unit) {
         basic_end(&emitted, target_reference, command->header.unit,
             pending->opcode, MSCP_ST_ABRTD, end_size(pending->opcode));
         remove_pending(target, pending);
@@ -1144,7 +1296,7 @@ static void handle_gtcmd(
         progress = request->progress;
     } else {
         struct pending_command *pending = find_pending(target, host, target_reference);
-        if (pending != NULL && target_unit(pending->unit) == command->header.unit) {
+        if (pending != NULL && pending->unit->wire_unit == command->header.unit) {
             progress = UINT32_MAX;
         }
     }
@@ -1209,14 +1361,22 @@ static void emit_data_action(
 {
     struct mscpd_mscp_action emitted = {0};
 
+    if (type == MSCPD_MSCP_ACTION_READ_TRANSFER && !request->verify
+        && request->chunk_bytes == request->byte_count - request->completed_bytes) {
+        read_end(request, &emitted);
+    }
     emitted.request = handle;
     emitted.unit = request->unit;
-    emitted.storage_offset = (uint64_t)request->logical_block * MSCPD_STORAGE_BLOCK_SIZE;
-    emitted.byte_count = request->byte_count;
-    emitted.remote_buffer_offset = request->remote_buffer_offset;
+    emitted.storage_offset = (uint64_t)request->logical_block * MSCPD_STORAGE_BLOCK_SIZE
+        + request->completed_bytes;
+    emitted.byte_count = request->chunk_bytes;
+    emitted.remote_buffer_offset = request->remote_buffer_offset + request->completed_bytes;
     emitted.remote_buffer_name = request->remote_buffer_name;
     emitted.remote_connection = request->remote_connection;
-    emitted.verify = request->verify;
+    /* WRITE verification re-fetches the host bytes after durable storage. */
+    emitted.verify = request->verify && type != MSCPD_MSCP_ACTION_WRITE_STORAGE;
+    emitted.reuse_buffer = request->completed_bytes != 0U || request->compare_retried
+        || (type == MSCPD_MSCP_ACTION_COMPARE_TRANSFER && request->verify);
     emit(type, &emitted, action, context);
 }
 
@@ -1229,6 +1389,39 @@ static void fetch_for_compare(
     request->compare_phase = COMPARE_FETCH;
     --request->progress;
     emit_data_action(request, handle, MSCPD_MSCP_ACTION_COMPARE_TRANSFER, action, context);
+}
+
+/* Keep the original descriptor for the single END. A retry stays on the
+ * same chunk. Only fully completed chunks advance both byte offsets. */
+static void start_data_chunk(struct request *request, struct mscpd_mscp_request_handle handle,
+    mscpd_mscp_action_fn action, void *context)
+{
+    bool write = request->opcode == MSCP_OP_WRITE;
+    uint32_t remaining = request->byte_count - request->completed_bytes;
+
+    request->chunk_bytes = remaining > MSCPD_STORAGE_MAX_TRANSFER
+        ? MSCPD_STORAGE_MAX_TRANSFER : remaining;
+    request->compare_phase = COMPARE_NONE;
+    request->compare_retried = false;
+    if (request->opcode == MSCP_OP_COMP) {
+        fetch_for_compare(request, handle, action, context);
+        return;
+    }
+    request->state = write ? MSCPD_MSCP_REQUEST_TRANSFER : MSCPD_MSCP_REQUEST_STORAGE;
+    emit_data_action(request, handle,
+        write ? MSCPD_MSCP_ACTION_WRITE_TRANSFER : MSCPD_MSCP_ACTION_READ_STORAGE, action, context);
+}
+
+static bool next_data_chunk(struct request *request, struct mscpd_mscp_request_handle handle,
+    mscpd_mscp_action_fn action, void *context)
+{
+    request->completed_bytes += request->chunk_bytes;
+    if (request->completed_bytes == request->byte_count) {
+        return false;
+    }
+    --request->progress;
+    start_data_chunk(request, handle, action, context);
+    return true;
 }
 
 static enum mscpd_mscp_target_status handle_transfer(
@@ -1248,9 +1441,10 @@ static enum mscpd_mscp_target_status handle_transfer(
     bool erase = opcode == MSCP_OP_ERASE;
 
     unit = find_unit(target, command->header.unit);
-    if (unit == NULL || unit->faulted) {
+    if (unit == NULL || unit->faulted || unit->no_volume) {
         basic_end(&emitted, command->header.command_reference, command->header.unit,
-            opcode, MSCP_ST_OFFLN, transfer_end_size(opcode));
+            opcode, unit == NULL ? MSCP_ST_OFFLN : unit_status(unit, host),
+            transfer_end_size(opcode));
         emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
         return MSCPD_MSCP_TARGET_OK;
     }
@@ -1292,11 +1486,9 @@ static enum mscpd_mscp_target_status handle_transfer(
         emit(MSCPD_MSCP_ACTION_FATAL, NULL, action, context);
         return MSCPD_MSCP_TARGET_CAPACITY;
     }
-    request->state = write ? MSCPD_MSCP_REQUEST_TRANSFER : MSCPD_MSCP_REQUEST_STORAGE;
     request->opcode = opcode;
     request->command_reference = command->header.command_reference;
     request->byte_count = command->transfer.byte_count;
-    request->chunk_bytes = request->byte_count;
     request->verify = (command->header.modifier_status & MSCP_MD_COMP) != 0U;
     request->suppress_recovery = (command->header.modifier_status & MSCP_MD_SEREC) != 0U;
     request->logical_block = command->transfer.logical_block;
@@ -1304,20 +1496,15 @@ static enum mscpd_mscp_target_status handle_transfer(
     request->remote_buffer_name = command->transfer.buffer_name;
     request->remote_connection = command->transfer.remote_connection;
     request->progress = UINT32_MAX - 1U;
-    if (opcode == MSCP_OP_COMP) {
-        /* COMP fetches the host bytes once and never submits a write. */
-        fetch_for_compare(request, handle, action, context);
-        return MSCPD_MSCP_TARGET_OK;
-    }
-    if (write && command->header.modifier_status == 0U) {
+    if (groupable_write(command)) {
         unit->writes[unit->write_count++] = request;
     }
     if (erase) {
+        request->state = MSCPD_MSCP_REQUEST_STORAGE;
         erase_chunk(request, handle, action, context);
-        return MSCPD_MSCP_TARGET_OK;
+    } else {
+        start_data_chunk(request, handle, action, context);
     }
-    emit_data_action(request, handle,
-        write ? MSCPD_MSCP_ACTION_WRITE_TRANSFER : MSCPD_MSCP_ACTION_READ_STORAGE, action, context);
     return MSCPD_MSCP_TARGET_OK;
 }
 
@@ -1426,6 +1613,10 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
         end.wire_size = 28U;
         end.stcon.version = 0U;
         end.stcon.controller_flags = host_state->log_flags;
+        if (is_hsc50(&target->config)) {
+            /* The underlying storage owns bad blocks. No host RCT exists. */
+            end.stcon.controller_flags |= MSCP_CF_REPLC;
+        }
         if (target->config.maximum_hosts > 1U) {
             end.stcon.controller_flags |= MSCPD_MSCP_CF_MLTHS;
         }
@@ -1446,7 +1637,7 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
     }
     case MSCP_OP_GTUNT:
         if (command.header.modifier_status == MSCP_MD_NXUNT) {
-            uint16_t requested = command.header.unit & (uint16_t)~MSCPD_MSCP_SLUN;
+            uint16_t requested = command.header.unit & (uint16_t)~target->unit_prefix;
             struct target_unit *next = find_next_unit(target, requested);
 
             if (next == NULL) {
@@ -1470,9 +1661,10 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
         emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
         return MSCPD_MSCP_TARGET_OK;
     case MSCP_OP_ONLIN:
-        if (unit == NULL || unit->faulted) {
+        if (unit == NULL || unit->faulted || unit->no_volume) {
             basic_end(&emitted, command.header.command_reference,
-                command.header.unit, opcode, MSCP_ST_OFFLN, 44U);
+                command.header.unit, opcode, unit == NULL ? MSCP_ST_OFFLN : unit_status(unit, host),
+                44U);
         } else {
             enum mscpd_mscp_access_status access_status =
                 mscpd_mscp_unit_access_online(unit->access, host,
@@ -1760,7 +1952,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
             }
             /* A deliberate host comparison can differ without a device error. */
             if (request->opcode != MSCP_OP_COMP) {
-                log_compare_error(target, request, unit, (uint32_t)result->bytes_transferred, &route);
+                log_compare_error(target, request, unit,
+                    request->completed_bytes + (uint32_t)result->bytes_transferred, &route);
             }
         }
         if (request->detached) {
@@ -1780,10 +1973,10 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
             basic_end(&emitted, request->command_reference, request->unit,
                 request->opcode, result->status == MSCPD_STORAGE_COMPARE_FAILED
                     ? MSCP_ST_COMP : MSCP_ST_DRIVE, transfer_end_size(request->opcode));
-            if (result->status == MSCPD_STORAGE_COMPARE_FAILED) {
-                (void)mscpd_wire_write_le32((struct mscpd_mut_span){emitted.message,
-                    emitted.message_size}, 12U, (uint32_t)result->bytes_transferred);
-            }
+            uint32_t matched = result->status == MSCPD_STORAGE_COMPARE_FAILED
+                ? (uint32_t)result->bytes_transferred : 0U;
+            (void)mscpd_wire_write_le32((struct mscpd_mut_span){emitted.message,
+                emitted.message_size}, 12U, request->completed_bytes + matched);
             emitted.request = handle;
             emit_request_end(request, &emitted, action, context);
             release_request(target, request);
@@ -1800,7 +1993,11 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
                 && result->bytes_transferred != request->chunk_bytes)))) {
         /* ABORT neither hides a media error nor permits subsequent I/O. */
         unit->faulted = true;
-        clear_unit_online(target, unit);
+        /* A media fault prevents I/O but does not release another host's
+         * claim on the old disc. Wait for AVAILABLE or host disconnect. */
+        if (!unit->config.removable) {
+            clear_unit_online(target, unit);
+        }
     }
     if (request->detached) {
         release_request(target, request);
@@ -1813,7 +2010,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
     if (result->status != MSCPD_STORAGE_OK
         || result->bytes_transferred != request->chunk_bytes) {
         if (result->status == MSCPD_STORAGE_MEDIA_CHANGED
-            || (request->opcode == MSCP_OP_COMP && result->status == MSCPD_STORAGE_IO)
+            || (result->status == MSCPD_STORAGE_IO
+                && (request->opcode == MSCP_OP_COMP || request->completed_bytes != 0U))
             || (unit->config.writable && (result->status == MSCPD_STORAGE_IO
                 || result->status == MSCPD_STORAGE_NO_SPACE
                 || result->status == MSCPD_STORAGE_SYNC_FAILED
@@ -1829,7 +2027,9 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
                 emitted.message_size}, 12U, request->completed_bytes);
             emitted.request = handle;
             unit->faulted = true;
-            clear_unit_online(target, unit);
+            if (!unit->config.removable) {
+                clear_unit_online(target, unit);
+            }
             emit_request_end(request, &emitted, action, context);
             release_request(target, request);
             return MSCPD_MSCP_TARGET_OK;
@@ -1841,6 +2041,11 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
     }
     if (request->opcode == MSCP_OP_WRITE && request->verify && request->compare_phase == COMPARE_NONE) {
         fetch_for_compare(request, handle, action, context);
+        return MSCPD_MSCP_TARGET_OK;
+    }
+    /* Plain READ advances on the transport ACK, never on the disk read. */
+    if ((request->opcode == MSCP_OP_WRITE || request->compare_phase == COMPARE_CHECK)
+        && next_data_chunk(request, handle, action, context)) {
         return MSCPD_MSCP_TARGET_OK;
     }
     if (request->opcode == MSCP_OP_READ && request->compare_phase == COMPARE_CHECK) {
@@ -1872,16 +2077,7 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
     }
     request->state = MSCPD_MSCP_REQUEST_TRANSFER;
     --request->progress;
-    read_end(request, &emitted);
-    emitted.request = handle;
-    emitted.unit = request->unit;
-    emitted.byte_count = request->byte_count;
-    emitted.remote_buffer_offset = request->remote_buffer_offset;
-    emitted.remote_buffer_name = request->remote_buffer_name;
-    emitted.remote_connection = request->remote_connection;
-    /* A compare READ sends its END only after the compare. */
-    emitted.verify = request->verify;
-    emit(MSCPD_MSCP_ACTION_READ_TRANSFER, &emitted, action, context);
+    emit_data_action(request, handle, MSCPD_MSCP_ACTION_READ_TRANSFER, action, context);
     return MSCPD_MSCP_TARGET_OK;
 }
 
@@ -1897,7 +2093,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_commit_read_end(
     }
     request = request_from_handle(target, handle);
     if (request == NULL || request->state != MSCPD_MSCP_REQUEST_TRANSFER
-        || request->opcode != MSCP_OP_READ
+        || request->opcode != MSCP_OP_READ || request->verify
+        || request->chunk_bytes != request->byte_count - request->completed_bytes
         || request->abort_requested || request->end_committed) {
         return MSCPD_MSCP_TARGET_BAD_STATE;
     }
@@ -1937,6 +2134,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_transfer_complete(
 
         basic_end(&emitted, request->command_reference, request->unit,
             request->opcode, MSCP_ST_HSTBF, transfer_end_size(request->opcode));
+        (void)mscpd_wire_write_le32((struct mscpd_mut_span){emitted.message,
+            emitted.message_size}, 12U, request->completed_bytes);
         emitted.request = handle;
         emit_request_end(request, &emitted, action, context);
         release_request(target, request);
@@ -1952,8 +2151,6 @@ enum mscpd_mscp_target_status mscpd_mscp_target_transfer_complete(
     } else if (request->opcode == MSCP_OP_READ && request->verify) {
         fetch_for_compare(request, handle, action, context);
     } else if (request->opcode == MSCP_OP_WRITE) {
-        struct mscpd_mscp_action emitted;
-
         struct target_unit *unit = find_unit(target, request->unit);
         --request->progress;
         if (unit->write_count != 0U) {
@@ -1962,14 +2159,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_transfer_complete(
             return MSCPD_MSCP_TARGET_OK;
         }
         request->state = MSCPD_MSCP_REQUEST_STORAGE;
-        memset(&emitted, 0, sizeof(emitted));
-        emitted.request = handle;
-        emitted.unit = request->unit;
-        emitted.byte_count = request->byte_count;
-        emitted.storage_offset = (uint64_t)request->logical_block
-            * MSCPD_STORAGE_BLOCK_SIZE;
-        emit(MSCPD_MSCP_ACTION_WRITE_STORAGE, &emitted, action, context);
-    } else {
+        emit_data_action(request, handle, MSCPD_MSCP_ACTION_WRITE_STORAGE, action, context);
+    } else if (!next_data_chunk(request, handle, action, context)) {
         release_request(target, request);
     }
     return MSCPD_MSCP_TARGET_OK;
@@ -2027,6 +2218,14 @@ bool mscpd_mscp_target_host_online(
     return false;
 }
 
+bool mscpd_mscp_target_unit_offline(const struct mscpd_mscp_target *target,
+    uint16_t wire_unit)
+{
+    const struct target_unit *unit = target != NULL ? find_unit_const(target, wire_unit) : NULL;
+
+    return unit == NULL || unit->faulted || unit->no_volume;
+}
+
 bool mscpd_mscp_target_unit_config(
     const struct mscpd_mscp_target *target,
     uint16_t wire_unit,
@@ -2058,6 +2257,6 @@ bool mscpd_mscp_target_host_unit_online(
         return false;
     }
     unit = find_unit_const(target, wire_unit);
-    return unit != NULL
+    return unit != NULL && !unit->faulted
         && mscpd_mscp_unit_access_host_online(unit->access, host);
 }

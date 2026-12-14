@@ -255,6 +255,73 @@ static void check_show_keywords(void)
     CHECK(strstr(output, "HSC Type: HS50\r\n") != NULL);
 }
 
+static enum mscpd_dup_refresh_result fake_refresh(void *context, uint16_t unit, uint64_t *id)
+{
+    unsigned int *calls = context;
+
+    ++*calls;
+    if (unit == 9U) {
+        *id = *calls;
+        return MSCPD_DUP_REFRESH_STARTED;
+    }
+    if (unit == 255U) {
+        return MSCPD_DUP_REFRESH_BUSY;
+    }
+    return MSCPD_DUP_REFRESH_NOT_OPTICAL;
+}
+
+static void check_refresh(void)
+{
+    static const char *const invalid[] = {
+        "REF DU9\r", "REFRESH\r", "refresh D9\r", "refresh du9:\r",
+        "refresh du0\r", "refresh du256\r", "refresh du9 extra\r",
+        "refresh du-9\r", "refresh du9999999999999999999999999999999\r",
+        "REFRESH DU9                                                                 "
+        "                            EXTRA\r"
+    };
+    unsigned int calls = 0U;
+    char output[256];
+
+    ready(NULL);
+    (void)exchange("REFRESH DU9\r", 0U, output, sizeof(output));
+    CHECK(strstr(output, "unavailable") != NULL);
+    console.info.refresh = fake_refresh;
+    console.info.refresh_context = &calls;
+    for (size_t i = 0U; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
+        (void)exchange(invalid[i], 0U, output, sizeof(output));
+        CHECK(strstr(output, "HSC> ") != NULL && calls == 0U);
+    }
+    (void)exchange("refresh du1\r", 0U, output, sizeof(output));
+    CHECK(strstr(output, "not a configured optical drive") != NULL);
+    (void)exchange("REFRESH DU255\r", 0U, output, sizeof(output));
+    CHECK(strstr(output, "busy") != NULL && calls == 2U);
+    CHECK(exchange("reFreSH  du9\r", 0U, output, sizeof(output)) == 0U);
+    CHECK(console.refresh_id == 3U);
+    (void)exchange("refresh du9\r", 0U, output, sizeof(output));
+    CHECK(strstr(output, "in progress") != NULL && calls == 3U);
+    mscpd_dup_console_refresh_done(&console, 2U, MSCPD_DUP_DISC_CHECKED, 123U);
+    CHECK(!mscpd_dup_console_pending(&console));
+    mscpd_dup_console_refresh_done(&console, 3U, MSCPD_DUP_DISC_CHECKED, 700U);
+    (void)exchange("", 0U, output, sizeof(output));
+    CHECK(strcmp(output, "REFRESH-I DU9 ready, 700 blocks\r\nHSC> ") == 0);
+    CHECK(exchange("refresh du9\r", 0U, output, sizeof(output)) == 0U);
+    mscpd_dup_console_refresh_done(&console, 4U, MSCPD_DUP_DISC_CHECKED, 0U);
+    (void)exchange("", 0U, output, sizeof(output));
+    CHECK(strcmp(output, "REFRESH-I DU9 empty\r\nHSC> ") == 0);
+    CHECK(exchange("refresh du9\r", 0U, output, sizeof(output)) == 0U);
+    mscpd_dup_console_refresh_done(&console, 5U, MSCPD_DUP_DISC_CHANGED, 700U);
+    (void)exchange("", 0U, output, sizeof(output));
+    CHECK(strstr(output, "wait and retry") != NULL && strstr(output, "ready") == NULL);
+    CHECK(exchange("refresh du9\r", 0U, output, sizeof(output)) == 0U);
+    mscpd_dup_console_refresh_done(&console, 6U, MSCPD_DUP_DISC_ERROR, 700U);
+    (void)exchange("", 0U, output, sizeof(output));
+    CHECK(strstr(output, "offline") != NULL && strstr(output, "ready") == NULL);
+    CHECK(exchange("refresh du9\r", 0U, output, sizeof(output)) == 0U);
+    ready(NULL);
+    mscpd_dup_console_refresh_done(&console, 7U, MSCPD_DUP_DISC_CHECKED, 700U);
+    CHECK(!mscpd_dup_console_pending(&console));
+}
+
 static void check_media_name(void)
 {
     char name[8];
@@ -277,6 +344,7 @@ int main(void)
     check_hardware_screens();
     check_show_keywords();
     check_media_name();
+    check_refresh();
     if (failures != 0U) {
         (void)fprintf(stderr, "%u of %u checks failed\n", failures, checks);
         return 1;

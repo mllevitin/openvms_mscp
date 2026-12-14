@@ -7,6 +7,7 @@
 
 #include "mscpd/storage/backend.h"
 #include "mscpd/mscp/unit_access.h"
+#include "mscpd/mscp/drive.h"
 #include "mscpd/wire/mscp.h"
 
 #include <stdbool.h>
@@ -16,9 +17,13 @@
 /* Execution slots with generation-tagged handles. Waiting commands have no handle. */
 #define MSCPD_MSCP_TARGET_MAX_COMMANDS 16U
 #define MSCPD_MSCP_TARGET_MAX_UNITS 8U
+/* OpenVMS stores sectors and tracks in bytes, cylinders in a word. */
+#define MSCPD_MSCP_GEOMETRY_MAX_BLOCKS (UINT32_C(255) * 255U * 65535U)
 #define MSCPD_MSCP_TARGET_MAX_UNIT_NUMBER UINT16_C(255)
 #define MSCPD_MSCP_SLUN UINT16_C(0x4000)
 #define MSCPD_MSCP_TARGET_MESSAGE_MAX 52U
+/* A single READ, WRITE or COMP may span multiple storage and SCS operations. */
+#define MSCPD_MSCP_MAX_DATA_BYTES (UINT32_C(16) * UINT32_C(1024) * UINT32_C(1024))
 
 enum mscpd_mscp_target_status {
     MSCPD_MSCP_TARGET_OK = 0,
@@ -93,11 +98,14 @@ struct mscpd_mscp_action {
     uint64_t storage_offset;
     uint32_t byte_count;
     bool verify;
+    /* Continue with the buffer already owned by this request. */
+    bool reuse_buffer;
     uint32_t remote_buffer_offset;
     uint32_t remote_buffer_name;
     uint32_t remote_connection;
     /* WRITE_GROUP lists the ready requests in disk submission order. */
     size_t group_count;
+    /* READ_TRANSFER carries an END only on the last unverified chunk. */
     size_t message_size;
     union {
         struct mscpd_mscp_compare_log compare_log;
@@ -130,11 +138,24 @@ struct mscpd_mscp_target_config mscpd_mscp_target_config_init(
     const uint8_t local_system_id[6],
     uint8_t allocation_class
 );
+/* HSC50 uses native disk addresses and requires distinct disk-class IDs. */
+struct mscpd_mscp_target_config mscpd_mscp_target_config_hsc50(
+    const uint8_t local_system_id[6], uint8_t allocation_class);
+bool mscpd_mscp_target_config_add_hsc_disk(struct mscpd_mscp_target_config *config,
+    const struct mscpd_mscp_unit_config *disk);
 bool mscpd_mscp_target_config_add_unit(
     struct mscpd_mscp_target_config *config,
     uint16_t unit_number,
     uint32_t maximum_lbn,
     bool writable
+);
+bool mscpd_mscp_target_config_add_profiled_unit(
+    struct mscpd_mscp_target_config *config,
+    uint16_t unit_number,
+    uint32_t maximum_lbn,
+    bool writable,
+    bool removable,
+    const struct mscpd_drive_profile *drive
 );
 bool mscpd_mscp_target_config_add_unit_with_media(
     struct mscpd_mscp_target_config *config,
@@ -209,8 +230,16 @@ bool mscpd_mscp_target_host_online(
     const struct mscpd_mscp_target *target,
     struct mscpd_mscp_host_handle host
 );
-/* Copy one unit's configuration, addressed by its wire unit number
- * (MSCPD_MSCP_SLUN | unit); false if there is no such unit. */
+/* Convert a configured disk number to the address used by this controller.
+ * The disk command path still checks whether the requested unit exists. */
+uint16_t mscpd_mscp_target_wire_unit(const struct mscpd_mscp_target *target,
+    uint16_t unit_number);
+/* Copy one unit's configuration, addressed by its wire unit number. */
+/* Zero blocks marks the drive empty. Refuse while any host or I/O owns it. */
+bool mscpd_mscp_target_set_removable_media(struct mscpd_mscp_target *target,
+    uint16_t wire_unit, uint64_t blocks);
+bool mscpd_mscp_target_unit_offline(const struct mscpd_mscp_target *target,
+    uint16_t wire_unit);
 bool mscpd_mscp_target_unit_config(
     const struct mscpd_mscp_target *target,
     uint16_t wire_unit,
