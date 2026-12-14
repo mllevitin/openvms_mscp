@@ -97,6 +97,32 @@ enum mscpd_wire_status mscpd_cm_finish_lock(struct mscpd_cm_lock_sequence *locks
 enum mscpd_wire_status mscpd_cm_unlock(const struct mscpd_cm_lock_sequence *locks,
     uint32_t member_csid, const struct mscpd_cm_stream *stream, struct mscpd_mut_span output);
 
+/* Keep the selected view immutable from LOCK through both DESC rounds.
+ * A zero target means the round is waiting for replies or has finished.
+ * A declined DESC or failed transmission requires cancellation of the LOCKs. */
+enum mscpd_cm_description_phase {
+    MSCPD_CM_DESC_IDLE, MSCPD_CM_DESC_MEMBERS, MSCPD_CM_DESC_JOINER,
+    MSCPD_CM_DESC_VECTOR, MSCPD_CM_DESC_COMPLETE, MSCPD_CM_DESC_REJECTED
+};
+
+struct mscpd_cm_descriptions {
+    enum mscpd_cm_description_phase phase;
+    uint32_t transaction, joiner, target;
+    size_t slot, pending;
+    uint32_t response[MSCPD_CLUSTER_SLOTS];
+};
+
+enum mscpd_wire_status mscpd_cm_begin_descriptions(struct mscpd_cm_descriptions *state,
+    const struct mscpd_cm_lock_sequence *locks, const struct mscpd_join *selected, uint32_t joiner);
+/* Use the target's stream. Supply a fresh response ID for DESC and zero
+ * for VEC. Reserve space to send or queue the result before advancing. */
+enum mscpd_wire_status mscpd_cm_describe(struct mscpd_cm_descriptions *state,
+    const struct mscpd_join *selected, const struct mscpd_cm_stream *stream,
+    uint32_t response_id, struct mscpd_mut_span output);
+enum mscpd_wire_status mscpd_cm_description_reply(struct mscpd_cm_descriptions *state,
+    const struct mscpd_join *selected, uint32_t sender_csid, struct mscpd_span reply,
+    enum mscpd_cm_reply_result *result);
+
 enum mscpd_wire_status mscpd_cm_reserve_transition(const struct mscpd_cm_stream *stream,
     struct mscpd_span request, const struct mscpd_cm_transition *current, uint32_t highest_seen,
     uint64_t now_ms, uint64_t *reserved_until_ms, struct mscpd_mut_span reply);

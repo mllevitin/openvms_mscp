@@ -1104,12 +1104,101 @@ static int test_coordinator_lock_order(void)
     return 0;
 }
 
+static int test_coordinator_descriptions(void)
+{
+    const uint32_t self = 0x10002U, other = 0x20004U, joining = 0x30007U;
+    struct mscpd_join selected = {0}, candidate = {.transaction = 21U, .phase = MSCPD_JOIN_COLLECTING};
+    selected.local = (struct mscpd_cluster_identity){{0x12U}, 7U};
+    selected.members[2] = (struct mscpd_cluster_member){.csid = self, .identity = selected.local, .node_id = 9U};
+    selected.members[4] = (struct mscpd_cluster_member){.csid = other, .identity = {{0x15U}, 11U}, .node_id = 12U};
+    selected.members[7] = (struct mscpd_cluster_member){
+        .csid = joining, .identity = {{0x80U}, UINT64_C(0x1122334455667788)}, .node_id = 513U
+    };
+    memset(selected.vector_received, 0xff, sizeof(selected.vector_received));
+    selected.vector_received[0] = 0xebU; /* Only slots 2 and 4 have already been committed. */
+    selected.previous_sequence[7] = 2U;
+    selected.previous_sequence[255] = 0x1234U;
+    struct mscpd_cm_lock_sequence locks = {0};
+    struct mscpd_cm_descriptions state = {0};
+    CHECK(mscpd_cm_begin_locks(&locks, &selected, 21U, 99U) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cm_begin_descriptions(&state, &locks, &selected, joining) == MSCPD_WIRE_INVALID);
+    locks.granted = locks.count;
+    CHECK(mscpd_cm_begin_descriptions(&state, &locks, &selected, self) == MSCPD_WIRE_INVALID);
+    selected.vector_received[0] &= 0x7fU;
+    CHECK(mscpd_cm_begin_descriptions(&state, &locks, &selected, joining) == MSCPD_WIRE_INVALID);
+    selected.vector_received[0] |= 0x80U;
+    CHECK(mscpd_cm_begin_descriptions(&state, &locks, &selected, joining) == MSCPD_WIRE_OK);
+
+    struct mscpd_cm_stream stream = {.sent = UINT16_MAX, .received = 17U};
+    uint8_t bytes[132], answer[132];
+    struct mscpd_mut_span out = {bytes, sizeof(bytes)}, reply_out = {answer, sizeof(answer)};
+    struct mscpd_span sent = {bytes, sizeof(bytes)}, reply = {answer, sizeof(answer)};
+    struct mscpd_cluster_header request[5];
+    const size_t subjects[5] = {2U, 4U, 7U, 7U, 7U};
+    const uint32_t targets[5] = {joining, joining, joining, other, joining};
+    enum mscpd_cm_reply_result result;
+    struct mscpd_join_addition incumbent = {.coordinator = self, .staged = candidate};
+    CHECK(mscpd_cm_describe(&state, &selected, &stream, 0U, out) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_cm_describe(&state, &selected, &stream, 1U,
+        (struct mscpd_mut_span){bytes, 131U}) == MSCPD_WIRE_NO_SPACE);
+    for (size_t i = 0U; i < 5U; ++i) {
+        CHECK(state.target == targets[i]);
+        if (i == 1U) CHECK(mscpd_cm_describe(&state, &selected, &stream, 1U, out) == MSCPD_WIRE_INVALID);
+        CHECK(mscpd_cm_describe(&state, &selected, &stream, (uint32_t)i + 1U, out) == MSCPD_WIRE_OK);
+        CHECK(mscpd_cluster_decode_header(sent, &request[i]) == MSCPD_WIRE_OK);
+        CHECK(request[i].sequence == 1U && request[i].acknowledged == 17U && request[i].function == 5U);
+        const struct mscpd_cluster_identity *endpoint = &selected.members[subjects[i]].identity;
+        if (targets[i] == joining) {
+            CHECK(mscpd_join_description(&candidate, sent, endpoint) == MSCPD_WIRE_OK);
+        } else {
+            CHECK(mscpd_addition_description(&incumbent, self, endpoint, sent) == MSCPD_WIRE_OK);
+        }
+        if (i != 2U && i != 4U) continue;
+        CHECK(!state.target && state.pending == (i == 2U ? 3U : 2U));
+        CHECK(mscpd_cm_describe(&state, &selected, &stream, 6U, out) == MSCPD_WIRE_INVALID);
+        struct mscpd_cm_descriptions failed = state;
+        CHECK(mscpd_cm_join_response(&candidate, &stream, &request[i], false, reply_out) == MSCPD_WIRE_OK);
+        CHECK(mscpd_cm_description_reply(&failed, &selected, targets[i], reply, &result) == MSCPD_WIRE_OK);
+        CHECK(result == MSCPD_CM_REPLY_DECLINED && failed.phase == MSCPD_CM_DESC_REJECTED && !failed.target);
+        for (size_t j = i + 1U; j > (i == 2U ? 0U : 3U);) {
+            --j;
+            CHECK(mscpd_cm_join_response(&candidate, &stream, &request[j], true, reply_out) == MSCPD_WIRE_OK);
+            CHECK(mscpd_cm_description_reply(&state, &selected, self, reply, &result) == MSCPD_WIRE_OK);
+            CHECK(result == MSCPD_CM_REPLY_STALE);
+            CHECK(mscpd_cm_description_reply(&state, &selected, targets[j], reply, &result) == MSCPD_WIRE_OK);
+            CHECK(result == MSCPD_CM_REPLY_GRANTED);
+            CHECK(mscpd_cm_description_reply(&state, &selected, targets[j], reply, &result) == MSCPD_WIRE_OK);
+            CHECK(result == MSCPD_CM_REPLY_STALE);
+        }
+    }
+    CHECK(candidate.members[7].node_id == 513U && incumbent.staged.members[7].csid == joining);
+    CHECK(state.phase == MSCPD_CM_DESC_VECTOR && state.target == joining && state.slot == 255U);
+    CHECK(mscpd_cm_describe(&state, &selected, &stream, 8U, out) == MSCPD_WIRE_INVALID);
+    size_t count = 0U;
+    for (size_t n = MSCPD_CLUSTER_SLOTS; n > 0U; --n) {
+        size_t slot = n - 1U;
+        if (slot == 2U || slot == 4U) continue;
+        CHECK(state.slot == slot && state.target == joining);
+        CHECK(mscpd_cm_describe(&state, &selected, &stream, 0U, out) == MSCPD_WIRE_OK);
+        CHECK(mscpd_cluster_decode_header(sent, &request[0]) == MSCPD_WIRE_OK);
+        CHECK(!request[0].response_id && request[0].function == 6U);
+        CHECK(mscpd_join_description(&candidate, sent, NULL) == MSCPD_WIRE_OK);
+        ++count;
+    }
+    CHECK(count == 254U && state.phase == MSCPD_CM_DESC_COMPLETE && !state.target);
+    CHECK(mscpd_cm_slots_complete(&candidate) && candidate.previous_sequence[255] == 0x1234U);
+    CHECK(candidate.previous_sequence[7] == 2U && (candidate.vector_received[0] & 0x80U));
+    CHECK(mscpd_cm_describe(&state, &selected, &stream, 0U, out) == MSCPD_WIRE_INVALID);
+    return 0;
+}
+
 int main(void)
 {
     CHECK(test_csid_allocation() == 0);
     CHECK(test_transition_reservation() == 0);
     CHECK(test_outgoing_reservation() == 0);
     CHECK(test_coordinator_lock_order() == 0);
+    CHECK(test_coordinator_descriptions() == 0);
     CHECK(test_quorum_transition() == 0);
     CHECK(test_cwlnm_inactive_reply() == 0);
     CHECK(test_quorum_messages() == 0);

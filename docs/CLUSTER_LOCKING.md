@@ -800,6 +800,19 @@ node. Each accepted reply extends the list of peers to unlock on cancellation.
 If cancellation races an outstanding LOCK, its ACK still obliges the
 coordinator to send that member an UNLOCK.
 
+Once every selected node has granted LOCK, the coordinator describes each
+selected node to the candidate. It waits for every DESC reply before sending
+the candidate's description to all remote participants, including the
+candidate itself. Replies can arrive out of order. Both the sender's full
+CSID and the outstanding response ID must match. A refusal cancels the
+description exchange and requires the coordinator to unlock the participants.
+
+After both rounds succeed, the coordinator sends the candidate a VEC message
+for each free slot in descending order. These messages carry the last
+committed generation and require no individual reply. The candidate's
+provisional slot is still free in the committed vector, so the candidate
+receives both its new CSID in DESC and the preceding generation in VEC.
+
 The CM library implements these operations. The active coordinator still
 needs to drive them through membership proposal and commit. The active Unix
 candidate handles cancellation both before and after the first proposal.

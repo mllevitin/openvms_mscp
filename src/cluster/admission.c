@@ -343,6 +343,139 @@ enum mscpd_wire_status mscpd_cm_unlock(const struct mscpd_cm_lock_sequence *lock
     return MSCPD_WIRE_OK;
 }
 
+static void next_description(struct mscpd_cm_descriptions *state, const struct mscpd_join *selected)
+{
+    state->target = 0U;
+    while (state->phase == MSCPD_CM_DESC_MEMBERS || state->phase == MSCPD_CM_DESC_JOINER) {
+        for (; state->slot < MSCPD_CLUSTER_SLOTS; ++state->slot) {
+            const struct mscpd_cluster_member *node = &selected->members[state->slot];
+            if (!node->csid) continue;
+            if (state->phase == MSCPD_CM_DESC_MEMBERS) {
+                state->target = state->joiner;
+            } else {
+                if (!memcmp(node->identity.system_id, selected->local.system_id, sizeof(node->identity.system_id)))
+                    continue;
+                state->target = node->csid;
+            }
+            return;
+        }
+        if (state->pending) return;
+        if (state->phase == MSCPD_CM_DESC_MEMBERS) {
+            state->phase = MSCPD_CM_DESC_JOINER;
+            state->slot = 1U;
+        } else {
+            state->phase = MSCPD_CM_DESC_VECTOR;
+        }
+    }
+    /* The provisional CSID still occupies a free slot in the committed
+     * vector. Send its previous generation as well as the reserved slot 0. */
+    while (state->slot) {
+        uint32_t csid = selected->members[--state->slot].csid;
+        if (!csid || csid == state->joiner) {
+            state->target = state->joiner;
+            return;
+        }
+    }
+    state->phase = MSCPD_CM_DESC_COMPLETE;
+}
+
+enum mscpd_wire_status mscpd_cm_begin_descriptions(struct mscpd_cm_descriptions *state,
+    const struct mscpd_cm_lock_sequence *locks, const struct mscpd_join *selected, uint32_t joiner)
+{
+    size_t slot = joiner & UINT16_MAX;
+    if (!state || state->phase != MSCPD_CM_DESC_IDLE || !selected || !slot || slot >= MSCPD_CLUSTER_SLOTS
+        || selected->members[slot].csid != joiner || !locks || !locks->transaction || locks->canceling
+        || !locks->count || locks->count >= MSCPD_CLUSTER_SLOTS || locks->granted != locks->count
+        || locks->pending_response) return MSCPD_WIRE_INVALID;
+    size_t occupied = 0U;
+    for (size_t i = 0U; i < MSCPD_CLUSTER_SLOTS; ++i) {
+        uint32_t csid = selected->members[i].csid;
+        if (csid) ++occupied;
+        if ((!csid || csid == joiner) && !(selected->vector_received[i / 8U] & (1U << (i % 8U))))
+            return MSCPD_WIRE_INVALID;
+    }
+    if (occupied != locks->count + 1U) return MSCPD_WIRE_INVALID;
+    bool joining = false;
+    for (size_t i = 0U; i < locks->count; ++i) {
+        uint32_t target = locks->target[i];
+        size_t index = target & UINT16_MAX;
+        if (!index || index >= MSCPD_CLUSTER_SLOTS || selected->members[index].csid != target)
+            return MSCPD_WIRE_INVALID;
+        if (target == joiner) joining = true;
+    }
+    if (!joining) return MSCPD_WIRE_INVALID;
+    *state = (struct mscpd_cm_descriptions){
+        .phase = MSCPD_CM_DESC_MEMBERS, .transaction = locks->transaction, .joiner = joiner, .slot = 1U
+    };
+    next_description(state, selected);
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_cm_describe(struct mscpd_cm_descriptions *state,
+    const struct mscpd_join *selected, const struct mscpd_cm_stream *stream,
+    uint32_t response_id, struct mscpd_mut_span output)
+{
+    if (!state || !selected || !state->target || state->slot >= MSCPD_CLUSTER_SLOTS)
+        return MSCPD_WIRE_INVALID;
+    bool vector = state->phase == MSCPD_CM_DESC_VECTOR;
+    if (vector != (response_id == 0U)) return MSCPD_WIRE_INVALID;
+    if (!vector) {
+        for (size_t i = 1U; i < state->slot; ++i)
+            if (state->response[i] == response_id) return MSCPD_WIRE_INVALID;
+    }
+    enum mscpd_wire_status status = begin_message(stream, 1U, vector ? 6U : 5U, response_id, output);
+    if (status != MSCPD_WIRE_OK) return status;
+    const struct mscpd_cm_transition transition = {state->transaction, 0x20U, 2U};
+    put_transition(output, &transition);
+    if (vector) {
+        (void)mscpd_wire_write_le16(output, 20U, (uint16_t)state->slot);
+        (void)mscpd_wire_write_le16(output, 22U, selected->previous_sequence[state->slot]);
+    } else {
+        size_t index = state->phase == MSCPD_CM_DESC_MEMBERS ? state->slot : state->joiner & UINT16_MAX;
+        const struct mscpd_cluster_member *node = &selected->members[index];
+        memcpy(output.data + 20U, node->identity.system_id, sizeof(node->identity.system_id));
+        (void)mscpd_wire_write_le64(output, 28U, node->identity.incarnation);
+        (void)mscpd_wire_write_le32(output, 36U, node->csid);
+        (void)mscpd_wire_write_le16(output, 40U, node->node_id);
+        state->response[state->slot++] = response_id;
+        ++state->pending;
+    }
+    next_description(state, selected);
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_cm_description_reply(struct mscpd_cm_descriptions *state,
+    const struct mscpd_join *selected, uint32_t sender_csid, struct mscpd_span reply,
+    enum mscpd_cm_reply_result *result)
+{
+    struct mscpd_cluster_header header;
+    if (!state || !selected || !sender_csid || !result || reply.size != MSCPD_CLUSTER_P27_MESSAGE_SIZE)
+        return MSCPD_WIRE_INVALID;
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(reply, &header);
+    if (status != MSCPD_WIRE_OK) return status;
+    if (!header.response || header.facility != 1U || header.function != 5U || !header.response_id)
+        return MSCPD_WIRE_INVALID;
+    *result = MSCPD_CM_REPLY_STALE;
+    if (state->phase != MSCPD_CM_DESC_MEMBERS && state->phase != MSCPD_CM_DESC_JOINER) return MSCPD_WIRE_OK;
+    for (size_t i = 1U; i < MSCPD_CLUSTER_SLOTS; ++i) {
+        if (state->response[i] != header.response_id) continue;
+        uint32_t expected = state->phase == MSCPD_CM_DESC_MEMBERS ? state->joiner : selected->members[i].csid;
+        if (sender_csid != expected) return MSCPD_WIRE_OK;
+        state->response[i] = 0U;
+        --state->pending;
+        if (!(reply.data[18] & 1U)) {
+            state->phase = MSCPD_CM_DESC_REJECTED;
+            state->target = 0U;
+            *result = MSCPD_CM_REPLY_DECLINED;
+        } else {
+            *result = MSCPD_CM_REPLY_GRANTED;
+            if (!state->target && !state->pending) next_description(state, selected);
+        }
+        break;
+    }
+    return MSCPD_WIRE_OK;
+}
+
 enum mscpd_wire_status mscpd_cm_reserve_transition(const struct mscpd_cm_stream *stream,
     struct mscpd_span request, const struct mscpd_cm_transition *current, uint32_t highest_seen,
     uint64_t now_ms, uint64_t *reserved_until_ms, struct mscpd_mut_span reply)
