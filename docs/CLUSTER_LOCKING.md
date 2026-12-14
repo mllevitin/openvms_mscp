@@ -752,7 +752,7 @@ incarnation and a new CSID. Linux retained its lock at Alpha in one run.
 NetBSD retained its lock at VAX in the other. The waiting OpenVMS request
 stayed queued through removal and readmission. It obtained EX once after
 release and verified all 16 value bytes. These runs used directory rebuilds.
-Partial directory cleanup has unit test coverage.
+Partial directory cleanup also ran with live OpenVMS waiters at both Unix masters.
 
 The selection of the surviving group matters. In a separate run, all three
 remaining nodes reported identical connectivity. The two OpenVMS nodes
@@ -769,6 +769,13 @@ the established path. A first connection and a peer returning after its CM
 connection closed have separate lifecycles. A single PPD offer cannot update
 the identity bound to an open connection.
 
+SCS preserves the peer's SYSAP reason through the disconnect callback.
+An explicit cluster removal (`DISC_REQ` with status `0x800A`) triggers the
+same restart. A cluster reason marked fatal also applies to a rejected
+connection attempt. A nonfatal rejection with the removal code does not
+prove that an established member was removed. An ordinary network timeout
+only starts connection recovery.
+
 The member logs the cause, stops servicing requests, closes its transports
 and backends, and executes the daemon again with its original arguments.
 The PID stays available to the service manager. The new image generates its
@@ -783,6 +790,13 @@ waiter received the lock with an invalid value block, published a replacement
 and verified all 16 bytes. The restarted Unix executable kept its PID, joined
 under a different incarnation and obtained a fresh exclusive lock with the
 published bytes. Fault injection is confined to the test build.
+
+In separate four-member tests, VAX sent an explicit removal to each of
+Linux and NetBSD after the voting Unix member left. The other Unix member
+held EX and had no direct quorum disk path. The waiting OpenVMS process
+received `SS$_VALNOTVALID` and checked its replacement value. In each case
+the removed participant rejoined with a new incarnation and CSID, queued
+for a new EX and verified all 16 value bytes after the holder released it.
 
 ### Membership generation during admission
 
@@ -990,8 +1004,9 @@ During a longer outage, expiration of the reconnect interval stops retries
 for the old connection. The member records `long_break` and waits for a
 coordinator decision. A timeout alone cannot release a lock, acknowledge
 a DEQUEUE or remove a member. The member logs `removal_complete` after
-the last recovery step. If OpenVMS excludes the Unix node itself, this
-path cannot restore that node to membership.
+the last recovery step. If OpenVMS explicitly removes the Unix node itself,
+the [restart path](#fatal-local-membership-errors) discards the old process
+image before the node requests a fresh admission.
 
 ### Adding a member while Unix holds a lock
 

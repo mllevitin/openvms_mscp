@@ -10,6 +10,17 @@
 #define CLUSTER_P27 27U
 #define CLUSTER_P30 30U
 
+#define CLUSTER_REASON_PRESENT UINT16_C(0x8000)
+#define CLUSTER_REASON_FATAL UINT16_C(0x0100)
+#define CLUSTER_REASON_REMOVED UINT8_C(0x0a)
+
+bool mscpd_cluster_restart_required(uint16_t reason, bool disconnected)
+{
+    if (!(reason & CLUSTER_REASON_PRESENT)) return false;
+    return (reason & CLUSTER_REASON_FATAL) != 0U
+        || (disconnected && (uint8_t)reason == CLUSTER_REASON_REMOVED);
+}
+
 bool mscpd_cluster_incarnation_conflict(const struct mscpd_cluster_initial *link,
     uint64_t established_incarnation)
 {

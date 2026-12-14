@@ -6776,6 +6776,15 @@ static bool handle_cluster_connect(struct active_peer *peer, const struct mscpd_
     bool incoming = action->service == MSCPD_SCS_SERVICE_CLUSTER;
     bool active = same_scs_handle(action->handle, peer->outbound_connection);
     bool dialing = !incoming && same_scs_handle(action->handle, peer->dialing);
+    if (action->type == MSCPD_SCS_ACTION_DISCONNECTED && (active || dialing)
+        && peer->runtime->options.cluster_probe == CLUSTER_JOIN && !peer->runtime->shutting_down
+        && mscpd_cluster_restart_required(action->disconnect_reason, action->status == MSCPD_SCS_SESSION_OK)) {
+        (void)fprintf(stderr, "layer=cluster action=fatal_restart reason=cluster_disconnect status=%04x peer=%zu\n",
+            (unsigned int)action->disconnect_reason, peer->index);
+        peer->runtime->fatal_cm_restart = true;
+        peer->runtime->failed = true;
+        return false;
+    }
     if (action->type == MSCPD_SCS_ACTION_DISCONNECTED && !active) {
         if (dialing) {
             peer->cluster_link.outbound_pending = false;

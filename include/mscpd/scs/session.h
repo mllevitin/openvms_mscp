@@ -113,6 +113,8 @@ struct mscpd_scs_action {
     struct mscpd_scs_handle handle;
     uint32_t local_connection;
     uint32_t remote_connection;
+    /* SYSAP reason from a peer DISC_REQ or REJ_REQ. Zero for a local close or transport failure. */
+    uint16_t disconnect_reason;
     struct mscpd_span bytes;
 };
 

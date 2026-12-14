@@ -28,6 +28,7 @@ struct connection {
     uint8_t remote_connect_data[16];
     /* DISCONNECTED was emitted when the host asked to close. */
     bool disconnect_emitted;
+    uint16_t disconnect_reason;
 };
 
 struct mscpd_scs_session {
@@ -308,6 +309,8 @@ static void emit(
         action.handle.generation = connection->generation;
         action.local_connection = connection->local_connection;
         action.remote_connection = connection->remote_connection;
+        if (type == MSCPD_SCS_ACTION_DISCONNECTED)
+            action.disconnect_reason = connection->disconnect_reason;
     }
     function(context, &action);
 }
@@ -942,6 +945,7 @@ static enum mscpd_scs_session_status receive_control(
         connection->credit_confirmation_pending -= control.common.credit;
         return MSCPD_SCS_SESSION_OK;
     case MSCPD_SCS_REJ_REQ:
+        connection->disconnect_reason = control.status;
         send_control(connection, slot, MSCPD_SCS_REJ_RSP, 0U, 0U, 0U,
             connection->remote_connection, connection->local_connection,
             action, context);
@@ -949,6 +953,7 @@ static enum mscpd_scs_session_status receive_control(
             action, context);
         return MSCPD_SCS_SESSION_OK;
     case MSCPD_SCS_DISC_REQ:
+        connection->disconnect_reason = control.status;
         /* SCA 6.3: a connection closes only after both sides have sent
          * DISCONNECT_REQ. This side always agrees at once. */
         send_control(connection, slot, MSCPD_SCS_DISC_RSP, 0U, 0U, 0U,
@@ -1073,6 +1078,7 @@ static enum mscpd_scs_session_status receive_outbound_handshake(
         if (mscpd_scs_decode_control(input, &control, &error) != MSCPD_WIRE_OK) {
             return protocol_failure(session, action, context);
         }
+        c->disconnect_reason = control.status;
         send_control(c, slot, MSCPD_SCS_REJ_RSP, 0U, 0U, 0U,
             message->source_connection, c->local_connection, action, context);
         invalidate_connection(c, slot, MSCPD_SCS_SESSION_BAD_STATE, action, context);

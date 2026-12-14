@@ -31,6 +31,7 @@ struct action_log {
     unsigned int counts[MSCPD_SCS_ACTION_CLOSE_CHANNEL + 1U];
     struct mscpd_scs_handle last_handle;
     enum mscpd_scs_service last_service;
+    uint16_t disconnect_reason;
     uint8_t sent[ACTION_MAX][MSCPD_SCS_WIRE_HARD_MAX];
     size_t sent_size[ACTION_MAX];
     size_t sent_count;
@@ -64,6 +65,7 @@ static void record_scs(void *context, const struct mscpd_scs_action *action)
     }
     log->last_handle = action->handle;
     log->last_service = action->service;
+    if (action->type == MSCPD_SCS_ACTION_DISCONNECTED) log->disconnect_reason = action->disconnect_reason;
     if (action->type == MSCPD_SCS_ACTION_SEND
         && log->sent_count < ACTION_MAX
         && action->bytes.size <= sizeof(log->sent[0])) {
@@ -393,12 +395,13 @@ static void test_scs_peer_disconnect(void)
         == MSCPD_SCS_SESSION_OK);
 
     sent_before = log.sent_count;
-    size = encode_control(bytes, MSCPD_SCS_DISC_REQ, 0U, 0U, 0U,
+    size = encode_control(bytes, MSCPD_SCS_DISC_REQ, 0U, 0U, 0x800aU,
         info.local_connection, info.remote_connection);
     CHECK(mscpd_scs_session_receive(session, 7U,
         (struct mscpd_span){bytes, size}, 102U, record_scs, &log)
         == MSCPD_SCS_SESSION_OK);
     CHECK(log.sent_count == sent_before + 2U);
+    CHECK(log.disconnect_reason == 0x800aU);
     CHECK(mscpd_scs_decode_control(
         (struct mscpd_span){log.sent[sent_before], log.sent_size[sent_before]},
         &control, &error) == MSCPD_WIRE_OK);
@@ -1850,6 +1853,7 @@ static void test_cluster_listener(void)
                 10U * attempt + 3U, record_scs, &from_client) == MSCPD_SCS_SESSION_OK);
         }
         CHECK(from_client.sent_count == 2U);
+        if (!attempt) CHECK(from_client.disconnect_reason == negotiation.refusal);
         CHECK(mscpd_scs_session_receive(server, 7,
             (struct mscpd_span){from_client.sent[1], from_client.sent_size[1]},
             10U * attempt + 4U, record_scs, &from_server) == MSCPD_SCS_SESSION_OK);

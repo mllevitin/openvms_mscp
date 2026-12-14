@@ -17,6 +17,10 @@ struct mscpd_cluster_initial {
     bool connected;
 };
 
+/* Only a disconnect can signal removal. A fatal cluster status also
+ * applies to a rejected connection attempt. */
+bool mscpd_cluster_restart_required(uint16_t reason, bool disconnected);
+
 /* Both identities come from locally established paths to the same SCS
  * system. A closed connection retains no claim on the next incarnation. */
 bool mscpd_cluster_incarnation_conflict(const struct mscpd_cluster_initial *link,

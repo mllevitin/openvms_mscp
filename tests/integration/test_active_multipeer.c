@@ -4205,6 +4205,16 @@ static void test_candidate_disconnect_keeps_member(void)
     peer->cluster_link.connected = true;
     process_scs_action(peer, &close);
     CHECK(!runtime->failed && peer->reconnect_deadline_ms == 3000U && peer->cm_stream.received == 9U);
+    CHECK(!mscpd_cluster_restart_required(0x000aU, true));
+    CHECK(!mscpd_cluster_restart_required(0x800aU, false));
+    CHECK(!mscpd_cluster_restart_required(0x8004U, true));
+    CHECK(!mscpd_cluster_restart_required(0x0106U, false));
+    CHECK(mscpd_cluster_restart_required(0x8106U, false));
+    CHECK(mscpd_cluster_restart_required(0x8104U, true));
+    peer->cluster_link.connected = true;
+    close.disconnect_reason = 0x800aU;
+    process_scs_action(peer, &close);
+    CHECK(runtime->failed && runtime->fatal_cm_restart);
     free(runtime);
 }
 
