@@ -235,8 +235,13 @@ $ SET HOST/HSC HSC001
 HSC> SHOW DISKS
 ```
 
-VMS needs the console driver loaded once per boot, from `MCR SYSMAN`:
-`IO CONNECT FYA0/NOADAPTER/DRIVER=SYS$FYDRIVER`.
+Check `SHOW DEVICE FYA0` first. If the driver is absent, load it once per
+boot using the command for your OpenVMS node.
+
+| Tested system | DCL command |
+| --- | --- |
+| OpenVMS Alpha 8.3 | `MCR SYSMAN IO CONNECT FYA0/NOADAPTER/DRIVER=SYS$FYDRIVER` |
+| OpenVMS VAX 7.3 | `MCR SYSGEN CONNECT FYA0/NOADAPTER/DRIVER=FYDRIVER` |
 
 The console accepts `SHOW SYSTEM`, `SHOW DISKS`, `SHOW Dn`,
 `SHOW CONNECTIONS`, `SHOW LINES`, `SHOW MEMORY`, `SHOW POOL`,
@@ -252,11 +257,15 @@ Not yet done:
 
 - Each host gets one console session; a second `SET HOST/HSC` from the
   same host is disconnected. A console fault ends that session only.
-- Only OpenVMS Alpha 8.4-2L2 has been tested. VAX and x86 hosts are
-  untested, as are two hosts using the console at once.
-- On Ctrl/\ the HSC manual shows `%HSCPAD-F-NOLOCEXE` and
-  `-SYSTEM-F-ABORT` before `%HSCPAD-S-END`; this console shows only
-  `%HSCPAD-S-END`.
+- Console access has been tested on OpenVMS Alpha 8.4-2L2 and on emulated
+  OpenVMS Alpha 8.3 and VAX 7.3. The latter two ran `SHOW DISKS` and
+  `SHOW CONNECTIONS`. OpenVMS x86-64 and simultaneous host sessions remain
+  untested.
+- Exit messages vary. On Alpha 8.4-2L2, Ctrl/\ produced `%HSCPAD-S-END`.
+  When the emulator console sent Ctrl/\ followed by a carriage return,
+  Alpha 8.3 reported `DUPWRTERR` and VAX 7.3 reported `DUPRDERR`. Both
+  reported `DEVINACT`, then `%HSCPAD-S-END` and returned to DCL. The
+  cause of the extra diagnostics is still open.
 - Other KMON and SETSHO commands (`SHOW TAPES`, `SHOW HOSTS`, `SET`,
   `RUN`, `DIRECT`) answer `KMON-F Invalid or Ambiguous Command`. Tape
   units do not appear in `SHOW DISKS`.

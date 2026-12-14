@@ -52,5 +52,9 @@ for document in README.md LICENSE NOTICE docs/ARCHITECTURE.md docs/CONFIGURATION
     install -m 0644 "$document" "$destination$prefix/share/doc/mscpd/$(basename "$document")"
 done
 
+for screen in docs/screenshots/show-cluster.svg docs/screenshots/show-device.svg docs/screenshots/hsc-console.svg; do
+    install -D -m 0644 "$screen" "$destination$prefix/share/doc/mscpd/$screen"
+done
+
 printf 'staged=%s\n' "$destination"
 printf 'prefix=%s\n' "$prefix"

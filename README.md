@@ -3,58 +3,244 @@
 
 # mscpd
 
-`mscpd` is a standalone HSC-compatible storage controller for BSD and Linux.
-NetBSD/amd64 and Linux hosts can serve disks to OpenVMS Cluster nodes over
-Ethernet. Linux hosts can also serve tape drives. The protocol stack includes
-NISCA, PPD path establishment, SCS connections and block transfers, MSCP for
-disks, and TMSCP for tapes. The controller operates outside cluster membership.
+### Bringing BSD and Linux into the OpenVMS Cluster
 
-## Platforms and storage
+*Remember when you could sit down at any terminal in the machine room,
+type `SHOW CLUSTER`, and see the whole family?*
 
-| Role | Support |
+**Now add a Unix machine to that picture.**
+
+![SHOW CLUSTER with two OpenVMS nodes, NetBSD and Linux, all reporting MEMBER](docs/screenshots/show-cluster.svg)
+
+*Four members, as seen from an OpenVMS node. The terminal views in this
+README reproduce captured sessions with identifying details removed or
+replaced.*
+
+`mscpd` is an open-source implementation of DEC's cluster communication,
+distributed locking and storage protocols for BSD and Linux.
+
+A Unix system can **join an existing OpenVMS Cluster as a native member**,
+master lock resources for OpenVMS processes, contribute votes, watch a
+quorum disk and take part in cluster recovery. It can also **serve disks
+and tapes as an HSC-compatible controller**.
+
+All over ordinary Ethernet. No CI adapters, proprietary storage controllers
+or additional software on your OpenVMS nodes.
+
+[Cluster membership](#native-openvms-cluster-membership) ·
+[Storage](#hsc-compatible-storage-controller) ·
+[HSC console](#remember-set-hosthsc) ·
+[Build](#building-and-testing) · [Configuration](docs/CONFIGURATION.md)
+
+## What can you do with it?
+
+- Mount the same Files-11 volume on several OpenVMS nodes and let them
+  read and write it concurrently.
+- Give an OpenVMS node access to a disk image, a modern block device,
+  a Fibre Channel LUN or a physical CD-ROM drive.
+- Put a SCSI or Fibre Channel LTO drive on a Linux host and make it
+  available to OpenVMS through TMSCP.
+- Type `SET HOST/HSC` at a DCL prompt and inspect the controller.
+- Have an OpenVMS process call `SYS$ENQ` on a resource mastered by NetBSD
+  or Linux.
+- Lose the resource master and watch the surviving members rebuild lock
+  state and resume processing.
+
+The executable has two independent roles. The packaged YAML service runs
+the storage controller, which stays outside cluster membership. The
+experimental [member profile](docs/CONFIGURATION.md#native-cluster-member-options)
+runs as a separate process with its own cluster identity.
+
+## Native OpenVMS Cluster membership
+
+### Connection Manager
+
+A Unix member can join a running cluster, coordinate the admission of
+another node and participate in cluster state transitions. It tracks
+membership and node incarnations, contributes votes and takes part in
+reconfiguration when a member leaves. Exclusion can restart the member
+process without rebooting the Unix host.
+
+### Distributed Lock Manager
+
+One of the defining features of a VMScluster is its Distributed Lock
+Manager. Consider a single request for an exclusive lock. An OpenVMS
+process can hold the lock, a Linux member can master the resource, and a
+NetBSD member can keep the directory entry that tells the other nodes
+where to find the master.
+
+`mscpd` supports the following DLM operations and data structures.
+
+- All six VMS lock modes — `NL`, `CR`, `CW`, `PR`, `PW` and `EX`.
+- Lock acquisition, conversion and release, with granted, conversion
+  and waiting queues.
+- Distributed resource directories, resource mastering and remastering.
+- Lock compatibility, distributed deadlock searches and lock value blocks.
+- Recovery after losing a resource master, lock owner or waiter.
+
+The built-in Unix lock operations exercise one named root resource per
+process. A general-purpose Unix application API is planned. OpenVMS
+applications continue to use their existing system services.
+
+### Quorum disk support
+
+A Unix member with a direct storage path can act as a quorum disk watcher.
+It validates the disk, accesses the OpenVMS-managed `QUORUM.DAT` file and
+coordinates with the other watchers. The cluster accounts for node votes
+and disk votes independently.
+
+### A little experiment
+
+An OpenVMS process is waiting for an exclusive lock. A Linux member
+masters the resource, holds the lock and is the only active quorum disk
+watcher.
+
+Disconnect its disk. Leave Ethernet up.
+
+The cluster now has two votes and needs three. Ask the Linux member to
+release the lock. The OpenVMS process keeps waiting.
+
+Reconnect the disk.
+
+Quorum returns. The waiting process acquires the lock exactly once and
+reads all 16 bytes of the lock value block written by Linux.
+
+We repeated the experiment with NetBSD.
+
+**It worked on both.**
+
+[Read the lock and quorum recovery results](docs/CLUSTER_LOCKING.md#unix-as-a-quorum-disk-watcher)
+
+## HSC-compatible storage controller
+
+For many installations the most useful feature is considerably simpler.
+
+**Give an old VMS node access to modern storage.**
+
+![SHOW DEVICE on OpenVMS with three online disks and a generic SCSI tape drive](docs/screenshots/show-device.svg)
+
+*One controller, four devices. DUA1 was a disk image, DUA7 a Fibre
+Channel LUN, DUA9 a physical CD-ROM and MKB0 a physical LTO drive.*
+
+### Disk storage — MSCP
+
+Mix up to eight devices in one controller configuration. OpenVMS uses
+its standard drivers and retains responsibility for Files-11, XQP, RMS
+and coordination between nodes.
+
+| Storage backend | Linux | NetBSD/amd64 |
+| --- | :---: | :---: |
+| Disk images | Yes | Yes |
+| Block devices, including Fibre Channel LUNs | Yes | — |
+| Physical CD-ROM drives, read-only | Yes | — |
+| SCSI and Fibre Channel tape drives | Yes | — |
+
+Each disk has one ordered command queue shared by its clients and an
+independent worker. Up to 16 ready writes to the same disk can share a
+single storage synchronization. Each command completes individually
+after synchronization succeeds.
+
+MSCP READ and WRITE support the compare modifier. The controller retries
+a mismatch once and can send Compare Error log datagrams to clients
+that request them. [Disk command handling](docs/ARCHITECTURE.md)
+
+### Tape storage — TMSCP
+
+An OpenVMS node can read and write records, write file marks, position
+the tape and rewind a physical drive attached to Linux. Each drive has
+one owner at a time. Tests covered ownership transfer between nodes and
+recovery after interrupted operations.
+
+### Remember SET HOST/HSC?
+
+So do we.
+
+![An OpenVMS SET HOST/HSC session listing two available disk units with SHOW DISKS](docs/screenshots/hsc-console.svg)
+
+Enable `controller.console` to connect from DCL through `MSCP$DUP`.
+The read-only console supports `SHOW SYSTEM`, `SHOW DISKS`,
+`SHOW CONNECTIONS`, `SHOW LINES` and other familiar commands.
+
+No browser required.
+
+[Console setup, supported commands and limitations](docs/OPERATIONS.md#hsc-console)
+
+## The protocol stack
+
+```text
+    Native cluster member                 HSC controller
+  +----------------------------+  +---------------------------+
+  | Connection Manager         |  | MSCP     Disks            |
+  | Voting and quorum          |  | TMSCP    Tapes            |
+  | DLM and resource directory |  | MSCP$DUP HSC console      |
+  +----------------------------+--+---------------------------+
+  |            System Communications Services (SCS)           |
+  |      Connections, credits, messages and block transfers   |
+  +-----------------------------------------------------------+
+  |             Port-to-Port Driver Protocol (PPD)            |
+  +-----------------------------------------------------------+
+  |                  NISCA over Ethernet                      |
+  +----------------------------+------------------------------+
+  |      NetBSD / BPF          |     Linux / AF_PACKET        |
+  +----------------------------+------------------------------+
+```
+
+The implementation runs in userspace and is written in portable C11.
+Explicit wire encoding keeps the protocol independent of host byte order.
+
+## Tested systems
+
+| Platform | What we tested |
 | --- | --- |
-| Linux server | x86-64 is the primary build, runtime, and performance target. Backends include file images, Linux block devices (including Fibre Channel LUNs), read-only CD-ROM drives, and SCSI or Fibre Channel tape drives. |
-| NetBSD server | NetBSD/amd64 serves file-image disks over Ethernet using BPF. See the [NetBSD setup guide](docs/OPERATIONS.md#netbsd-file-image-disks). |
-| OpenVMS clients | Physical VAX/VMS 7.3 and OpenVMS Alpha 8.4 nodes mounted the same Files-11 volume and verified each other's writes. Tests also covered tape I/O and connection recovery. Itanium testing is pending. |
+| OpenVMS VAX 7.3 | Physical DEC 4000/90 VAX workstation for storage and an emulated VAX for cluster recovery, RMS and console tests. |
+| OpenVMS Alpha 8.3 | Emulated cluster membership, DLM recovery, RMS and console tests. |
+| OpenVMS Alpha 8.4 | Physical AlphaServer DS10 for shared storage and tape. Console access was also tested on 8.4-2L2. |
+| Linux x86-64 | Primary build, runtime and performance target. Storage, cluster membership, DLM and quorum disk watching. |
+| NetBSD/amd64 | File-image disks, cluster membership, DLM and quorum disk watching. |
+| Linux on ARM and PowerPC | Storage interoperability on a Raspberry Pi 2 and a 32-bit big-endian Power Mac G4. |
 
-The controller uses the same wire format on little-endian and big-endian hosts.
-Hardware tests covered both byte orders on Linux with a Raspberry Pi 2 and a
-32-bit Power Mac G4.
+Other OpenVMS platforms remain unverified. Itanium testing is planned.
 
-## Controller features
+### Beyond SHOW CLUSTER
 
-- Configure up to eight devices per controller in YAML. OpenVMS manages
-  Files-11 and coordinates shared access through its own lock manager.
-- Each disk has an ordered command queue shared by its clients. Each backend
-  has its own worker. Up to 16 ready ordinary writes to one disk can share
-  one storage synchronization. Each command completes individually after
-  synchronization succeeds.
-- MSCP READ and WRITE support the compare modifier. The controller retries
-  a mismatch once and can send Compare Error log datagrams to clients that
-  request them. [Disk command handling](docs/ARCHITECTURE.md)
-- Enable `controller.console` to use `SET HOST/HSC` over `MSCP$DUP`. The
-  read-only console provides commands such as `SHOW DISKS` and
-  `SHOW CONNECTIONS`. Console access was tested on OpenVMS Alpha 8.4-2L2.
-  [Supported commands and setup](docs/OPERATIONS.md#hsc-console)
+Physical OpenVMS nodes mounted the same Files-11 volume, wrote to it
+concurrently and verified each other's writes. The [RMS tests](docs/CLUSTER_LOCKING.md)
+exercised contention for the same indexed record on two emulated OpenVMS nodes.
 
-## Native OpenVMS Cluster participation
+The four-member virtual cluster passed **14 recovery scenarios in 16
+attempts**. They covered quorum loss, reconnection, exclusion, rejoining,
+directory reconstruction and loss of a lock owner, waiter or master.
+Two guest faults remain under investigation. The [recovery report](docs/CLUSTER_LOCKING.md#four-member-recovery-tests)
+records both failures and the successful reruns.
 
-The same executable has a separate, experimental cluster member profile for
-**NetBSD/amd64 and Linux x86-64**. It joins an existing OpenVMS Cluster over
-SCS, can coordinate admission, and participates in the native distributed
-lock manager (DLM). A member can hold or master a named lock, manage waiters,
-and recover its lock state when another member leaves. It can contribute
-node votes and watch a quorum disk through a direct storage path.
+## Why?
 
-Four-node tests with VAX/VMS 7.3 and OpenVMS Alpha 8.3 covered quorum loss,
-reconnection, exclusion, rejoining and resource master failure. The built-in
-lock probes exercise one named root per process. A general Unix application
-API remains out of scope for this version.
+Because some of us still remember what a computer cluster was supposed
+to look like.
 
-The packaged YAML service runs the storage controller. To experiment with
-membership, use a separate process with its own cluster identity. Start with
-the [member options](docs/CONFIGURATION.md#native-cluster-member-options)
-and [recovery tests](docs/CLUSTER_LOCKING.md#four-member-recovery-tests).
+DEC built an environment where machines of different generations could
+share storage, coordinate access to individual records and recover from
+failures together. Decades later, much of that architecture remains
+remarkably elegant.
+
+We wanted to see whether a modern Unix machine could become a part of it.
+
+It turns out it can.
+
+### About that Power Mac...
+
+For the fun of it, our original primary storage controller was a
+**Power Mac G4 Digital Audio** running 32-bit, big-endian Linux.
+
+At one point, a Macintosh was serving disks and a physical Fibre Channel
+LTO drive to a VAX and an AlphaServer using DEC storage protocols
+over Ethernet.
+
+Somewhere along the way, this also became a rather effective test of
+byte-order portability.
+
+Created by **mlevitin & Codex** with AI assistance.
+[Hardware diagram and project retrospective](docs/HISTORY.md)
 
 ## Building and testing
 
@@ -137,13 +323,6 @@ Linux target host. See [Docker's multi-stage build documentation](https://docs.d
 - [Complete YAML and CLI configuration reference](docs/CONFIGURATION.md)
 - [Installation, operation, and troubleshooting](docs/OPERATIONS.md)
 - [Compose builds and x64 runtime](docs/COMPOSE.md)
-
-## Project history
-
-Created by **mlevitin & Codex**. The project was developed with AI assistance
-and tested on physical VAX and Alpha machines. For the fun of it, the primary
-server was a **Power Mac G4** running 32-bit big-endian Linux.
-See the [hardware diagram and retrospective](docs/HISTORY.md).
 
 ## License and contributions
 

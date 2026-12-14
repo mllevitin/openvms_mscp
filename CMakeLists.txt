@@ -252,6 +252,9 @@ install(FILES packaging/mscpd-write.conf.example
 install(FILES README.md LICENSE NOTICE docs/ARCHITECTURE.md docs/CONFIGURATION.md
   docs/HISTORY.md docs/OPERATIONS.md docs/COMPOSE.md docs/CLUSTER_LOCKING.md docs/TODO.md
   DESTINATION ${CMAKE_INSTALL_DOCDIR})
+install(FILES docs/screenshots/show-cluster.svg docs/screenshots/show-device.svg
+  docs/screenshots/hsc-console.svg
+  DESTINATION ${CMAKE_INSTALL_DOCDIR}/docs/screenshots)
 
 if(BUILD_TESTING)
   add_executable(mscpd-quorum-io-tests tests/unit/test_quorum_io.c)

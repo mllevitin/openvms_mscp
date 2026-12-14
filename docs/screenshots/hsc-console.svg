@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="300" viewBox="0 0 1024 300" role="img" aria-labelledby="title">
+  <title id="title">SET HOST/HSC and SHOW DISKS over MSCP$DUP</title>
+  <rect width="1024" height="300" rx="8" fill="#171c1e"/>
+  <g font-family="DejaVu Sans Mono, Liberation Mono, Courier New, monospace" font-size="20" xml:space="preserve" fill="#ffc756">
+    <text x="32" y="44"><tspan fill="#ffdf92">$ SET HOST/HSC HSC077</tspan></text>
+    <text x="32" y="72">%HSCPAD-I-LOCPROGEXE, Local program executing - type ^\ to exit, ^Y for prompt</text>
+    <text x="32" y="128"><tspan fill="#ffdf92">HSC&gt; SHOW DISKS</tspan></text>
+    <text x="32" y="156">Unit    Req      Port      Type     State          Cached  Access  Version</text>
+    <text x="32" y="184">      1    --        --      DUX0     Available       No     Host    MC-1, HV-0</text>
+    <text x="32" y="212">      7    --        --      DUX0     Available       No     Host    MC-1, HV-0</text>
+    <text x="32" y="240">SETSHO-I Program Exit</text>
+    <text x="32" y="268"><tspan fill="#ffdf92">HSC&gt;</tspan></text>
+  </g>
+</svg>

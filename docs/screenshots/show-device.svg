@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="440" viewBox="0 0 1024 440" role="img" aria-labelledby="title">
+  <title id="title">OpenVMS Alpha sees three MSCP units and one TMSCP drive</title>
+  <rect width="1024" height="440" rx="8" fill="#171c1e"/>
+  <g font-family="DejaVu Sans Mono, Liberation Mono, Courier New, monospace" font-size="20" xml:space="preserve" fill="#ffc756">
+    <text x="32" y="44"><tspan fill="#ffdf92">$ show device $123$dua</tspan></text>
+    <text x="32" y="100">Device                  Device           Error    Volume         Free  Trans Mnt</text>
+    <text x="32" y="128"> Name                   Status           Count     Label        Blocks Count Cnt</text>
+    <text x="32" y="156">$123$DUA1:    (HSC123)  Online               0</text>
+    <text x="32" y="184">$123$DUA7:    (HSC123)  Online               0</text>
+    <text x="32" y="212">$123$DUA9:    (HSC123)  Online               0</text>
+    <text x="32" y="240"><tspan fill="#ffdf92">$ show device $123$mkb0:/full</tspan></text>
+    <text x="32" y="296">Magtape $123$MKB0: (HSC123), device type (Generic SCSI tape), is online, record-</text>
+    <text x="32" y="324">    oriented device, file-oriented device, available to cluster, error logging</text>
+    <text x="32" y="352">    is enabled.</text>
+    <text x="32" y="408">    Error count                    0    Operations completed                 44</text>
+  </g>
+</svg>
