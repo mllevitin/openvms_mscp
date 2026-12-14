@@ -333,6 +333,7 @@ Linux target host. See [Docker's multi-stage build documentation](https://docs.d
 ## Documentation
 
 - [Architecture and request lifecycle](docs/ARCHITECTURE.md)
+- [Run the P01–P08 OpenVMS disk benchmark on two cluster members](docs/BENCHMARK.md)
 - [Performance TODO and zero-copy plan](docs/TODO.md)
 - [Native DLM, quorum disk watching and OpenVMS RMS tests](docs/CLUSTER_LOCKING.md)
 - [Complete YAML and CLI configuration reference](docs/CONFIGURATION.md)

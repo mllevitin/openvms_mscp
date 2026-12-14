@@ -10,24 +10,8 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+from analyze_performance import SCENARIOS, scenarios_for
 
-SCENARIOS = {
-    "P01": (("VAX", "READ"),),
-    "P02": (("VAX", "WRITE"),),
-    "P03": (("ALPHA", "READ"),),
-    "P04": (("ALPHA", "WRITE"),),
-    "P05": (("VAX", "READ"), ("ALPHA", "READ")),
-    "P06": (("VAX", "WRITE"), ("ALPHA", "WRITE")),
-    "P07": (("VAX", "WRITE"), ("ALPHA", "READ")),
-    "P08": (("VAX", "READ"), ("ALPHA", "WRITE")),
-}
-
-BASELINES = {
-    ("VAX", "READ"): "P01",
-    ("VAX", "WRITE"): "P02",
-    ("ALPHA", "READ"): "P03",
-    ("ALPHA", "WRITE"): "P04",
-}
 
 REQUIRED_FIELDS = {
     "trial",
@@ -69,19 +53,19 @@ def load_rows(path: Path) -> list[dict[str, str]]:
     return rows
 
 
-def validate_rows(rows: list[dict[str, str]], expected_repeats: int) -> None:
+def validate_rows(rows: list[dict[str, str]], expected_repeats: int, scenarios=SCENARIOS) -> None:
     by_scenario: dict[str, list[dict[str, str]]] = defaultdict(list)
     by_trial: dict[str, list[dict[str, str]]] = defaultdict(list)
     for row in rows:
         scenario = row["scenario"]
-        if scenario not in SCENARIOS:
+        if scenario not in scenarios:
             raise ValueError(f"unknown scenario: {scenario}")
-        if (row["client"], row["operation"]) not in SCENARIOS[scenario]:
+        if (row["client"], row["operation"]) not in scenarios[scenario]:
             raise ValueError(f"unexpected stream: {row['trial']}/{row['client']}")
         by_scenario[scenario].append(row)
         by_trial[row["trial"]].append(row)
 
-    for scenario, expected_streams in SCENARIOS.items():
+    for scenario, expected_streams in scenarios.items():
         expected = expected_repeats * len(expected_streams)
         if len(by_scenario[scenario]) != expected:
             raise ValueError(
@@ -91,10 +75,10 @@ def validate_rows(rows: list[dict[str, str]], expected_repeats: int) -> None:
         scenario = trial_rows[0]["scenario"]
         if any(row["scenario"] != scenario for row in trial_rows):
             raise ValueError(f"{trial}: inconsistent scenario")
-        if len(trial_rows) != len(SCENARIOS[scenario]):
+        if len(trial_rows) != len(scenarios[scenario]):
             raise ValueError(f"{trial}: incomplete stream set")
         identities = {(row["client"], row["operation"]) for row in trial_rows}
-        if identities != set(SCENARIOS[scenario]):
+        if identities != set(scenarios[scenario]):
             raise ValueError(f"{trial}: duplicate or missing stream identity")
 
 
@@ -111,13 +95,16 @@ def scenario_cpu(rows: list[dict[str, str]]) -> tuple[float, float]:
 
 
 def stream_summaries(
-    rows: list[dict[str, str]], phy_kbit: float, nisca_kbit: float
+    rows: list[dict[str, str]], phy_kbit: float, nisca_kbit: float, scenarios=SCENARIOS
 ) -> list[dict[str, str]]:
     grouped: dict[tuple[str, str, str], list[dict[str, str]]] = defaultdict(list)
     baseline_values: dict[tuple[str, str], float] = {}
     for row in rows:
         grouped[(row["scenario"], row["client"], row["operation"])].append(row)
-    for identity, scenario in BASELINES.items():
+    for scenario, streams in scenarios.items():
+        if len(streams) != 1:
+            continue
+        identity = streams[0]
         values = [float(row["kbit_per_s"]) for row in grouped[(scenario, *identity)]]
         baseline_values[identity] = median(values)
 
@@ -243,14 +230,22 @@ def main() -> int:
     parser.add_argument("--expected-repeats", type=int, default=3)
     parser.add_argument("--phy-kbit", type=float, default=10000.0)
     parser.add_argument("--nisca-kbit", type=float, default=9272.0)
+    parser.add_argument("--clients", nargs=2, default=("VAX", "ALPHA"))
+    parser.add_argument("--no-link-limits", action="store_true")
     args = parser.parse_args()
+    scenarios = scenarios_for(args.clients)
     if args.expected_repeats <= 0 or args.phy_kbit <= 0 or args.nisca_kbit <= 0:
         parser.error("repeat and link limits must be positive")
 
     rows = load_rows(args.results)
-    validate_rows(rows, args.expected_repeats)
-    summaries = stream_summaries(rows, args.phy_kbit, args.nisca_kbit)
+    validate_rows(rows, args.expected_repeats, scenarios)
+    summaries = stream_summaries(rows, args.phy_kbit, args.nisca_kbit, scenarios)
     summaries.extend(pair_summaries(rows, args.phy_kbit, args.nisca_kbit))
+    if args.no_link_limits:
+        for row in summaries:
+            for field in ("phy_percent_median", "nisca_percent_median",
+                          "aggregate_phy_percent", "aggregate_nisca_percent"):
+                row[field] = "NA"
     fieldnames = list(summaries[0])
     writer = csv.DictWriter(
         sys.stdout, fieldnames=fieldnames, delimiter="\t", lineterminator="\n"

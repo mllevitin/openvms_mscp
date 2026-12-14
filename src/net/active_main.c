@@ -2891,6 +2891,11 @@ static bool submit_write_group(struct active_runtime *runtime, const struct mscp
             || info.state != MSCPD_MSCP_REQUEST_STORAGE || read->length != info.byte_count) {
             return false;
         }
+        /* One group can contain requests from different peers. */
+        FRAME_TRACE("time_ms=%" PRIu64 " layer=mscp peer=%zu action=group_write"
+            " request=%" PRIu32 "/%" PRIu32 " bytes=%" PRIu32 "\n",
+            runtime->now_ms, read->peer->index, read->request.slot,
+            read->request.generation, info.byte_count);
         jobs[i] = disk_write_job(runtime, read,
             (uint64_t)info.logical_block * MSCPD_STORAGE_BLOCK_SIZE, info.byte_count, false);
     }
