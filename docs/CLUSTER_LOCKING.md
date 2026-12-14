@@ -794,6 +794,25 @@ The responder reports its own transition context. Only an ACK matching the
 member CSID and outstanding response ID can advance the transaction number.
 Allocation skips zero on wrap.
 
+Before requesting LOCK, the coordinator selects the current membership and
+one candidate. It starts with the committed expected votes, raises them to
+the largest selected node's expectation or the total votes, whichever is
+higher, and calculates a majority. A quorate cluster declines an addition
+that would leave it below the new quorum.
+
+The assigned disk votes and the votes currently counted toward quorum have
+different lifetimes. A coordinator with a direct path includes the committed
+disk vote limit when taking the minimum across accessible paths. The disk
+contributes once when the names match and at least one path is active.
+A coordinator without a local path can learn the disk name from the selected
+remote systems. A remote system reporting no access cannot confirm a match.
+
+The proposal preserves the founder, formation time and current membership
+and lock generations. It marks an incoming generation valid only for the
+same cluster formation. A zero-weight candidate joining a cluster that
+already has a weighted directory member can use MERGE. Other additions
+require a directory rebuild.
+
 After provisional CSID assignment, the coordinator takes its local lock and
 requests one remote lock at a time in system ID order, including the joining
 node. Each accepted reply extends the list of peers to unlock on cancellation.

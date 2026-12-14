@@ -561,7 +561,7 @@ static int test_reconfig(uint8_t rebuild, bool abort)
     struct mscpd_reconfig_node nodes[MSCPD_CLUSTER_SLOTS] = {0};
     nodes[3] = (struct mscpd_reconfig_node){.csid = local, .votes = 1, .reachable = {10}};
     nodes[1] = (struct mscpd_reconfig_node){.csid = remote, .votes = 1};
-    msg[28] = 2; msg[29] = 2; /* Two nodes with one vote each. */
+    msg[26] = 3; msg[28] = 2; msg[29] = 2; /* Two nodes with one vote each. */
     msg[55] = 14; /* The coordinator proposes a path the receiver has lost. */
     CHECK(mscpd_reconfig_prepare(&change, &view, remote, nodes, input, &accepted) == MSCPD_WIRE_OK && !accepted);
     msg[55] = 2; /* The receiver must be included. */
@@ -592,6 +592,7 @@ static int test_reconfig(uint8_t rebuild, bool abort)
         CHECK(view.transaction == 7 && view.members[2].csid == 0x80002 && view.released_step == 12);
     } else {
         CHECK(view.transaction == 0 && view.coordinator.incarnation == 2 && view.membership_sequence == 4);
+        CHECK(view.figure_of_merit == 514U && view.disk_vote_limit == 3U && !view.disk_votes);
         CHECK(view.quorum == 2 && view.rebuild_type == rebuild && view.members[2].csid == 0);
         uint32_t csid;
         uint16_t node;
@@ -881,6 +882,7 @@ static int test_quorum_transition(void)
         packet[9] = 10; packet[16] = 0x60;
         CHECK(mscpd_quorum_change_receive(&change, &view, sender, &high, true, &stream, input, output, &reply) == MSCPD_WIRE_OK);
         CHECK(!reply && !change.phase && view.expected_votes == 5U && view.disk_votes == (round == 1U ? 3U : 0U));
+        CHECK(view.disk_vote_limit == 3U);
         CHECK(view.membership_sequence == 31U && view.directory_sequence == 45U);
         view.members[2].quorum_file_active = false;
     }
@@ -1192,8 +1194,85 @@ static int test_coordinator_descriptions(void)
     return 0;
 }
 
+static int test_join_selection(void)
+{
+    struct mscpd_join view = {
+        .phase = MSCPD_JOIN_REBUILD, .released_step = 12U, .transaction = 7U, .membership_sequence = 57U,
+        .local = {{1U}, 12U}, .next_csid = 2U, .next_node = UINT16_MAX, .expected_votes = 3U,
+        .disk_vote_limit = 1U, .directory_sequence = 8U, .partial_sequence = 9U,
+        .proposal = {.formation_time = 23U, .founder = {7U}}, .figure_of_merit = 770U
+    };
+    view.members[2] = (struct mscpd_cluster_member){.identity = view.local, .csid = 0x10002U};
+    view.members[5] = (struct mscpd_cluster_member){.identity = {{2U}, 13U}, .csid = 0x20005U};
+    view.previous_sequence[3] = 4U;
+    memset(view.vector_received, 0xff, sizeof(view.vector_received));
+    struct mscpd_cluster_status local = {
+        .node_votes = 1U, .expected_votes = 2U, .lock_directory_weight = 1U,
+        .quorum_disk_votes = 3U, .quorum_disk_name = {2U, 'Q', 'D'}
+    };
+    struct mscpd_cluster_status remote = local, candidate = local;
+    candidate.node_votes = 0U;
+    candidate.lock_directory_weight = 0U;
+    candidate.quorum_file_active = true;
+    struct mscpd_join_selection selection = {
+        .transaction = 8U, .timestamp = 123U, .quorate = true, .identity = {{3U}, 14U},
+        .incumbent = {[2] = &local, [5] = &remote}, .candidate = &candidate,
+        .enter = {.generation_valid = true, .formation_time = 23U, .generation = 42U, .founder = {7U}}
+    };
+    struct mscpd_join stage = {0};
+    uint32_t csid;
+    bool accepted;
+    CHECK(mscpd_join_select(&view, &selection, &stage, &csid, &accepted) == MSCPD_WIRE_OK && accepted);
+    CHECK(csid == 0x50003U && stage.members[3].node_id == UINT16_MAX && stage.members[3].quorum_file_active);
+    CHECK(!view.members[3].csid && view.next_csid == 2U && !view.disk_votes);
+    const struct mscpd_cluster_join *p = &stage.proposal;
+    CHECK(p->member_map[0] == 0x2cU && p->next_csid == 4U && p->next_node == 0U);
+    CHECK(p->flags == (MSCPD_CM_PROPOSE_GENERATION_VALID | MSCPD_CM_PROPOSE_DISK_VOTE));
+    CHECK(p->quorum == 2U && p->quorum_disk_votes == 1U && p->expected_votes == 3U);
+    CHECK(p->rebuild_type == 1U && p->membership_sequence == 57U && p->generation == 42U);
+    CHECK(p->directory_sequence == 8U && p->partial_sequence == 9U && p->figure_of_merit == 770U);
+    uint8_t bytes[132];
+    struct mscpd_mut_span out = {bytes, sizeof(bytes)};
+    CHECK(mscpd_cluster_encode_join(p, 1U, 0U, 11U, out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_join_prepare(&stage, (struct mscpd_span){bytes, sizeof(bytes)}) == MSCPD_WIRE_OK);
+    CHECK(mscpd_join_select(&view, &selection, &stage, &csid, &accepted) == MSCPD_WIRE_INVALID);
+
+    stage = (struct mscpd_join){0};
+    selection.enter.formation_time++;
+    candidate.quorum_disk_name[2] = 'X';
+    candidate.lock_directory_weight = 2U;
+    candidate.expected_votes = 4U;
+    CHECK(mscpd_join_select(&view, &selection, &stage, &csid, &accepted) == MSCPD_WIRE_OK && !accepted);
+    CHECK(stage.phase == MSCPD_JOIN_IDLE && view.membership_sequence == 57U);
+    selection.quorate = false;
+    CHECK(mscpd_join_select(&view, &selection, &stage, &csid, &accepted) == MSCPD_WIRE_OK && accepted);
+    CHECK(!p->flags && p->quorum == 3U && p->expected_votes == 4U && p->rebuild_type == 3U);
+    stage = (struct mscpd_join){0};
+    local.quorum_file_noaccess = true;
+    candidate.quorum_disk_name[2] = 'D';
+    remote.quorum_disk_votes = 2U;
+    selection.quorate = true;
+    CHECK(mscpd_join_select(&view, &selection, &stage, &csid, &accepted) == MSCPD_WIRE_OK && accepted);
+    CHECK(p->flags == MSCPD_CM_PROPOSE_DISK_VOTE && p->quorum_disk_votes == 2U);
+    stage = (struct mscpd_join){0};
+    candidate.quorum_file_active = false;
+    local.lock_directory_weight = remote.lock_directory_weight = candidate.lock_directory_weight = 0U;
+    candidate.node_votes = 4U;
+    CHECK(mscpd_join_select(&view, &selection, &stage, &csid, &accepted) == MSCPD_WIRE_OK && accepted);
+    CHECK(!p->flags && p->quorum_disk_votes == 2U && p->expected_votes == 6U && p->quorum == 4U);
+    CHECK(p->rebuild_type == 3U);
+    stage = (struct mscpd_join){0};
+    candidate.node_votes = UINT16_MAX;
+    CHECK(mscpd_join_select(&view, &selection, &stage, &csid, &accepted) == MSCPD_WIRE_OVERFLOW);
+    selection.incumbent[5] = NULL;
+    CHECK(mscpd_join_select(&view, &selection, &stage, &csid, &accepted) == MSCPD_WIRE_INVALID);
+    CHECK(stage.phase == MSCPD_JOIN_IDLE);
+    return 0;
+}
+
 int main(void)
 {
+    CHECK(test_join_selection() == 0);
     CHECK(test_csid_allocation() == 0);
     CHECK(test_transition_reservation() == 0);
     CHECK(test_outgoing_reservation() == 0);

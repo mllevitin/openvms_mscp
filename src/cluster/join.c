@@ -43,6 +43,106 @@ enum mscpd_wire_status mscpd_join_assign_ids(const struct mscpd_join *view,
     return MSCPD_WIRE_NO_SPACE;
 }
 
+static enum mscpd_wire_status select_members(const struct mscpd_join *view,
+    const struct mscpd_join_selection *selection, size_t slot,
+    struct mscpd_cluster_join *proposal, bool *accepted)
+{
+    uint32_t votes = 0U;
+    bool local = false, weighted = false, matching = true, active = false;
+    const uint8_t *disk = NULL;
+    for (size_t i = 1U; i < MSCPD_CLUSTER_SLOTS; ++i) {
+        const struct mscpd_cluster_member *node = &view->members[i];
+        if (!node->csid && i != slot) continue;
+        const struct mscpd_cluster_status *report = i == slot ? selection->candidate : selection->incumbent[i];
+        if (!report || report->quorum_disk_name[0] >= sizeof(report->quorum_disk_name))
+            return MSCPD_WIRE_INVALID;
+        if (i != slot) {
+            if ((node->csid & UINT16_MAX) != i || same_system(&node->identity, &selection->identity))
+                return MSCPD_WIRE_INVALID;
+            weighted |= report->lock_directory_weight != 0U;
+        }
+        bool self = i != slot && same_incarnation(&node->identity, &view->local);
+        local |= self;
+        proposal->member_map[i / 8U] |= (uint8_t)(1U << (i % 8U));
+        votes += report->node_votes;
+        if (proposal->expected_votes < report->expected_votes) proposal->expected_votes = report->expected_votes;
+
+        /* The local CSB always matches. A coordinator without a configured
+         * path can learn the disk name from the first remote STATUS. */
+        if (report->quorum_file_noaccess) {
+            if (!self) matching = false;
+            continue;
+        }
+        if (self && proposal->quorum_disk_votes > view->disk_vote_limit)
+            proposal->quorum_disk_votes = view->disk_vote_limit;
+        if (proposal->quorum_disk_votes > report->quorum_disk_votes)
+            proposal->quorum_disk_votes = report->quorum_disk_votes;
+        active |= report->quorum_file_active;
+        const uint8_t *name = report->quorum_disk_name;
+        if (!name[0]) matching = false;
+        else if (!disk) disk = name;
+        else if (disk[0] != name[0] || memcmp(disk + 1U, name + 1U, name[0])) matching = false;
+    }
+    if (!local) return MSCPD_WIRE_INVALID;
+    if (matching && active) {
+        votes += proposal->quorum_disk_votes;
+        proposal->flags |= MSCPD_CM_PROPOSE_DISK_VOTE;
+    }
+    if (votes > UINT16_MAX) return MSCPD_WIRE_OVERFLOW;
+    if (votes > proposal->expected_votes) proposal->expected_votes = (uint16_t)votes;
+    proposal->quorum = (uint16_t)(proposal->expected_votes / 2U + 1U);
+    *accepted = !selection->quorate || votes >= proposal->quorum;
+    proposal->rebuild_type = weighted && !selection->candidate->lock_directory_weight ? 1U : 3U;
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_join_select(const struct mscpd_join *view,
+    const struct mscpd_join_selection *selection, struct mscpd_join *stage,
+    uint32_t *candidate_csid, bool *accepted)
+{
+    static const uint8_t zero_id[6] = {0};
+    if (!mscpd_join_recovered(view) || !selection || !selection->candidate || !stage || stage == view
+        || stage->phase != MSCPD_JOIN_IDLE || !candidate_csid || !accepted
+        || !selection->transaction || !selection->timestamp || !selection->identity.incarnation
+        || !memcmp(selection->identity.system_id, zero_id, sizeof(zero_id))) return MSCPD_WIRE_INVALID;
+    *accepted = false;
+    struct mscpd_cluster_member newcomer = {.identity = selection->identity};
+    enum mscpd_wire_status status = mscpd_join_assign_ids(view, &newcomer.csid, &newcomer.node_id);
+    if (status != MSCPD_WIRE_OK) return status;
+    size_t slot = newcomer.csid & UINT16_MAX;
+    struct mscpd_cluster_join proposal = {
+        .transaction = selection->transaction, .next_csid = (uint16_t)(slot + 1U),
+        .next_node = (uint16_t)(newcomer.node_id + 1U), .expected_votes = view->expected_votes,
+        .formation_time = view->proposal.formation_time, .figure_of_merit = view->figure_of_merit,
+        .membership_sequence = view->membership_sequence, .generation = selection->enter.generation,
+        .rebuild_sequence = view->rebuild_sequence, .directory_sequence = view->directory_sequence,
+        .partial_sequence = view->partial_sequence, .quorum_disk_votes = UINT16_MAX
+    };
+    memcpy(proposal.founder, view->proposal.founder, sizeof(proposal.founder));
+    if (selection->enter.generation_valid && selection->enter.formation_time == proposal.formation_time
+        && !memcmp(selection->enter.founder, proposal.founder, sizeof(proposal.founder)))
+        proposal.flags |= MSCPD_CM_PROPOSE_GENERATION_VALID;
+
+    status = select_members(view, selection, slot, &proposal, accepted);
+    if (status != MSCPD_WIRE_OK || !*accepted) return status;
+
+    *stage = (struct mscpd_join){
+        .phase = MSCPD_JOIN_COLLECTING, .transaction = proposal.transaction, .timestamp = selection->timestamp,
+        .local = view->local, .coordinator = view->local, .proposal = proposal
+    };
+    memcpy(stage->members, view->members, sizeof(stage->members));
+    memcpy(stage->vector_received, view->vector_received, sizeof(stage->vector_received));
+    memcpy(stage->previous_sequence, view->previous_sequence, sizeof(stage->previous_sequence));
+    stage->members[slot] = newcomer;
+    for (size_t i = 1U; i < MSCPD_CLUSTER_SLOTS; ++i) {
+        if (!stage->members[i].csid) continue;
+        const struct mscpd_cluster_status *report = i == slot ? selection->candidate : selection->incumbent[i];
+        stage->members[i].quorum_file_active = report->quorum_file_active;
+    }
+    *candidate_csid = newcomer.csid;
+    return MSCPD_WIRE_OK;
+}
+
 enum mscpd_wire_status mscpd_join_receive_lock(struct mscpd_join *join,
     uint32_t *highest_seen, bool ready, const struct mscpd_cluster_identity *local,
     const struct mscpd_cluster_identity *peer, struct mscpd_span input, bool *accepted)
@@ -264,6 +364,8 @@ enum mscpd_wire_status mscpd_join_phase_two(struct mscpd_join *join, struct mscp
     join->next_node = join->proposal.next_node;
     join->membership_sequence = join->proposal.membership_sequence + UINT32_C(1);
     join->quorum = join->proposal.quorum;
+    join->disk_vote_limit = join->proposal.quorum_disk_votes;
+    join->figure_of_merit = join->proposal.figure_of_merit;
     join->disk_votes = (join->proposal.flags & MSCPD_CM_PROPOSE_DISK_VOTE) ? join->proposal.quorum_disk_votes : 0U;
     join->expected_votes = join->proposal.expected_votes;
     join->rebuild_type = join->proposal.rebuild_type;

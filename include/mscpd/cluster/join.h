@@ -43,7 +43,9 @@ struct mscpd_join {
     struct mscpd_cluster_join proposal; /* Original phase-one JOIN. */
     uint32_t membership_sequence;
     uint16_t next_csid, next_node; /* Committed slot cursor and next cluster node ID. */
-    uint16_t quorum, expected_votes, disk_votes; /* Committed disk contribution. */
+    uint16_t quorum, expected_votes;
+    uint16_t disk_vote_limit, disk_votes; /* Assigned votes and the current contribution. */
+    uint32_t figure_of_merit;
     uint8_t rebuild_type;
     uint16_t rebuild_sequence, directory_sequence, partial_sequence; /* Committed generations. */
     enum mscpd_join_barrier barrier;
@@ -57,6 +59,26 @@ bool mscpd_join_recovered(const struct mscpd_join *view);
  * consumes neither ID. A free slot must have a known last sequence. */
 enum mscpd_wire_status mscpd_join_assign_ids(const struct mscpd_join *view,
     uint32_t *csid, uint16_t *node_id);
+
+/* STATUS belongs to the current incarnation in the corresponding occupied
+ * slot, including the coordinator itself. The caller provides the current
+ * quorum state and checks the incoming membership generation before selection. */
+struct mscpd_join_selection {
+    const struct mscpd_cluster_status *incumbent[MSCPD_CLUSTER_SLOTS];
+    const struct mscpd_cluster_status *candidate;
+    struct mscpd_cluster_identity identity;
+    struct mscpd_cluster_enter enter;
+    uint32_t transaction;
+    uint64_t timestamp;
+    bool quorate;
+};
+
+/* Build the provisional view and proposal before LOCK. A change that would
+ * take the cluster below quorum is declined without modifying either view.
+ * Fill the current time and time differential when sending phase one. */
+enum mscpd_wire_status mscpd_join_select(const struct mscpd_join *view,
+    const struct mscpd_join_selection *selection, struct mscpd_join *stage,
+    uint32_t *candidate_csid, bool *accepted);
 
 /* Share highest_seen across peer connections for the local incarnation.
  * A valid request can be declined while another transition is active.

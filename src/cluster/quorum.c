@@ -72,6 +72,7 @@ enum mscpd_wire_status mscpd_quorum_change_receive(struct mscpd_quorum_change *c
         if (h.function == 10U && phase == 0x60U && !h.response_id && change->phase == 0x40U) {
             view->quorum = change->quorum;
             view->expected_votes = change->expected;
+            view->disk_vote_limit = change->disk_vote_limit;
             view->disk_votes = change->votes;
             view->transaction = tx;
             view->timestamp = change->timestamp;
@@ -91,8 +92,8 @@ enum mscpd_wire_status mscpd_quorum_change_receive(struct mscpd_quorum_change *c
             if (quorum) {
                 change->quorum = quorum;
                 (void)mscpd_wire_read_le16(input, 91U, &change->expected);
-                (void)mscpd_wire_read_le16(input, 26U, &change->votes);
-                if (!add_disk) change->votes = 0U;
+                (void)mscpd_wire_read_le16(input, 26U, &change->disk_vote_limit);
+                change->votes = add_disk ? change->disk_vote_limit : 0U;
                 change->phase = phase;
                 accepted = true;
             }

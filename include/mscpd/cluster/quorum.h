@@ -19,7 +19,7 @@ struct mscpd_quorum_change {
     uint8_t phase;
     uint32_t coordinator, transaction, base_transaction;
     uint64_t timestamp;
-    uint16_t quorum, expected, votes;
+    uint16_t quorum, expected, disk_vote_limit, votes;
 };
 
 /* Returns a nonempty reply only for LOCK and phase one. Membership and

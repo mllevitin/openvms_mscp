@@ -275,6 +275,8 @@ enum mscpd_wire_status mscpd_reconfig_finish(struct mscpd_reconfig *change, stru
         view->next_csid = p->next_csid;
         view->timestamp = change->timestamp;
         view->quorum = p->quorum;
+        view->disk_vote_limit = p->quorum_disk_votes;
+        view->figure_of_merit = p->figure_of_merit;
         view->disk_votes = (p->flags & MSCPD_CM_PROPOSE_DISK_VOTE) ? p->quorum_disk_votes : 0U;
         view->expected_votes = p->expected_votes;
         view->rebuild_type = p->rebuild_type;
