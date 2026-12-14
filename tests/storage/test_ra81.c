@@ -2,7 +2,7 @@
  * Created by mlevitin & Codex.
  */
 
-#include "mscpd/storage/ra81.h"
+#include "mscpd/storage/ra81_image.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -206,6 +206,9 @@ static void descriptors(void)
 int main(void)
 {
     memset(buffer, 0x5a, sizeof(buffer));
+    CHECK(mscpd_ra81_crc32c((struct mscpd_span){(const uint8_t *)"123456789", 9U})
+        == UINT32_C(0xe3069283));
+    CHECK(mscpd_ra81_crc32c((struct mscpd_span){NULL, 0U}) == 0U);
     addresses();
     control();
     all_control_flags();

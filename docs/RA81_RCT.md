@@ -20,9 +20,42 @@ are incomplete. The image profile writes zeroes in unused control fields
 and rejects unsupported flags. Data in sector 1 and bytes after the
 terminator are opaque to the validator.
 
-Run `ctest --test-dir build -R ra81-rct --output-on-failure` after building.
-The image writer, persistent recovery, remapping and network profile remain
-pending. No daemon configuration selects this codec yet.
+Run `ctest --test-dir build -R ra81 --output-on-failure` after building.
+The offline utility handles clean V1 images and existing replacement
+mappings. Online replacement, recovery and the network profile are pending.
+
+## Offline conversion
+
+Use a regular raw file of exactly 456,228,864 bytes. The source must be
+idle. The tool opens the file read-only and obtains an exclusive advisory
+lock. It rejects input symlinks and existing output names. Choose a
+destination directory you control on a filesystem with hard links and
+directory synchronization. The utility creates a temporary file with mode
+0600 in that directory, verifies the converted bytes and publishes the
+result without replacing another file. Zero-filled ranges can remain sparse.
+
+```sh
+mscpd-ra81 import disk.raw disk.ra81
+mscpd-ra81 check disk.ra81
+mscpd-ra81 export disk.ra81 restored.raw
+```
+
+To reproduce a particular volume identity, use a decimal unsigned 64-bit
+value, for example `mscpd-ra81 import --serial 1234 disk.raw copy.ra81`.
+Otherwise import generates a serial from the operating system random source.
+Export resolves all remapped sectors, including alternate spares. Raw files
+cannot store the RCT, the volume serial or forced-error bits. The tool
+refuses export if any forced-error bit is set.
+
+`check` prints the serial, committed generation, number of mappings and
+whether any forced errors exist. It verifies both anchors, the selected
+bank, the four RCT copies and their descriptors. It does not checksum the
+user payload, inspect Files-11, repair an image or trust a previous
+generation after corruption. A failed directory sync can leave a verified
+output name in place. Inspect it before retrying.
+
+**Do not serve the extended file as a plain image.** Its first sector is
+a private header. Only the exported raw file has user LBN 0 at byte zero.
 
 ## Who owns a replacement
 
@@ -110,7 +143,7 @@ ranges and inconsistent primary codes. The 137 descriptor sectors include
 a partially occupied final sector. The drawing in the course is less
 precise than the descriptor count and the DKUTIL non-padding size.
 
-## Proposed mscpd image format
+## mscpd image format V1
 
 One extended image keeps the original blocks, replacement data and recovery
 information together. A separate metadata file can be lost during a move,
@@ -142,13 +175,42 @@ lock through recovery and service. The first implementation targets
 regular files. A block device would need explicit provisioning and bounds
 checks before it could carry this container.
 
-Each 128 KiB bank has room for the 111,384-byte forced-error bitmap,
-checksums for 556 RCT sectors, a transaction header and eight 512-byte
-recovery images. Record the exact mapping change and final sector contents
-before changing the live copies. Metadata and recovery records must have
-independent checksums. Never store implementation metadata in DEC padding.
-Specify the byte layout, checksum vectors and version migration tests before
-publishing a format writer.
+### Clean generation layout
+
+All integers are unsigned little-endian. Offsets in the following tables
+are bytes relative to the structure. All unused bytes in a clean header
+or active bank are zero. Unknown versions, nonzero reserved fields and
+disagreeing anchors prevent opening the image. Import initializes
+generation 1 with bank A active. The inactive bank is uncommitted and is
+never selected by inspecting its contents.
+
+| Anchor offset | Length | Contents |
+| ---: | ---: | --- |
+| 0 | 8 | ASCII `MSCPRA81` |
+| 8 | 4 | Version 1 |
+| 16 | 8 | Volume serial |
+| 24 | 8 | Nonzero generation |
+| 32 | 4 | Active bank, 0 for A or 1 for B |
+| 36 | 4 | CRC-32C of the selected bank, excluding its checksum |
+| 4092 | 4 | CRC-32C of bytes 0 through 4091 |
+
+| Bank offset | Length | Contents |
+| ---: | ---: | --- |
+| 0 | 8 | ASCII `MSCPRCT1` |
+| 8 | 8 | Same volume serial |
+| 16 | 8 | Same generation |
+| 4096 | 111384 | Permanent FE bitmap. LBN n uses bit n modulo 8, least significant bit first, in byte n divided by 8 |
+| 118784 | 2224 | CRC-32C of each full 512-byte RCT sector in copy order, 139 per copy |
+| 122880 | 4096 | Reserved for eight recovery sectors, zero when clean |
+| 131068 | 4 | CRC-32C of bytes 0 through 131067 |
+
+CRC-32C uses the reflected Castagnoli polynomial 0x82F63B78 with initial
+and final XOR 0xFFFFFFFF. The ASCII input `123456789` yields 0xE3069283.
+A fresh import with serial 0xFEDCBA9876543210 has bank CRC 0xB9CAFC1F
+and anchor CRC 0x6223367E. The integration test constructs the same bytes
+independently and also checks the rejection of a newer version even when
+the header checksum is correct. A future format must use an explicit
+offline converter. Never reinterpret an unsupported version in place.
 
 ## Replacement and restart
 

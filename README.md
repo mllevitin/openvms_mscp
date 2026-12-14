@@ -147,6 +147,10 @@ controller retries a mismatch once and can send Compare Error log
 datagrams to subscribed clients. COMPARE HOST DATA checks a host buffer
 against the disk without writing to either one. [Disk command handling](docs/ARCHITECTURE.md)
 
+The offline [mscpd-ra81 utility](docs/RA81_RCT.md#offline-conversion)
+imports, checks and exports RA81 images with replacement tables. The
+extended image format is not yet a daemon backend.
+
 ### Tape storage — TMSCP
 
 An OpenVMS node can read and write records, write file marks, position

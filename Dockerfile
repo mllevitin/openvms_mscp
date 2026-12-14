@@ -37,6 +37,7 @@ RUN set -eu; \
     cp /package/mscpd-*.tar.gz /out/
 
 FROM debian:bookworm-slim AS x64-runtime
+COPY --from=test /build/mscpd-ra81 /usr/bin/mscpd-ra81
 COPY --from=test /build/mscpd-nisca-active /usr/sbin/mscpd-nisca-active
 COPY LICENSE NOTICE /usr/share/doc/mscpd/
 COPY third_party/libyaml/License /usr/share/doc/mscpd/licenses/libyaml-LICENSE
