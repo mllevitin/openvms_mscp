@@ -3903,6 +3903,65 @@ static void test_join_coordinator_order(void)
     }
 }
 
+static void test_candidate_disconnect_keeps_member(void)
+{
+    struct active_runtime *runtime = calloc(1U, sizeof(*runtime));
+    CHECK(runtime != NULL);
+    if (!runtime) return;
+    struct mscpd_join view = {.phase = MSCPD_JOIN_REBUILD, .released_step = 12U, .quorum = 1U};
+    runtime->admission = &view;
+    runtime->options.cluster_probe = CLUSTER_JOIN;
+    runtime->options.node_votes = 1U;
+    runtime->lock_phase = LOCK_HELD;
+    runtime->peer_count = 1U;
+    struct active_peer *peer = &runtime->peers[0];
+    peer->runtime = runtime;
+    peer->cm_has_status = true;
+    peer->cm_stream.received = 7U;
+    peer->ppd_opened = true;
+    peer->remote_scs_system_id[0] = 2U;
+    peer->remote_ppd_incarnation = 42U;
+    peer->cluster_link = (struct mscpd_cluster_initial){
+        .local_system = {1U}, .remote_system = {2U},
+        .local_max_message = ACTIVE_PPD_MAX_MESSAGE, .remote_max_message = ACTIVE_PPD_MAX_MESSAGE,
+        .local = initial_offer(&runtime->options), .connected = true, .open_incarnation = 42U
+    };
+    peer->outbound_connection = (struct mscpd_scs_handle){3U, 1U};
+    struct mscpd_scs_action close = {.type = MSCPD_SCS_ACTION_DISCONNECTED,
+        .service = MSCPD_SCS_SERVICE_CLUSTER, .status = MSCPD_SCS_SESSION_OK,
+        .handle = peer->outbound_connection};
+    process_scs_action(peer, &close);
+    CHECK(!runtime->failed && runtime->quorate && runtime->lock_phase == LOCK_HELD);
+    CHECK(peer->outbound_closed && !peer->cluster_link.connected && !peer->cluster_link.open_incarnation);
+    CHECK(!peer->reconnect_deadline_ms && !peer->cm_has_status && peer->cm_stream.received == 0U);
+
+    uint8_t bytes[16], reply[16];
+    static const uint8_t process[16] = "VMS$VAXcluster  ";
+    struct mscpd_cluster_connect offer = initial_offer(&runtime->options);
+    CHECK(mscpd_cluster_encode_connect(&offer, (struct mscpd_mut_span){bytes, sizeof(bytes)}) == MSCPD_WIRE_OK);
+    CHECK(accept_member_connect(peer, process, bytes, reply) == 0U && peer->incoming_pending);
+
+    /* A committed identity with a different incarnation is not a new
+     * candidate. It cannot consume the old member's retained stream. */
+    view.members[2].csid = 0x10002U;
+    view.members[2].identity.system_id[0] = 2U;
+    view.members[2].identity.incarnation = 41U;
+    peer->cluster_link.connected = true;
+    peer->cluster_link.open_incarnation = 42U;
+    peer->cm_stream.received = 9U;
+    process_scs_action(peer, &close);
+    CHECK(runtime->failed && peer->cm_stream.received == 9U);
+
+    runtime->failed = false;
+    view.members[2].identity.incarnation = 42U;
+    peer->cm_has_status = true;
+    runtime->options.reconnect_seconds = 3U;
+    peer->cluster_link.connected = true;
+    process_scs_action(peer, &close);
+    CHECK(!runtime->failed && peer->reconnect_deadline_ms == 3000U && peer->cm_stream.received == 9U);
+    free(runtime);
+}
+
 static void test_incoming_member_reconnect(void)
 {
     struct active_runtime *runtime = calloc(1U, sizeof(*runtime));
@@ -4016,6 +4075,7 @@ int main(void)
     test_join_coordinator_order();
     test_incoming_enter();
     test_incoming_member_reconnect();
+    test_candidate_disconnect_keeps_member();
     test_grant_after_conversion_cancel();
     test_remote_process_lock();
     test_remaster_participants();

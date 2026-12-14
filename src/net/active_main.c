@@ -4848,17 +4848,22 @@ static uint32_t next_response_id(struct active_runtime *runtime)
     return runtime->response_serial;
 }
 
-static uint32_t member_csid(const struct active_peer *peer)
+static uint32_t find_member_csid(const struct active_peer *peer, bool match_incarnation)
 {
     const struct mscpd_join *join = peer->runtime->admission;
     for (size_t i = 0; i < MSCPD_CLUSTER_SLOTS; ++i) {
         const struct mscpd_cluster_member *m = &join->members[i];
-        if (m->csid && m->identity.incarnation == peer->remote_ppd_incarnation
-            && memcmp(m->identity.system_id, peer->remote_scs_system_id, 6U) == 0) {
+        if (m->csid && (!match_incarnation || m->identity.incarnation == peer->remote_ppd_incarnation)
+            && memcmp(m->identity.system_id, peer->remote_scs_system_id, sizeof(m->identity.system_id)) == 0) {
             return m->csid;
         }
     }
     return 0U;
+}
+
+static uint32_t member_csid(const struct active_peer *peer)
+{
+    return find_member_csid(peer, true);
 }
 
 static struct mscpd_span probe_lock_name(const struct active_runtime *runtime)
@@ -6147,6 +6152,7 @@ static bool handle_cluster_connect(struct active_peer *peer, const struct mscpd_
             peer->cluster_link.open_incarnation = peer->remote_ppd_incarnation;
             peer->cm_offer = offer;
             if (peer->runtime->options.cluster_probe == CLUSTER_JOIN) {
+                peer->outbound_closed = false;
                 return send_local_status(peer);
             }
             if (peer->runtime->options.cluster_probe >= CLUSTER_STATUS) {
@@ -6198,6 +6204,20 @@ static bool handle_cluster_connect(struct active_peer *peer, const struct mscpd_
         if (!observe_member_quorum(peer->runtime)) return false;
         if (!peer->runtime->shutting_down && !peer->outbound_verified && recovering_same_member(peer)) {
             wait_for_member(peer);
+            return true;
+        }
+        /* A candidate can close its initial CM connection before membership
+         * commits. It has no vote or committed locks to recover. The
+         * incumbent coordinator still owns any outstanding transition. */
+        const struct mscpd_join *view = peer->runtime->admission;
+        if (peer->runtime->options.cluster_probe == CLUSTER_JOIN && view
+            && view->phase == MSCPD_JOIN_REBUILD && view->released_step == 12U
+            && !peer->outbound_verified && action->status == MSCPD_SCS_SESSION_OK
+            && peer->cluster_link.open_incarnation && !find_member_csid(peer, false)) {
+            mscpd_cm_stream_clear(&peer->cm_stream);
+            peer->cluster_link.open_incarnation = 0U;
+            peer->cm_has_status = false;
+            peer->outbound_closed = true;
             return true;
         }
         if (dialing && peer->incoming_pending && !peer->cluster_link.open_incarnation) {
