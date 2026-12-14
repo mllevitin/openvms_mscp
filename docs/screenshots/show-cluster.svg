@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="484" height="384" viewBox="0 0 484 384" role="img" aria-labelledby="title">
+  <title id="title">SHOW CLUSTER on OpenVMS Alpha with four members</title>
+  <rect width="484" height="384" rx="8" fill="#171c1e"/>
+  <g font-family="DejaVu Sans Mono, Liberation Mono, Courier New, monospace" font-size="20" xml:space="preserve" fill="#ffc756">
+    <text x="32" y="44"><tspan fill="#ffdf92">$ show cluster</tspan></text>
+    <text x="32" y="100">+-----------------------+---------+</text>
+    <text x="32" y="128">|        SYSTEMS        | MEMBERS |</text>
+    <text x="32" y="156">+--------+--------------+---------+</text>
+    <text x="32" y="184">|  NODE  |   SOFTWARE   |  STATUS |</text>
+    <text x="32" y="212">+--------+--------------+---------+</text>
+    <text x="32" y="240">| ALPHA  | VMS V8.3     | MEMBER  |</text>
+    <text x="32" y="268">| NETBSD | NBS 10.2     | MEMBER  |</text>
+    <text x="32" y="296">| VAX    | VMS V7.3     | MEMBER  |</text>
+    <text x="32" y="324">| LINUX  | LNU 6.8.0-14 | MEMBER  |</text>
+    <text x="32" y="352">+--------+--------------+---------+</text>
+  </g>
+</svg>

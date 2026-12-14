@@ -172,7 +172,12 @@ journalctl -u mscpd.service -b
 
 The first diagnostic validates configuration syntax and supported fields.
 The second checks the password file and attempts to open each backend
-without opening the network. The service repeats preflight before launch
+without opening the network. On failure, stderr identifies the check and
+the configured path. For example, a missing password file reports the
+failed open and the operating system error. The password itself is never
+printed. A busy image may fail its exclusive lock before the duplicate
+device check runs.
+The service repeats preflight before launch
 with a 15-second readiness window. It retries eligible transient failures,
 such as a missing or busy block device, within that window. The direct
 preflight command checks host permissions. The packaged preflight also
@@ -224,6 +229,25 @@ the volumes again. Copy or back up disk images only after confirming
 the old process has released them. Recover uncertain writes or tape
 position from the OpenVMS client and the media state.
 
+## Verify COMPARE HOST DATA from OpenVMS
+
+Copy [MSCP_COMPARE.C](../tests/openvms/mscp_compare.c) to a writable
+OpenVMS directory. Choose an idle, foreign-mounted MSCP scratch disk
+with at least 66 blocks. Use its device name in place of the example.
+
+```text
+$ CC MSCP_COMPARE.C
+$ LINK MSCP_COMPARE.OBJ
+$ MSCP_COMPARE :== $'F$ENVIRONMENT("DEFAULT")'MSCP_COMPARE.EXE
+$ MSCP_COMPARE $1$DUA1:
+```
+
+The test reads 1,024 bytes at LBN 64, then uses `IO$_WRITECHECK` three
+times. Only the local buffer changes. Expect a match, `SS$_DATACHECK`
+with a count of 777, and another match after restoring the byte.
+`RESULT=1` indicates success. The test passed on emulated OpenVMS VAX
+7.3 and Alpha 8.3 with both read-only and writable images.
+
 ## HSC console
 
 With `controller.console: true`, a VMS node can open the controller's
@@ -235,8 +259,13 @@ $ SET HOST/HSC HSC001
 HSC> SHOW DISKS
 ```
 
-VMS needs the console driver loaded once per boot, from `MCR SYSMAN`:
-`IO CONNECT FYA0/NOADAPTER/DRIVER=SYS$FYDRIVER`.
+Check `SHOW DEVICE FYA0` first. If the driver is absent, load it once per
+boot using the command for your OpenVMS node.
+
+| Tested system | DCL command |
+| --- | --- |
+| OpenVMS Alpha 8.3 | `MCR SYSMAN IO CONNECT FYA0/NOADAPTER/DRIVER=SYS$FYDRIVER` |
+| OpenVMS VAX 7.3 | `MCR SYSGEN CONNECT FYA0/NOADAPTER/DRIVER=FYDRIVER` |
 
 The console accepts `SHOW SYSTEM`, `SHOW DISKS`, `SHOW Dn`,
 `SHOW CONNECTIONS`, `SHOW LINES`, `SHOW MEMORY`, `SHOW POOL`,
@@ -252,11 +281,15 @@ Not yet done:
 
 - Each host gets one console session; a second `SET HOST/HSC` from the
   same host is disconnected. A console fault ends that session only.
-- Only OpenVMS Alpha 8.4-2L2 has been tested. VAX and x86 hosts are
-  untested, as are two hosts using the console at once.
-- On Ctrl/\ the HSC manual shows `%HSCPAD-F-NOLOCEXE` and
-  `-SYSTEM-F-ABORT` before `%HSCPAD-S-END`; this console shows only
-  `%HSCPAD-S-END`.
+- Console access has been tested on OpenVMS Alpha 8.4-2L2 and on emulated
+  OpenVMS Alpha 8.3 and VAX 7.3. The latter two ran `SHOW DISKS` and
+  `SHOW CONNECTIONS`. OpenVMS x86-64 and simultaneous host sessions remain
+  untested.
+- Exit messages vary. On Alpha 8.4-2L2, Ctrl/\ produced `%HSCPAD-S-END`.
+  When the emulator console sent Ctrl/\ followed by a carriage return,
+  Alpha 8.3 reported `DUPWRTERR` and VAX 7.3 reported `DUPRDERR`. Both
+  reported `DEVINACT`, then `%HSCPAD-S-END` and returned to DCL. The
+  cause of the extra diagnostics is still open.
 - Other KMON and SETSHO commands (`SHOW TAPES`, `SHOW HOSTS`, `SET`,
   `RUN`, `DIRECT`) answer `KMON-F Invalid or Ambiguous Command`. Tape
   units do not appear in `SHOW DISKS`.

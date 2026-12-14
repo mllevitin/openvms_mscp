@@ -1873,6 +1873,36 @@ static bool abort_write_compare(struct active_runtime *runtime,
         && unit_read(runtime, 1U) == NULL && mscpd_mscp_target_outstanding(runtime->mscp) == 0U;
 }
 
+/* A standalone comparison starts with REQ_DAT and never sends disk data
+ * to the host. A match after a mismatch also checks that no write occurred. */
+static void exercise_host_compare(struct active_runtime *runtime,
+    const struct mscpd_scs_connection_info *disk)
+{
+    struct active_peer *peer = &runtime->peers[1];
+    uint64_t completed = peer->mscp_reads_completed;
+    struct pollfd worker = {
+        mscpd_storage_worker_notification_fd(runtime->units[1].worker), POLLIN, 0
+    };
+    for (unsigned i = 0U; i < 2U; ++i) {
+        struct mscpd_scs_block_descriptor descriptor;
+        submit_unit1_block(peer, disk, 510U + i, 0x20U, false);
+        if (!requested_buffer(0U, &descriptor)) {
+            CHECK(false);
+            return;
+        }
+        acknowledge_all_transmitted(peer);
+        CHECK(last_end_status(disk->remote_connection, 0xa0U) == -1);
+        return_compare_block(peer, descriptor, i == 0U ? 0x91U : 0x3cU, true);
+        CHECK(poll(&worker, 1U, 1000) == 1);
+        process_storage_completions(runtime, &runtime->units[1]);
+        CHECK(last_end_status(disk->remote_connection, 0xa0U) == (i == 0U ? 7 : 0));
+        CHECK(peer->mscp_reads_completed == completed);
+        CHECK(!runtime->failed && !peer->channel_close_requested);
+        CHECK(unit_read(runtime, 1U) == NULL && mscpd_mscp_target_outstanding(runtime->mscp) == 0U);
+        acknowledge_all_transmitted(peer);
+    }
+}
+
 static void exercise_compare_read(struct active_runtime *runtime,
     const struct mscpd_scs_connection_info *disk)
 {
@@ -2268,6 +2298,7 @@ static void test_active_multipeer(enum group_test mode)
         goto cleanup;
     }
     if (compare) {
+        exercise_host_compare(&runtime, &info1);
         exercise_compare_read(&runtime, &info1);
         if (mode == COMPARE_READ) {
             CHECK(compare_write_case(&runtime, &info1, unit1_fd, 0U));

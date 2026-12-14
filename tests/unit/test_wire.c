@@ -586,6 +586,37 @@ static void test_mscp_unit_characteristics(void)
     CHECK(error.offset == 50U);
 }
 
+static void test_compare_host_data(void)
+{
+    struct mscpd_mscp_message cmd = {0}, decoded;
+    struct mscpd_wire_error error;
+    uint8_t data[37] = {0};
+    struct mscpd_mut_span out = {data + 1U, 36U};
+    cmd.header.opcode = 0x20U;
+    cmd.header.modifier_status = 0x8300U;
+    cmd.wire_size = 32U;
+    cmd.has_transfer = true;
+    cmd.transfer.byte_count = 1025U;
+    cmd.transfer.buffer_offset = 7U;
+    cmd.transfer.buffer_name = 0x76543210U;
+    cmd.transfer.remote_connection = 0x81234567U;
+    cmd.transfer.logical_block = 0x90919293U;
+    CHECK(mscpd_mscp_encode(&cmd, out, &error) == MSCPD_WIRE_OK);
+    CHECK(data[9] == 0x20U && data[12] == 0x83U && data[13] == 1U && data[14] == 4U);
+    CHECK(mscpd_mscp_decode((struct mscpd_span){data + 1U, 32U}, &decoded, &error) == MSCPD_WIRE_OK);
+    CHECK(decoded.has_transfer && decoded.transfer.byte_count == 1025U);
+    CHECK(decoded.transfer.remote_connection == cmd.transfer.remote_connection);
+    CHECK(decoded.transfer.buffer_name == cmd.transfer.buffer_name);
+    CHECK(decoded.transfer.logical_block == cmd.transfer.logical_block);
+    CHECK(mscpd_mscp_decode((struct mscpd_span){data + 1U, 31U}, &decoded, &error) == MSCPD_WIRE_TRUNCATED);
+    cmd.is_end = true;
+    cmd.wire_size = 36U;
+    cmd.header.modifier_status = 0x0a01U;
+    CHECK(mscpd_mscp_encode(&cmd, out, &error) == MSCPD_WIRE_OK);
+    data[11] = 0U;
+    CHECK(mscpd_mscp_decode((struct mscpd_span){data + 1U, 36U}, &decoded, &error) == MSCPD_WIRE_INVALID);
+}
+
 static void test_block_lp(void)
 {
     struct test_bytes fixture;
@@ -721,6 +752,7 @@ int main(void)
     test_mscp();
     test_compare_error_datagram();
     test_mscp_unit_characteristics();
+    test_compare_host_data();
     test_block_lp();
     test_abi_and_ranges();
 

@@ -22,6 +22,7 @@
 #define MSCP_OP_CMPCD UINT8_C(0x11)
 #define MSCP_OP_ERASE UINT8_C(0x12)
 #define MSCP_OP_FLUSH UINT8_C(0x13)
+#define MSCP_OP_COMP UINT8_C(0x20)
 #define MSCP_OP_READ UINT8_C(0x21)
 #define MSCP_OP_WRITE UINT8_C(0x22)
 #define MSCP_OP_TERCO UINT8_C(0x30)
@@ -39,6 +40,9 @@
 #define MSCP_MD_NXUNT UINT16_C(0x0001)
 #define MSCP_MD_SPNDW UINT16_C(0x0001)
 #define MSCP_MD_IGNMF UINT16_C(0x0002)
+#define MSCP_MD_SEREC UINT16_C(0x0100)
+#define MSCP_MD_SECOR UINT16_C(0x0200)
+#define MSCP_MD_EXPRS UINT16_C(0x8000)
 #define MSCP_MD_CLSEX UINT16_C(0x2000)
 #define MSCP_MD_COMP UINT16_C(0x4000)
 #define MSCP_UF_RMVBL UINT16_C(0x0080)
@@ -72,6 +76,7 @@ struct request {
      * fetch the host buffer and compare it with a fresh read of the unit. */
     enum { COMPARE_NONE = 0, COMPARE_FETCH, COMPARE_CHECK } compare_phase;
     bool compare_retried;
+    bool suppress_recovery;
     bool own_error_log;
     uint16_t last_log_sequence;
 };
@@ -954,7 +959,15 @@ enum mscpd_mscp_target_status mscpd_mscp_target_host_detach(
 
 static bool modifier_supported(uint8_t opcode, uint16_t modifier)
 {
-    if ((opcode == MSCP_OP_READ || opcode == MSCP_OP_WRITE || opcode == MSCP_OP_ERASE)
+    if (opcode == MSCP_OP_READ || opcode == MSCP_OP_COMP) {
+        /* Express preserves disk order. There is no controller ECC layer. */
+        uint16_t allowed = MSCP_MD_CLSEX | MSCP_MD_EXPRS | MSCP_MD_SECOR | MSCP_MD_SEREC;
+        if (opcode == MSCP_OP_READ) {
+            allowed |= MSCP_MD_COMP;
+        }
+        return (modifier & (uint16_t)~allowed) == 0U;
+    }
+    if ((opcode == MSCP_OP_WRITE || opcode == MSCP_OP_ERASE)
         && (modifier & (uint16_t)~(MSCP_MD_COMP | MSCP_MD_CLSEX)) == 0U) {
         return true;
     }
@@ -977,7 +990,7 @@ static size_t transfer_end_size(uint8_t opcode)
 
 static bool unit_ordered(uint8_t opcode)
 {
-    return opcode == MSCP_OP_READ || opcode == MSCP_OP_WRITE
+    return opcode == MSCP_OP_COMP || opcode == MSCP_OP_READ || opcode == MSCP_OP_WRITE
         || opcode == MSCP_OP_FLUSH || opcode == MSCP_OP_ERASE
         || opcode == MSCP_OP_ONLIN || opcode == MSCP_OP_AVAIL
         || opcode == MSCP_OP_STUNT || opcode == MSCP_OP_DTACP
@@ -1262,7 +1275,7 @@ static enum mscpd_mscp_target_status handle_transfer(
     }
     if (!erase && !transfer_descriptor_valid(&command->transfer)) {
         basic_end(&emitted, command->header.command_reference, command->header.unit,
-            opcode, (uint16_t)(MSCP_ST_ICMD | UINT16_C(0x0c00)), 36U);
+            opcode, (uint16_t)(MSCP_ST_ICMD | UINT16_C(0x0c00)), transfer_end_size(opcode));
         emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
         return MSCPD_MSCP_TARGET_OK;
     }
@@ -1270,7 +1283,7 @@ static enum mscpd_mscp_target_status handle_transfer(
         basic_end(&emitted, command->header.command_reference, command->header.unit,
             opcode, (uint16_t)(MSCP_ST_ICMD
                 | (erase || command->transfer.logical_block <= unit->config.maximum_lbn
-                    ? UINT16_C(0x0c00) : UINT16_C(0x1c00))), 36U);
+                    ? UINT16_C(0x0c00) : UINT16_C(0x1c00))), transfer_end_size(opcode));
         emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
         return MSCPD_MSCP_TARGET_OK;
     }
@@ -1285,11 +1298,17 @@ static enum mscpd_mscp_target_status handle_transfer(
     request->byte_count = command->transfer.byte_count;
     request->chunk_bytes = request->byte_count;
     request->verify = (command->header.modifier_status & MSCP_MD_COMP) != 0U;
+    request->suppress_recovery = (command->header.modifier_status & MSCP_MD_SEREC) != 0U;
     request->logical_block = command->transfer.logical_block;
     request->remote_buffer_offset = command->transfer.buffer_offset;
     request->remote_buffer_name = command->transfer.buffer_name;
     request->remote_connection = command->transfer.remote_connection;
     request->progress = UINT32_MAX - 1U;
+    if (opcode == MSCP_OP_COMP) {
+        /* COMP fetches the host bytes once and never submits a write. */
+        fetch_for_compare(request, handle, action, context);
+        return MSCPD_MSCP_TARGET_OK;
+    }
     if (write && command->header.modifier_status == 0U) {
         unit->writes[unit->write_count++] = request;
     }
@@ -1535,6 +1554,7 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
         emit(MSCPD_MSCP_ACTION_SYNC_STORAGE, &emitted, action, context);
         return MSCPD_MSCP_TARGET_OK;
     }
+    case MSCP_OP_COMP:
     case MSCP_OP_READ:
     case MSCP_OP_WRITE:
     case MSCP_OP_ERASE:
@@ -1677,7 +1697,8 @@ static void log_compare_error(struct mscpd_mscp_target *target, struct request *
         .controller_hardware = MSCP_EMULATOR_MIN_HARDWARE_REVISION,
         .unit_software = 1U,
         .attempt = request->compare_retried ? 2U : 1U,
-        .continuing = !request->compare_retried && !request->abort_requested && !request->detached
+        .continuing = !request->compare_retried && !request->suppress_recovery
+            && !request->abort_requested && !request->detached
     };
     for (uint32_t i = 0U; i < target->config.maximum_hosts; ++i) {
         const struct host_state *host = &target->hosts[i];
@@ -1737,13 +1758,17 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
             if (result->bytes_transferred >= request->chunk_bytes) {
                 return MSCPD_MSCP_TARGET_INVALID;
             }
-            log_compare_error(target, request, unit, (uint32_t)result->bytes_transferred, &route);
+            /* A deliberate host comparison can differ without a device error. */
+            if (request->opcode != MSCP_OP_COMP) {
+                log_compare_error(target, request, unit, (uint32_t)result->bytes_transferred, &route);
+            }
         }
         if (request->detached) {
             release_request(target, request);
         } else if (request->abort_requested) {
             finish_abort(target, request, action, context);
-        } else if (!request->compare_retried) {
+        } else if (request->opcode != MSCP_OP_COMP
+                && !request->suppress_recovery && !request->compare_retried) {
             bool write = request->opcode == MSCP_OP_WRITE;
             request->compare_retried = true;
             request->compare_phase = COMPARE_NONE;
@@ -1753,7 +1778,12 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
                 write ? MSCPD_MSCP_ACTION_WRITE_TRANSFER : MSCPD_MSCP_ACTION_READ_STORAGE, action, context);
         } else {
             basic_end(&emitted, request->command_reference, request->unit,
-                request->opcode, MSCP_ST_COMP, transfer_end_size(request->opcode));
+                request->opcode, result->status == MSCPD_STORAGE_COMPARE_FAILED
+                    ? MSCP_ST_COMP : MSCP_ST_DRIVE, transfer_end_size(request->opcode));
+            if (result->status == MSCPD_STORAGE_COMPARE_FAILED) {
+                (void)mscpd_wire_write_le32((struct mscpd_mut_span){emitted.message,
+                    emitted.message_size}, 12U, (uint32_t)result->bytes_transferred);
+            }
             emitted.request = handle;
             emit_request_end(request, &emitted, action, context);
             release_request(target, request);
@@ -1783,6 +1813,7 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
     if (result->status != MSCPD_STORAGE_OK
         || result->bytes_transferred != request->chunk_bytes) {
         if (result->status == MSCPD_STORAGE_MEDIA_CHANGED
+            || (request->opcode == MSCP_OP_COMP && result->status == MSCPD_STORAGE_IO)
             || (unit->config.writable && (result->status == MSCPD_STORAGE_IO
                 || result->status == MSCPD_STORAGE_NO_SPACE
                 || result->status == MSCPD_STORAGE_SYNC_FAILED
@@ -1827,7 +1858,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
             return MSCPD_MSCP_TARGET_OK;
         }
     }
-    if (request->opcode == MSCP_OP_WRITE || request->opcode == MSCP_OP_FLUSH
+    if (request->opcode == MSCP_OP_COMP || request->opcode == MSCP_OP_WRITE
+        || request->opcode == MSCP_OP_FLUSH
         || request->opcode == MSCP_OP_ERASE) {
         basic_end(&emitted, request->command_reference, request->unit,
             request->opcode, MSCP_ST_SUCC, transfer_end_size(request->opcode));

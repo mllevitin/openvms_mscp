@@ -50,6 +50,7 @@ static const struct opcode_size *find_opcode(uint8_t opcode)
 static enum mscpd_wire_status validate_message_shape(
     uint8_t opcode,
     bool is_end,
+    uint16_t modifier_status,
     size_t wire_size,
     const uint8_t *wire,
     struct mscpd_wire_error *error
@@ -68,6 +69,12 @@ static enum mscpd_wire_status validate_message_shape(
     minimum = is_end ? entry->end_size : entry->command_size;
     if (minimum == 0U) {
         return fail(MSCPD_WIRE_UNSUPPORTED, 8U, error);
+    }
+    /* Packet errors use a 36-byte Invalid Command END. A normal READ
+     * or COMP completion, including an invalid range, is 32 bytes. */
+    if (is_end && (opcode == 0x20U || opcode == 0x21U)
+        && wire_size == 36U && (modifier_status & 0xffU) == 1U) {
+        return MSCPD_WIRE_OK;
     }
     if (wire_size < minimum) {
         return fail(MSCPD_WIRE_TRUNCATED, wire_size, error);
@@ -123,9 +130,11 @@ enum mscpd_wire_status mscpd_mscp_decode(
     if (!temporary.is_end && input.data[9] != 0U) {
         return fail(MSCPD_WIRE_INVALID, 9U, error);
     }
+    (void)mscpd_wire_read_le16(input, 10U, &temporary.header.modifier_status);
     status = validate_message_shape(
         temporary.header.opcode,
         temporary.is_end,
+        temporary.header.modifier_status,
         input.size,
         input.data,
         error
@@ -137,9 +146,8 @@ enum mscpd_wire_status mscpd_mscp_decode(
     (void)mscpd_wire_read_le16(input, 4U, &temporary.header.unit);
     (void)mscpd_wire_read_le16(input, 6U, &temporary.header.sequence_number);
     temporary.header.flags = input.data[9];
-    (void)mscpd_wire_read_le16(input, 10U, &temporary.header.modifier_status);
-    if ((temporary.header.opcode == 0x21U || temporary.header.opcode == 0x22U
-            || temporary.header.opcode == 0x12U)
+    if ((temporary.header.opcode == 0x20U || temporary.header.opcode == 0x21U
+            || temporary.header.opcode == 0x22U || temporary.header.opcode == 0x12U)
         && input.size >= MSCPD_MSCP_TRANSFER_SIZE) {
         temporary.has_transfer = true;
         (void)mscpd_wire_read_le32(input, 12U, &temporary.transfer.byte_count);
@@ -216,6 +224,7 @@ enum mscpd_wire_status mscpd_mscp_encode(
     status = validate_message_shape(
         value->header.opcode,
         value->is_end,
+        value->header.modifier_status,
         value->wire_size,
         NULL,
         error
@@ -226,8 +235,8 @@ enum mscpd_wire_status mscpd_mscp_encode(
     if (!value->is_end && value->header.flags != 0U) {
         return fail(MSCPD_WIRE_INVALID, 9U, error);
     }
-    if ((value->header.opcode == 0x21U || value->header.opcode == 0x22U
-            || value->header.opcode == 0x12U)
+    if ((value->header.opcode == 0x20U || value->header.opcode == 0x21U
+            || value->header.opcode == 0x22U || value->header.opcode == 0x12U)
         != value->has_transfer) {
         return fail(MSCPD_WIRE_INVALID, 12U, error);
     }
