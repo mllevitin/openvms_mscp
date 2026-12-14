@@ -17,6 +17,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+const struct mscpd_controller_identity mscpd_default_controller_identity = {
+    .hardware_type = "HS50",
+    .software_version = "V1.0",
+    .hardware_version = "            "
+};
+
 enum root_field {
     ROOT_VERSION = 1U << 0,
     ROOT_NETWORK = 1U << 1,
@@ -37,7 +43,10 @@ enum controller_field {
     CONTROLLER_NODE = 1U << 1,
     CONTROLLER_CLASS = 1U << 2,
     CONTROLLER_CREDITS = 1U << 3,
-    CONTROLLER_CONSOLE = 1U << 4
+    CONTROLLER_CONSOLE = 1U << 4,
+    CONTROLLER_HW_TYPE = 1U << 5,
+    CONTROLLER_SW_VERSION = 1U << 6,
+    CONTROLLER_HW_VERSION = 1U << 7
 };
 
 enum device_field {
@@ -257,6 +266,28 @@ static bool scalar_system_id(const yaml_node_t *node, uint8_t result[6])
     return (result[0] | result[1]) != 0U;
 }
 
+static bool hardware_version(const yaml_node_t *node,
+    struct mscpd_controller_identity *identity)
+{
+    const size_t length = sizeof(identity->hardware_version);
+
+    if (node->type != YAML_SCALAR_NODE || node->data.scalar.length != length * 2U) {
+        return false;
+    }
+    /* SHOW CLUSTER prints the most significant byte first. Reverse the
+     * octets, keeping the two hex digits of each octet together. */
+    for (size_t i = 0U; i < length; ++i) {
+        int high = hex_digit(node->data.scalar.value[2U * i]);
+        int low = hex_digit(node->data.scalar.value[2U * i + 1U]);
+
+        if (high < 0 || low < 0) {
+            return false;
+        }
+        identity->hardware_version[length - 1U - i] = (uint8_t)(high * 16 + low);
+    }
+    return true;
+}
+
 static bool node_name_valid(const char *name)
 {
     size_t length;
@@ -462,6 +493,31 @@ static bool parse_controller(
                 || !scalar_copy(value, config->node_name,
                     sizeof(config->node_name))
                 || !node_name_valid(config->node_name)) {
+                goto invalid;
+            }
+        } else if (strcmp(key, "hardware_type") == 0) {
+            char *type = config->identity.hardware_type;
+
+            if (!set_unique(&fields, CONTROLLER_HW_TYPE)
+                || !scalar_copy(value, type, sizeof(config->identity.hardware_type))
+                || strlen(type) != 4U || type[0] != 'H' || type[1] != 'S'
+                || !isdigit((unsigned char)type[2]) || !isdigit((unsigned char)type[3])) {
+                goto invalid;
+            }
+        } else if (strcmp(key, "software_version") == 0) {
+            char *version = config->identity.software_version;
+
+            if (!set_unique(&fields, CONTROLLER_SW_VERSION)
+                || !scalar_copy(value, version, sizeof(config->identity.software_version))
+                || strlen(version) != 4U || version[0] != 'V'
+                || !isdigit((unsigned char)version[1])
+                || (version[2] != '.' && !isdigit((unsigned char)version[2]))
+                || !isdigit((unsigned char)version[3])) {
+                goto invalid;
+            }
+        } else if (strcmp(key, "hardware_version") == 0) {
+            if (!set_unique(&fields, CONTROLLER_HW_VERSION)
+                || !hardware_version(value, &config->identity)) {
                 goto invalid;
             }
         } else if (strcmp(key, "allocation_class") == 0) {
@@ -843,6 +899,7 @@ enum mscpd_config_status mscpd_config_load_text(
     }
     memset(config, 0, sizeof(*config));
     config->mscp_credits = MSCPD_MSCP_CREDITS_DEFAULT;
+    config->identity = mscpd_default_controller_identity;
     valid = parse_document(&document, config, error);
     yaml_document_delete(&document);
     yaml_parser_delete(&parser);

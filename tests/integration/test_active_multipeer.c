@@ -4045,14 +4045,36 @@ static void test_advertised_identity(void)
         open_nisca(&runtime.peers[n], 10U);
     }
     memcpy(runtime.options.unix_release, "10.1", 4U);
-    for (unsigned int mode = 0; mode < 2; ++mode) {
-        runtime.options.unix_node = mode != 0U;
+    for (unsigned int mode = 0; mode < 3; ++mode) {
+        const bool custom = mode == 1U;
+        const bool member = mode == 2U;
+        static const uint8_t hw[12] = {
+            0x11U, 0x12U, 0x13U, 0x14U, 0x15U, 0x16U,
+            0x17U, 0x18U, 0x19U, 0x1aU, 0x1bU, 0x1cU
+        };
+        runtime.options.unix_node = member;
+        if (custom) {
+            static const char yaml[] =
+                "version: 1\nnetwork: {interface: en0, group: 1, accept_cluster_peers: 2}\n"
+                "authorization: {password_file: /etc/mscpd/password}\n"
+                "controller: {profile: cmdnas-hsc, node_name: HSC001, allocation_class: 1, "
+                "console: true, hardware_type: HS70, software_version: V394, "
+                "hardware_version: '1c1B1a191817161514131211'}\n"
+                "devices: [{service: mscp, unit: 1, access: read-only, "
+                "backend: {type: file-image, path: /var/lib/mscpd/unit1.img}}]\n";
+            struct mscpd_config_error config_error;
+
+            CHECK(mscpd_config_load_text(yaml, sizeof(yaml) - 1U, &runtime.options.loaded_config,
+                &config_error) == MSCPD_CONFIG_OK);
+            CHECK(strcmp(runtime.options.loaded_config.controller_profile, "cmdnas-hsc") == 0);
+        }
+        /* The Unix member must ignore even a previously loaded HSC identity. */
         for (size_t n = 0; n < runtime.peer_count; ++n) {
             struct active_peer *peer = &runtime.peers[n];
             CHECK(build_cc_frame(peer, MSCPD_CC_HELLO, true, frame, &size));
             CHECK(mscpd_nisca_decode_envelope((struct mscpd_span){frame, size}, &envelope, &error) == MSCPD_WIRE_OK);
             CHECK(mscpd_nisca_decode_cc15(envelope.body, &cc, &error) == MSCPD_WIRE_OK);
-            CHECK(cc.node_hardware_type == (mode ? 4U : 16U));
+            CHECK(cc.node_hardware_type == (member ? 4U : 16U));
             captured_count = 0;
             CHECK(send_ppd(peer, n == 0 ? MSCPD_PPD_START : MSCPD_PPD_STACK));
             CHECK(captured_count == 1U);
@@ -4065,9 +4087,15 @@ static void test_advertised_identity(void)
             CHECK(mscpd_ppc_decode(tr.ppc, &ppc, &error) == MSCPD_WIRE_OK);
             CHECK(mscpd_ppd_decode_start(ppc.payload, &start, &error) == MSCPD_WIRE_OK);
             CHECK(start.software_incarnation != 0U && start.software_incarnation == runtime.ppd_incarnation);
-            CHECK(memcmp(start.hardware_type, mode ? "X64 " : "HS50", 4) == 0);
-            CHECK(memcmp(start.software_type, mode ? ACTIVE_UNIX_SOFTWARE : "HSC ", 4) == 0);
-            CHECK(memcmp(start.software_version, mode ? "10.1" : "V1.0", 4) == 0);
+            CHECK(memcmp(start.hardware_type, member ? "X64 " : custom ? "HS70" : "HS50", 4) == 0);
+            CHECK(memcmp(start.software_type, member ? ACTIVE_UNIX_SOFTWARE : "HSC ", 4) == 0);
+            CHECK(memcmp(start.software_version, member ? "10.1" : custom ? "V394" : "V1.0", 4) == 0);
+            CHECK(memcmp(start.hardware_version, custom ? hw : (const uint8_t *)"            ", 12U) == 0);
+            if (custom) {
+                dup_connected(peer, (struct mscpd_scs_handle){0});
+                CHECK(strcmp(peer->dup.server.program.model, "HS70") == 0);
+                CHECK(strcmp(peer->dup.server.program.version, "V394") == 0);
+            }
         }
     }
     captured_count = 0;

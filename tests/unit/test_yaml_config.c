@@ -98,6 +98,9 @@ static void test_current_config(void)
     CHECK(strcmp(config.node_name, "HSC001") == 0);
     CHECK(config.allocation_class == 17U);
     CHECK(config.mscp_credits == 8U);
+    CHECK(strcmp(config.identity.hardware_type, "HS50") == 0);
+    CHECK(strcmp(config.identity.software_version, "V1.0") == 0);
+    CHECK(memcmp(config.identity.hardware_version, "            ", 12U) == 0);
     CHECK(!config.console);
     CHECK(config.device_count == 2U);
     CHECK(config.devices[0].service == MSCPD_CONFIG_SERVICE_MSCP);
@@ -109,6 +112,48 @@ static void test_current_config(void)
     CHECK(config.devices[1].access == MSCPD_CONFIG_ACCESS_READ_ONLY);
     CHECK(config.devices[1].backend == MSCPD_CONFIG_BACKEND_BLOCK_DEVICE);
     CHECK(mscpd_config_validate_runtime(&config, &error) == MSCPD_CONFIG_OK);
+}
+
+static void test_controller_identity(void)
+{
+    static const char *const bad[] = {
+        "  hardware_type: HS7\n", "  hardware_type: HS700\n",
+        "  hardware_type: HSC5\n", "  hardware_type: hs50\n",
+        "  hardware_type: HS0X\n", "  hardware_type: [HS70]\n",
+        "  hardware_type: HS70\n  hardware_type: HS70\n",
+        "  software_version: V12\n", "  software_version: V1.00\n",
+        "  software_version: V1.A\n", "  software_version: V...\n",
+        "  software_version: X123\n", "  software_version: v394\n",
+        "  software_version: V394\n  software_version: V860\n",
+        "  hardware_version: ''\n", "  hardware_version: [0]\n",
+        "  hardware_version: '00000000000000000000000'\n",
+        "  hardware_version: '0000000000000000000000000'\n",
+        "  hardware_version: '00000000000000000000000G'\n",
+        "  hardware_version: '000000000000000000000000'\n"
+        "  hardware_version: '111111111111111111111111'\n"
+    };
+    struct mscpd_config config;
+    struct mscpd_config_error error;
+    const char *devices = strstr(current_config, "devices:");
+    char text[sizeof(current_config) + 160U];
+
+    for (size_t i = 0U; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        int size = snprintf(text, sizeof(text), "%.*s%s%s",
+            (int)(devices - current_config), current_config, bad[i], devices);
+        CHECK(size > 0 && (size_t)size < sizeof(text));
+        expect_failure(text, MSCPD_CONFIG_SCHEMA);
+    }
+    (void)snprintf(text, sizeof(text), "%.*s  hardware_version: '000000000000000000000000'\n%s",
+        (int)(devices - current_config), current_config, devices);
+    CHECK(load(text, &config, &error) == MSCPD_CONFIG_OK);
+    CHECK(memcmp(config.identity.hardware_version, (uint8_t[12]){0}, 12U) == 0);
+    CHECK(strcmp(config.identity.hardware_type, "HS50") == 0);
+    CHECK(strcmp(config.identity.software_version, "V1.0") == 0);
+    (void)snprintf(text, sizeof(text), "%.*s  software_version: V8.6\n%s",
+        (int)(devices - current_config), current_config, devices);
+    CHECK(load(text, &config, &error) == MSCPD_CONFIG_OK);
+    CHECK(strcmp(config.identity.software_version, "V8.6") == 0);
+    CHECK(memcmp(config.identity.hardware_version, "            ", 12U) == 0);
 }
 
 static void test_disk_credits(void)
@@ -312,6 +357,7 @@ static void test_file_loading(void)
 int main(void)
 {
     test_current_config();
+    test_controller_identity();
     test_disk_credits();
     test_console();
     test_reserved_types();

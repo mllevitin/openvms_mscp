@@ -410,10 +410,13 @@ static time_t active_start_seconds;
 #define ACTIVE_UNIX_SOFTWARE "LNUX"
 #endif
 
-/* The controller identity mscpd announces in PPD START; VMS shows it in
- * SHOW CLUSTER, and the console's SHOW SYSTEM repeats it. */
-static const char controller_hardware_type[] = "HS50";
-static const char controller_software_version[] = "V1.0";
+/* Direct CLI launches have no YAML configuration. */
+static const struct mscpd_controller_identity *controller_identity(
+    const struct active_options *options)
+{
+    return options->loaded_config.version == 0U ? &mscpd_default_controller_identity
+        : &options->loaded_config.identity;
+}
 
 /* Keep the printable part of a space-padded PPD node name. */
 static void remember_node_name(
@@ -578,8 +581,8 @@ static void dup_connected(
     memset(&program, 0, sizeof(program));
     program.node_name = runtime->options.node_name != NULL
         ? runtime->options.node_name : "";
-    program.model = controller_hardware_type;
-    program.version = controller_software_version;
+    program.model = controller_identity(&runtime->options)->hardware_type;
+    program.version = controller_identity(&runtime->options)->software_version;
     memcpy(program.system_id, runtime->options.local_scs_system_id, 6U);
     program.boot_seconds = (uint64_t)active_start_seconds;
     program.status = dup_status;
@@ -2254,6 +2257,8 @@ static bool send_ppd(struct active_peer *active_peer, uint16_t type)
         }
         payload_size = 4U;
     } else {
+        const struct mscpd_controller_identity *identity = controller_identity(&runtime->options);
+
         value.type = type;
         memcpy(value.system_id, runtime->options.local_scs_system_id, 6U);
         value.protocol = 1U;
@@ -2261,10 +2266,14 @@ static bool send_ppd(struct active_peer *active_peer, uint16_t type)
         value.max_message = ACTIVE_PPD_MAX_MESSAGE;
         memcpy(value.software_type, runtime->options.unix_node ? ACTIVE_UNIX_SOFTWARE : "HSC ", 4U);
         memcpy(value.software_version, runtime->options.unix_node
-            ? runtime->options.unix_release : controller_software_version, 4U);
+            ? runtime->options.unix_release : identity->software_version, 4U);
         value.software_incarnation = runtime->ppd_incarnation;
-        memcpy(value.hardware_type, runtime->options.unix_node ? "X64 " : controller_hardware_type, 4U);
-        memset(value.hardware_version, ' ', sizeof(value.hardware_version));
+        memcpy(value.hardware_type, runtime->options.unix_node ? "X64 " : identity->hardware_type, 4U);
+        if (runtime->options.unix_node) {
+            memset(value.hardware_version, ' ', sizeof(value.hardware_version));
+        } else {
+            memcpy(value.hardware_version, identity->hardware_version, sizeof(value.hardware_version));
+        }
         memset(value.node_name, ' ', sizeof(value.node_name));
         memcpy(value.node_name, runtime->options.node_name,
             strlen(runtime->options.node_name));
@@ -4085,7 +4094,7 @@ static void update_ppd_open(struct active_peer *active_peer)
         (void)printf("time_ms=%" PRIu64
             " layer=ppd peer=%zu action=path_open role=%s hwtype=%s swtype=%s\n",
             runtime->now_ms, active_peer->index, runtime->options.unix_node ? "Unix" : "HSC",
-            runtime->options.unix_node ? "X64" : controller_hardware_type,
+            runtime->options.unix_node ? "X64" : controller_identity(&runtime->options)->hardware_type,
             runtime->options.unix_node ? ACTIVE_UNIX_SOFTWARE : "HSC");
         if ((runtime->options.scs_probe || runtime->options.mscp_enabled
                 || runtime->options.tmscp_enabled)

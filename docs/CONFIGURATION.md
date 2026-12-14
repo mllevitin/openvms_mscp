@@ -28,6 +28,9 @@ default. The file paths in this document are examples.
 | `network.scs_system_id` | No | Six hexadecimal octets in wire order, separated by colons. At least one of the first two octets must be nonzero. By default the last two octets of the interface MAC are used as the first two SCS octets and the remaining four are zero. For example, a MAC ending in `34:12` gives `34:12:00:00:00:00`. Use an override when the default would collide, is invalid, or must remain stable across adapter changes. |
 | `controller.profile` | Yes | Use `cmdnas-hsc` for the existing EMULA disk service or `hsc50` for native HSC disk addresses. See [Disk profiles](#disk-profiles). |
 | `controller.node_name` | Yes | PPD controller name, 1–7 uppercase ASCII letters, digits, dollar signs, or underscores. Choose a unique name within the cluster. |
+| `controller.hardware_type` | No | Four characters, `HS` followed by two decimal digits. Default `HS50`. |
+| `controller.software_version` | No | Four characters, `Vddd` or `Vd.d` with decimal digits. Default `V1.0`. |
+| `controller.hardware_version` | No | Exactly 24 hexadecimal digits in [SHOW CLUSTER order](#controller-display-fields), case insensitive. Omission preserves the original twelve space bytes. |
 | `controller.allocation_class` | Yes | Allocation class, 1–255. It contributes to the cluster-wide device name. For example, class 17 and disk unit 1 give `$17$DUA1:`. Check names for collisions before starting the service. |
 | `controller.mscp_credits` | No | Initial SCS credits granted to each `MSCP$DISK` connection. Range 2–128, default 8. Each credit allows one disk command awaiting a reply. The server grants credits when a client connects and returns them as it replies. Clients sharing a disk can contribute to the same group of up to 16 ready writes. A group can also contain a single write. |
 | `controller.console` | No | `true` serves the HSC console that VMS reaches with `SET HOST/HSC`, over the `MSCP$DUP` service. Default `false`. See the operations guide. |
@@ -36,6 +39,48 @@ The Ethernet source MAC comes from `network.interface`. An explicit SCS ID
 changes the controller's logical identity, while the NIC retains its MAC. YAML
 uses dynamic peer discovery. Static remote address triplets are available only
 in the direct diagnostic CLI.
+
+### Controller display fields
+
+Set the following optional fields inside the existing `controller` mapping.
+Both disk profiles accept them. The example shows how to read the positions.
+The byte values are illustrative.
+
+```yaml
+  hardware_type: "HS70"
+  software_version: "V394"
+  hardware_version: "000000000000000012345678"
+```
+
+| SHOW CLUSTER field | Example display |
+| --- | --- |
+| HW_TYPE | `HS70` |
+| SOFTWARE | `HSC V394` |
+| HW_VERS | `000000000000000012345678` |
+
+Read the 24 digits as six groups of four, from requestor 7 at the left to
+requestor 2 at the right. In each group the first two digits are the type
+byte and the next two are the microcode revision. In this example positions
+7 through 4 are absent, position 3 contains `12 34` and position 2 contains
+`56 78`. Copy the displayed value directly. The parser reverses the twelve
+octets for PPD START and STACK, preserving the digits within each byte.
+Omitting the field sends twelve spaces (`202020202020202020202020`).
+An explicit string of 24 zeros advertises six absent requestors.
+
+The controller still announces software type `HSC`. These labels leave
+the NISCA hardware code, SCS system ID, allocation class, unit addressing,
+MSCP model and Unix cluster membership unchanged. They do not instantiate
+physical requestor modules. With `console: true`, `SHOW SYSTEM` under
+`SET HOST/HSC` repeats the hardware type and software version.
+`SHOW REQUESTORS` still lists no physical modules.
+
+To inspect the labels, use `SHOW CLUSTER/CONTINUOUS` and enter
+`ADD HW_TYPE` and `ADD HW_VERS`. Widen the terminal if necessary.
+OpenVMS VAX 7.3 and Alpha 8.3 displayed the supplied values in testing.
+The [original report](https://github.com/mllevitin/openvms_mscp/issues/7)
+describes viewers on Alpha 8.4-2L2 and x86-64 9.2-3 showing their own
+software version. Check the console before assuming that a displayed
+version is the value sent by the controller.
 
 ### Authorization
 

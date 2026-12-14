@@ -34,6 +34,25 @@ controller:
   # PPD node name: 1..7 uppercase letters, digits, '$', or '_'.
   node_name: "HSC001"
 
+  # Optional labels for SHOW CLUSTER and the HSC console. These do not
+  # select the disk profile, change the system ID or enable extra hardware.
+  # HW_TYPE is HS followed by two digits. Default HS50.
+  # hardware_type: "HS70"
+  # HSC software version is Vddd or Vd.d where d is a digit. Default V1.0.
+  # software_version: "V394"
+
+  # Optional HW_VERS. Copy exactly 24 hex digits in SHOW CLUSTER order.
+  # Keep leading zeros and omit separators. Do not reverse the bytes.
+  # Requestor      7    6    5    4    3    2
+  # Layout       TTVV TTVV TTVV TTVV TTVV TTVV
+  # Example      0000 0000 0000 0000 1234 5678
+  # TT = hardware type byte, VV = microcode revision byte, 0000 = absent.
+  # Example only: requestor 3 has type 12 and revision 34 (both hex).
+  # The example bytes are illustrative, not verified board identifiers.
+  # hardware_version: "000000000000000012345678"
+  # Omit for the original 12 spaces (202020202020202020202020 on screen).
+  # Set "000000000000000000000000" to show six empty positions.
+
   # MSCP allocation class used in cluster-wide device names, range 1..255.
   allocation_class: 17
 
