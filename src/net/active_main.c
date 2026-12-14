@@ -263,6 +263,7 @@ struct active_peer {
     struct mscpd_scs_handle outbound_connection;
     bool outbound_verified;
     bool outbound_closed;
+    bool remote_disconnect;
     uint64_t scs_directory_connections;
     uint64_t scs_disk_connections;
     uint64_t scs_tape_connections;
@@ -3768,11 +3769,15 @@ static bool opens_remote_service(const struct active_options *options)
 
 static uint32_t member_csid(const struct active_peer *peer);
 
-static struct mscpd_cluster_connect initial_offer(const struct active_options *options)
+/* Both directions of a CM connection offer the same receive credits.
+ * SCS returns consumed credits immediately, with no flow cushion. */
+#define CLUSTER_RECEIVE_CREDITS 10U
+
+static struct mscpd_cluster_connect initial_offer(void)
 {
     return (struct mscpd_cluster_connect){
         .eco = 1U, .version = 27U, .kind = MSCPD_CM_INITIAL,
-        .ack_limit = options->lock_name != NULL ? 1U : 3U, .cluster_version = 6U
+        .ack_limit = (4U * CLUSTER_RECEIVE_CREDITS) / 5U, .cluster_version = 6U
     };
 }
 
@@ -3846,7 +3851,7 @@ static bool local_reconnect(const struct active_peer *peer, struct mscpd_cluster
         || !recovering_same_member(peer)) {
         return false;
     }
-    *offer = initial_offer(&peer->runtime->options);
+    *offer = initial_offer();
     offer->kind = MSCPD_CM_RECONNECT;
     offer->cluster_flags = MSCPD_CM_CLUSTER_MEMBER;
     offer->connection_flags = MSCPD_CM_PEER_MEMBER;
@@ -3892,10 +3897,10 @@ static uint16_t accept_member_connect(void *context, const uint8_t process[16],
 
 static bool enable_member_listener(struct mscpd_scs_session_config *config, struct active_peer *peer)
 {
-    struct mscpd_cluster_connect offer = initial_offer(&peer->runtime->options);
+    struct mscpd_cluster_connect offer = initial_offer();
     uint8_t info[MSCPD_CLUSTER_CONNECT_SIZE];
     return mscpd_cluster_encode_connect(&offer, (struct mscpd_mut_span){info, sizeof(info)}) == MSCPD_WIRE_OK
-        && mscpd_scs_session_config_enable_cluster(config, 10U, 0U, info, accept_member_connect, peer);
+        && mscpd_scs_session_config_enable_cluster(config, CLUSTER_RECEIVE_CREDITS, 0U, info, accept_member_connect, peer);
 }
 
 static bool open_remote_service(struct active_peer *peer)
@@ -3918,7 +3923,7 @@ static bool open_remote_service(struct active_peer *peer)
         } else {
             *link = (struct mscpd_cluster_initial){
                 .local_max_message = ACTIVE_PPD_MAX_MESSAGE, .remote_max_message = ACTIVE_PPD_MAX_MESSAGE,
-                .local = initial_offer(options)
+                .local = initial_offer()
             };
             if (peer->runtime->admission && peer->runtime->admission->phase == MSCPD_JOIN_REBUILD) {
                 link->local.cluster_flags = MSCPD_CM_CLUSTER_MEMBER;
@@ -3934,7 +3939,7 @@ static bool open_remote_service(struct active_peer *peer)
             memcpy(link->remote_system, peer->remote_scs_system_id, sizeof(link->remote_system));
         }
         link->outbound_pending = true;
-        open.credit = 10U;
+        open.credit = CLUSTER_RECEIVE_CREDITS;
         open.minimum_credit = 0U;
         memcpy(open.local_process, "VMS$VAXcluster  ", sizeof(open.local_process));
         memcpy(open.remote_process, open.local_process, sizeof(open.remote_process));
@@ -4681,7 +4686,7 @@ static bool defer_enter(struct active_peer *candidate)
         || (!mscpd_join_recovered(view) && view->rebuild_type && !candidate->cm_status.lock_directory_weight))
         return true;
 
-    struct mscpd_cluster_connect local = initial_offer(&runtime->options);
+    struct mscpd_cluster_connect local = initial_offer();
     uint32_t candidate_votes = 0U;
     for (size_t i = 0; i < runtime->peer_count; ++i) {
         const struct active_peer *p = &runtime->peers[i];
@@ -5905,10 +5910,35 @@ static bool directory_message(struct active_peer *peer, struct mscpd_span input,
     return status == MSCPD_WIRE_OK && send_cm_message(peer, bytes);
 }
 
+/* Two members may leave together. After our acknowledged release, a peer
+ * that already closed its CM connection has no remaining work to replay if
+ * it confirmed every message except cumulative ACKs. Let SCS finish its
+ * disconnect handshake before retiring this path. */
+static void finish_departing_peer(struct active_peer *peer)
+{
+    struct active_runtime *runtime = peer->runtime;
+    if (!peer->remote_disconnect || !peer->reconnect_deadline_ms || !runtime->admission_released
+        || runtime->lock_phase != LOCK_DONE || !mscpd_join_recovered(runtime->admission)
+        || peer->cluster_link.connected || peer->cm_stream.replay_remaining) return;
+    struct mscpd_scs_connection_info info;
+    if (mscpd_scs_session_connection_info(peer->scs, peer->outbound_connection, &info)) return;
+    const struct mscpd_cm_stream *stream = &peer->cm_stream;
+    for (size_t i = 0; i < stream->count; ++i) {
+        const uint8_t *bytes = stream->saved[(stream->head + i) % stream->capacity];
+        struct mscpd_cluster_header header;
+        if (mscpd_cluster_decode_header((struct mscpd_span){bytes, MSCPD_CLUSTER_P27_MESSAGE_SIZE},
+                &header) != MSCPD_WIRE_OK || header.facility != 4U || header.response || header.response_id)
+            return;
+    }
+    peer->outbound_closed = true;
+    peer->reconnect_deadline_ms = 0U;
+}
+
 static bool disconnect_members(struct active_runtime *runtime)
 {
     for (size_t i = 0U; i < runtime->peer_count; ++i) {
-        const struct active_peer *p = &runtime->peers[i];
+        struct active_peer *p = &runtime->peers[i];
+        finish_departing_peer(p);
         if ((!stop_requested && p->reconnect_deadline_ms) || p->cm_stream.replay_remaining) {
             return true;
         }
@@ -5917,6 +5947,13 @@ static bool disconnect_members(struct active_runtime *runtime)
         struct active_peer *p = &runtime->peers[i];
         if (p->outbound_verified || !p->cluster_link.connected) {
             continue;
+        }
+        /* Return the last cumulative ACK to each peer before closing. */
+        if (p->cm_stream.received != p->cm_stream.last_ack_sent) {
+            uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
+            if (mscpd_cm_ack(&p->cm_stream, (struct mscpd_mut_span){bytes, sizeof(bytes)}) != MSCPD_WIRE_OK
+                || !send_cm_message(p, bytes)) return false;
+            if (p->cm_stream.replay_remaining) return true;
         }
         p->outbound_verified = true;
         if (mscpd_scs_session_disconnect(p->scs, p->outbound_connection, 0U, runtime->now_ms,
@@ -6053,7 +6090,7 @@ static bool receive_candidate_message(struct active_peer *peer, struct mscpd_spa
         runtime->reservation_until_ms = 0U;
     }
     complete_release_ack(peer, previous_ack, header.acknowledged);
-    if (mscpd_cm_ack_due(&peer->cm_stream, peer->cm_offer.ack_limit) || runtime->admission_released) {
+    if (mscpd_cm_ack_due(&peer->cm_stream, peer->cm_offer.ack_limit)) {
         uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
         if (mscpd_cm_ack(&peer->cm_stream, (struct mscpd_mut_span){bytes, sizeof(bytes)}) != MSCPD_WIRE_OK
             || !send_cm_message(peer, bytes)) {
@@ -6110,6 +6147,7 @@ static bool finish_reconnect(struct active_peer *peer, const struct mscpd_scs_ac
     peer->cluster_link.connected = true;
     peer->outbound_connection = action->handle;
     peer->reconnect_deadline_ms = 0U;
+    peer->remote_disconnect = false;
     peer->cm_offer = offer;
     if (!observe_member_quorum(peer->runtime)) return false;
     (void)printf("layer=cluster node=%s action=reconnected csid=%08" PRIx32
@@ -6170,6 +6208,7 @@ static bool tick_quorum_disk(struct active_runtime *runtime)
 
 static bool tick_member(struct active_peer *peer)
 {
+    finish_departing_peer(peer);
     if (peer->reconnect_deadline_ms) {
         if (peer->runtime->now_ms >= peer->reconnect_deadline_ms) {
             (void)fprintf(stderr, "layer=cluster node=%s action=long_break_recovery_required\n", peer->remote_node_name);
@@ -6233,6 +6272,7 @@ static bool handle_cluster_connect(struct active_peer *peer, const struct mscpd_
                 peer->remote_node_name, (unsigned int)offer.version, (unsigned int)offer.eco,
                 (unsigned int)offer.members, (unsigned int)offer.quorum);
             peer->outbound_connection = action->handle;
+            peer->remote_disconnect = false;
             peer->cluster_link.open_incarnation = peer->remote_ppd_incarnation;
             peer->cm_offer = offer;
             if (peer->runtime->options.cluster_probe == CLUSTER_JOIN) {
@@ -6287,6 +6327,7 @@ static bool handle_cluster_connect(struct active_peer *peer, const struct mscpd_
         peer->cluster_link.connected = false;
         if (!observe_member_quorum(peer->runtime)) return false;
         if (!peer->runtime->shutting_down && !peer->outbound_verified && recovering_same_member(peer)) {
+            peer->remote_disconnect = action->status == MSCPD_SCS_SESSION_OK;
             wait_for_member(peer);
             return true;
         }

@@ -412,6 +412,24 @@ waiter kept its place, received EX from the same Linux CSID after release,
 and verified the 16-byte value. Both OpenVMS systems also reported all
 four systems as members in a separate merge on the same Unix code.
 
+### CM acknowledgments and orderly exit
+
+The Unix member offers ten SCS receive credits on each CM connection.
+Its CONNECT message sets the cumulative acknowledgment threshold to eight
+(four fifths of the receive credits). This threshold is the same for
+directory service and lock operations. A peer can also acknowledge earlier
+by sending its next CM message.
+
+After releasing its last process lock, the Unix probe waits for the
+master's CM acknowledgment to cover the DEQUEUE sequence. There is no
+deadline for a healthy, idle peer to acknowledge a message below its
+threshold. Before disconnecting, the probe sends each connected peer any
+remaining cumulative acknowledgment. Two members can then leave together.
+A member that has finished releasing its lock can retire a peer that already
+closed its SCS connection once every substantive outgoing message on that
+connection is acknowledged. A pending release, queued replay, or broken
+connection still follows CM recovery.
+
 ### Waiting for an OpenVMS lock from Unix
 
 The active client accepts `--cluster-join --cluster-wait-ex NAME` for a

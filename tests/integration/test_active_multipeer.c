@@ -3797,7 +3797,7 @@ static void test_incoming_enter(void)
     member->remote_scs_system_id[0] = 7U;
     member->cm_has_status = candidate->cm_has_status = true;
     member->cluster_link.connected = candidate->cluster_link.connected = true;
-    member->cm_offer = initial_offer(&runtime.options);
+    member->cm_offer = initial_offer();
     member->cm_status.node_votes = 1U;
     view.members[1].csid = UINT32_C(0x10001);
     view.members[1].identity.incarnation = 9U;
@@ -3991,7 +3991,7 @@ static void test_candidate_disconnect_keeps_member(void)
     peer->cluster_link = (struct mscpd_cluster_initial){
         .local_system = {1U}, .remote_system = {2U},
         .local_max_message = ACTIVE_PPD_MAX_MESSAGE, .remote_max_message = ACTIVE_PPD_MAX_MESSAGE,
-        .local = initial_offer(&runtime->options), .connected = true, .open_incarnation = 42U
+        .local = initial_offer(), .connected = true, .open_incarnation = 42U
     };
     peer->outbound_connection = (struct mscpd_scs_handle){3U, 1U};
     struct mscpd_scs_action close = {.type = MSCPD_SCS_ACTION_DISCONNECTED,
@@ -4004,7 +4004,7 @@ static void test_candidate_disconnect_keeps_member(void)
 
     uint8_t bytes[16], reply[16];
     static const uint8_t process[16] = "VMS$VAXcluster  ";
-    struct mscpd_cluster_connect offer = initial_offer(&runtime->options);
+    struct mscpd_cluster_connect offer = initial_offer();
     CHECK(mscpd_cluster_encode_connect(&offer, (struct mscpd_mut_span){bytes, sizeof(bytes)}) == MSCPD_WIRE_OK);
     CHECK(accept_member_connect(peer, process, bytes, reply) == 0U && peer->incoming_pending);
 
@@ -4026,6 +4026,47 @@ static void test_candidate_disconnect_keeps_member(void)
     peer->cluster_link.connected = true;
     process_scs_action(peer, &close);
     CHECK(!runtime->failed && peer->reconnect_deadline_ms == 3000U && peer->cm_stream.received == 9U);
+    free(runtime);
+}
+
+static void test_departing_member_with_closed_peer(void)
+{
+    struct active_runtime *runtime = calloc(1U, sizeof(*runtime));
+    CHECK(runtime != NULL);
+    if (!runtime) return;
+    struct mscpd_join view = {.phase = MSCPD_JOIN_REBUILD, .released_step = 12U};
+    runtime->admission = &view;
+    runtime->admission_released = true;
+    runtime->lock_phase = LOCK_DONE;
+    struct active_peer *peer = &runtime->peers[0];
+    peer->runtime = runtime;
+    peer->reconnect_deadline_ms = 3000U;
+    finish_departing_peer(peer);
+    CHECK(!peer->outbound_closed && peer->reconnect_deadline_ms == 3000U);
+
+    peer->remote_disconnect = true;
+    runtime->lock_phase = LOCK_DEQUEUING;
+    finish_departing_peer(peer);
+    CHECK(!peer->outbound_closed);
+    runtime->lock_phase = LOCK_DONE;
+    uint8_t saved[2][MSCPD_CLUSTER_P27_MESSAGE_SIZE] = {{0U}};
+    struct mscpd_cm_stream *stream = &peer->cm_stream;
+    stream->capacity = 2U;
+    stream->head = 1U;
+    stream->count = 2U;
+    stream->saved = saved;
+    CHECK(mscpd_cm_ack(stream, (struct mscpd_mut_span){saved[1], sizeof(saved[1])}) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cm_first_enter(stream, (struct mscpd_mut_span){saved[0], sizeof(saved[0])}) == MSCPD_WIRE_OK);
+    finish_departing_peer(peer);
+    CHECK(!peer->outbound_closed);
+    CHECK(mscpd_cm_ack(stream, (struct mscpd_mut_span){saved[0], sizeof(saved[0])}) == MSCPD_WIRE_OK);
+    stream->replay_remaining = 1U;
+    finish_departing_peer(peer);
+    CHECK(!peer->outbound_closed);
+    stream->replay_remaining = 0U;
+    finish_departing_peer(peer);
+    CHECK(peer->outbound_closed && peer->reconnect_deadline_ms == 0U);
+    CHECK(initial_offer().ack_limit == 8U);
     free(runtime);
 }
 
@@ -4143,6 +4184,7 @@ int main(void)
     test_incoming_enter();
     test_incoming_member_reconnect();
     test_candidate_disconnect_keeps_member();
+    test_departing_member_with_closed_peer();
     test_master_directory_registration();
     test_grant_after_conversion_cancel();
     test_remote_process_lock();
