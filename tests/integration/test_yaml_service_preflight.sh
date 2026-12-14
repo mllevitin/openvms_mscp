@@ -26,6 +26,49 @@ sed -e "s|/etc/mscpd/cluster-password|$test_dir/password|" \
     -e "s|/var/lib/mscpd/unit7.img|$test_dir/unit7.img|" \
     "$example" > "$test_dir/mscpd.yaml"
 
+expect_failure() {
+    if "$runtime" --config "$test_dir/mscpd.yaml" --preflight-config > "$test_dir/out" 2> "$test_dir/err"; then
+        echo "Expected preflight to reject $1" >&2
+        exit 1
+    fi
+    grep -Fq "$1" "$test_dir/err"
+    grep -Fq "$2" "$test_dir/err"
+    if grep -Fq 'testpass' "$test_dir/out" "$test_dir/err"; then
+        echo "Password contents in diagnostics" >&2
+        exit 1
+    fi
+}
+
+mv "$test_dir/password" "$test_dir/saved"
+expect_failure "$test_dir/password" 'Cannot open cluster password file'
+mv "$test_dir/saved" "$test_dir/password"
+chmod 0644 "$test_dir/password"
+expect_failure "$test_dir/password" '0600'
+chmod 0600 "$test_dir/password"
+printf 'testpass\nextra' > "$test_dir/password"
+expect_failure "$test_dir/password" 'invalid password'
+printf '%s' 'testpass' > "$test_dir/password"
+
+if [ "$(uname -s)" = Linux ]; then
+    cp "$test_dir/mscpd.yaml" "$test_dir/disks.yaml"
+    cat >> "$test_dir/mscpd.yaml" <<EOF
+  - service: "tmscp"
+    unit: 0
+    access: "read-only"
+    backend:
+      type: "tape-device"
+      path: "$test_dir/absent-tape"
+EOF
+    expect_failure "$test_dir/absent-tape" "Cannot open tape"
+    mv "$test_dir/disks.yaml" "$test_dir/mscpd.yaml"
+fi
+
+mv "$test_dir/unit7.img" "$test_dir/saved"
+ln "$test_dir/unit1.img" "$test_dir/unit7.img"
+# Exclusive file locks can reject a hard link before the identity check.
+expect_failure "$test_dir/unit7.img" 'locked'
+mv -f "$test_dir/saved" "$test_dir/unit7.img"
+
 result=$(
     "$runtime" --config "$test_dir/mscpd.yaml" --preflight-config
 )
@@ -55,4 +98,5 @@ if "$runtime" --config "$test_dir/mscpd.yaml" --preflight-config \
     exit 1
 fi
 
+grep -Fq "Cannot open disk '$test_dir/unit7.img'" "$test_dir/timeout.err"
 printf '%s\n' "$result"

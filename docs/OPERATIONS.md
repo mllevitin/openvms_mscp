@@ -172,7 +172,12 @@ journalctl -u mscpd.service -b
 
 The first diagnostic validates configuration syntax and supported fields.
 The second checks the password file and attempts to open each backend
-without opening the network. The service repeats preflight before launch
+without opening the network. On failure, stderr identifies the check and
+the configured path. For example, a missing password file reports the
+failed open and the operating system error. The password itself is never
+printed. A busy image may fail its exclusive lock before the duplicate
+device check runs.
+The service repeats preflight before launch
 with a 15-second readiness window. It retries eligible transient failures,
 such as a missing or busy block device, within that window. The direct
 preflight command checks host permissions. The packaged preflight also

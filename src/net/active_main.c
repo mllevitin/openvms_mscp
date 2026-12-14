@@ -1672,44 +1672,59 @@ static bool read_cluster_password(
     uint8_t bytes[MSCPD_NISCA_CLUSTER_PASSWORD_MAX + 3U];
     size_t done = 0U;
     int descriptor;
-    bool valid = false;
+    const char *failure = NULL;
 
-    descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (descriptor < 0) {
+        (void)fprintf(stderr, "Cannot open cluster password file '%s': %s\n",
+            path, strerror(errno));
         return false;
     }
-    if (fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode)
-        || (status.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
-        (void)close(descriptor);
-        return false;
+    if (fstat(descriptor, &status) != 0) {
+        failure = strerror(errno);
+    } else if (!S_ISREG(status.st_mode)) {
+        failure = "expected a regular file";
+    } else if ((status.st_mode & (S_IRWXG | S_IRWXO)) != 0) {
+        failure = "group or other permissions set (use 0600)";
     }
-    while (done < sizeof(bytes)) {
+    while (failure == NULL && done < sizeof(bytes)) {
         ssize_t count = read(descriptor, bytes + done, sizeof(bytes) - done);
         if (count < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            (void)close(descriptor);
-            clear_secret(bytes, sizeof(bytes));
-            return false;
+            failure = strerror(errno);
+            break;
         }
         if (count == 0) {
             break;
         }
         done += (size_t)count;
     }
-    if (close(descriptor) == 0 && done != 0U && done < sizeof(bytes)) {
-        if (bytes[done - 1U] == (uint8_t)'\n') {
+    if (failure != NULL) {
+        (void)fprintf(stderr, "Cannot read cluster password file '%s': %s\n", path, failure);
+    }
+    if (close(descriptor) != 0) {
+        (void)fprintf(stderr, "Cannot close cluster password file '%s': %s\n",
+            path, strerror(errno));
+        clear_secret(bytes, sizeof(bytes));
+        return false;
+    }
+    if (failure == NULL) {
+        if (done != 0U && bytes[done - 1U] == '\n') {
             --done;
-            if (done != 0U && bytes[done - 1U] == (uint8_t)'\r') {
+            if (done != 0U && bytes[done - 1U] == '\r') {
                 --done;
             }
         }
-        valid = mscpd_nisca_authorization_from_password(bytes, done, result)
-            == MSCPD_NISCA_AUTHORIZATION_OK;
+        if (mscpd_nisca_authorization_from_password(bytes, done, result)
+                != MSCPD_NISCA_AUTHORIZATION_OK) {
+            failure = "invalid password length or character";
+            (void)fprintf(stderr, "Cluster password file '%s': %s\n", path, failure);
+        }
     }
     clear_secret(bytes, sizeof(bytes));
-    return valid;
+    return failure == NULL;
 }
 
 enum active_preflight_status {
@@ -1748,6 +1763,13 @@ static bool storage_result_requires_restart(
         && result->status == MSCPD_STORAGE_BACKEND_CHANGED;
 }
 
+static void report_backend_failure(const char *kind, const char *operation,
+    const char *path, const char *status, int error)
+{
+    (void)fprintf(stderr, "Cannot %s %s '%s': %s%s%s\n", operation, kind, path,
+        status, error == 0 ? "" : " - ", error == 0 ? "" : strerror(error));
+}
+
 static enum active_preflight_status preflight_runtime_backends_once(
     const struct active_options *options
 )
@@ -1777,6 +1799,8 @@ static enum active_preflight_status preflight_runtime_backends_once(
             &config, &storages[index]);
 
         if (result.status != MSCPD_STORAGE_OK) {
+            report_backend_failure("disk", "open", config.path,
+                mscpd_storage_status_name(result.status), result.saved_errno);
             status = preflight_storage_retryable(&result)
                 ? ACTIVE_PREFLIGHT_RETRY : ACTIVE_PREFLIGHT_REJECTED;
             valid = false;
@@ -1784,6 +1808,8 @@ static enum active_preflight_status preflight_runtime_backends_once(
         }
         result = mscpd_storage_info(storages[index], &infos[index]);
         if (result.status != MSCPD_STORAGE_OK) {
+            report_backend_failure("disk", "inspect", config.path,
+                mscpd_storage_status_name(result.status), result.saved_errno);
             status = ACTIVE_PREFLIGHT_REJECTED;
             valid = false;
             break;
@@ -1791,6 +1817,8 @@ static enum active_preflight_status preflight_runtime_backends_once(
         for (size_t previous = 0U; previous < index; ++previous) {
             if (mscpd_storage_same_identity(
                     &infos[previous], &infos[index])) {
+                (void)fprintf(stderr, "Duplicate disk paths '%s' and '%s' refer to the same device\n",
+                    options->units[previous].path, config.path);
                 valid = false;
                 status = ACTIVE_PREFLIGHT_REJECTED;
                 break;
@@ -1810,6 +1838,8 @@ static enum active_preflight_status preflight_runtime_backends_once(
             &config, &tapes[index]);
 
         if (result.status != MSCPD_TAPE_OK) {
+            report_backend_failure("tape", "open", config.path,
+                mscpd_tape_status_name(result.status), result.saved_errno);
             valid = false;
             status = ACTIVE_PREFLIGHT_REJECTED;
             break;
@@ -1817,12 +1847,16 @@ static enum active_preflight_status preflight_runtime_backends_once(
         result = mscpd_tape_probe(tapes[index], &tape_infos[index]);
         if (result.status != MSCPD_TAPE_OK
             && result.status != MSCPD_TAPE_NO_MEDIA) {
+            report_backend_failure("tape", "probe", config.path,
+                mscpd_tape_status_name(result.status), result.saved_errno);
             valid = false;
             status = ACTIVE_PREFLIGHT_REJECTED;
             break;
         }
         for (size_t previous = 0U; previous < index; ++previous) {
             if (tape_infos[previous].device == tape_infos[index].device) {
+                (void)fprintf(stderr, "Duplicate tape paths '%s' and '%s' refer to the same device\n",
+                    options->tapes[previous].path, config.path);
                 valid = false;
                 status = ACTIVE_PREFLIGHT_REJECTED;
                 break;
@@ -1830,17 +1864,25 @@ static enum active_preflight_status preflight_runtime_backends_once(
         }
     }
     for (size_t index = 0U; index < options->unit_count; ++index) {
-        if (storages[index] != NULL
-            && mscpd_storage_close(&storages[index]).status != MSCPD_STORAGE_OK) {
-            valid = false;
-            status = ACTIVE_PREFLIGHT_REJECTED;
+        if (storages[index] != NULL) {
+            struct mscpd_storage_result result = mscpd_storage_close(&storages[index]);
+            if (result.status != MSCPD_STORAGE_OK) {
+                report_backend_failure("disk", "close", options->units[index].path,
+                    mscpd_storage_status_name(result.status), result.saved_errno);
+                valid = false;
+                status = ACTIVE_PREFLIGHT_REJECTED;
+            }
         }
     }
     for (size_t index = 0U; index < options->tape_count; ++index) {
-        if (tapes[index] != NULL
-            && mscpd_tape_close(&tapes[index]).status != MSCPD_TAPE_OK) {
-            valid = false;
-            status = ACTIVE_PREFLIGHT_REJECTED;
+        if (tapes[index] != NULL) {
+            struct mscpd_tape_result result = mscpd_tape_close(&tapes[index]);
+            if (result.status != MSCPD_TAPE_OK) {
+                report_backend_failure("tape", "close", options->tapes[index].path,
+                    mscpd_tape_status_name(result.status), result.saved_errno);
+                valid = false;
+                status = ACTIVE_PREFLIGHT_REJECTED;
+            }
         }
     }
     return valid ? ACTIVE_PREFLIGHT_READY : status;
@@ -1855,6 +1897,7 @@ static bool preflight_runtime_backends(const struct active_options *options)
     unsigned int attempt = 0U;
 
     if (options == NULL || !monotonic_ms(&now_ms)) {
+        (void)fprintf(stderr, "Cannot start preflight timer\n");
         return false;
     }
     deadline_ms = now_ms > UINT64_MAX - options->preflight_wait_ms
@@ -8433,7 +8476,6 @@ int main(int argc, char **argv)
     }
     if (runtime.options.preflight_config) {
         if (!preflight_runtime_backends(&runtime.options)) {
-            (void)fprintf(stderr, "Runtime backends rejected\n");
             return EXIT_FAILURE;
         }
         (void)printf("config_valid=1 files_valid=1 peer_mode=%s peers=%zu"
@@ -8456,7 +8498,6 @@ int main(int argc, char **argv)
     }
     if (!read_cluster_password(runtime.options.cluster_password_path,
         runtime.authorization)) {
-        (void)fprintf(stderr, "Cluster password file rejected\n");
         goto cleanup;
     }
     memset(&packet_config, 0, sizeof(packet_config));
