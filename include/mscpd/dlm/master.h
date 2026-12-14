@@ -29,6 +29,8 @@ struct mscpd_dlm_master {
 };
 
 bool mscpd_master_has_member(const struct mscpd_dlm_master *master, uint32_t csid);
+/* Run after committed removal. The caller resumes grants at the recovery barrier. */
+bool mscpd_master_rundown_member(struct mscpd_dlm_master *master, uint32_t csid);
 bool mscpd_master_start(struct mscpd_dlm_master *master, uint16_t rebuild, uint16_t directory);
 /* A newly elected master keeps the existing full-range process lock and
  * resource value. The process LKID remains owned by its original caller. */
@@ -54,6 +56,8 @@ void mscpd_master_destroy(struct mscpd_dlm_master *master);
 bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, struct mscpd_span input,
     uint16_t sequence, uint16_t ack, struct mscpd_mut_span output, bool *reply);
 bool mscpd_master_next(struct mscpd_dlm_master *master, uint32_t *recipient, struct mscpd_dlm_grant *grant);
+/* Early recovery leaves protected queue heads in place. */
+bool mscpd_master_next_unprotected(struct mscpd_dlm_master *master, uint32_t *recipient, struct mscpd_dlm_grant *grant);
 
 /* Drain notifications after sending the immediate response and asynchronous grants. */
 typedef bool (*mscpd_master_notify_fn)(void *context, uint32_t member, const struct mscpd_dlm_blocking *notice);

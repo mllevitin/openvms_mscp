@@ -7,7 +7,7 @@
 #include <string.h>
 
 enum {
-    FLAG_VALUE = 1, FLAG_CONVERT = 2, FLAG_NOQUEUE = 4, FLAG_SYSTEM = 16,
+    FLAG_VALUE = 1, FLAG_CONVERT = 2, FLAG_NOQUEUE = 4, FLAG_SYSTEM = 16, FLAG_PROTECT = 0x100,
     DEQ_CANCEL = 2, DEQ_INVALIDATE = 4, MASTER_COPY = 16, RSP_NOT_QUEUED = 0xfc, SS_NOTQUEUED = 0x09b8, SS_NOLOCKID = 0x0e12
 };
 
@@ -119,6 +119,7 @@ bool mscpd_master_restore_process(struct mscpd_dlm_master *master, uint16_t rebu
     if (!mscpd_dlm_restore(&root->locks, &master->local, copy->state, (enum mscpd_lock_mode)held->granted_mode,
             (enum mscpd_lock_mode)request->requested_mode, request->priority, copy->request_sequence,
             (request->flags & REQUEST_BYPASS) != 0, (request->flags & FLAG_VALUE) != 0)) return false;
+    master->local.protected_request = (request->flags & FLAG_PROTECT) != 0U;
     root->value_sequence = held->value_sequence;
     root->locks.value_invalid = held->value_invalid;
     memcpy(root->locks.value, held->value, sizeof(root->locks.value));
@@ -252,6 +253,7 @@ bool mscpd_master_restore_remote(struct mscpd_dlm_master *master, uint32_t sende
         return false;
     }
     register_copy(master, link, copy, parent, node, sender, r->request.process_lock, r->request.process_id);
+    copy->lock.protected_request = (r->request.flags & FLAG_PROTECT) != 0U;
     if (r->request.blocking_ast)
         copy->ast = (r->lock_status & COPY_BLKAST_QUEUED) ? AST_DELIVERED : AST_ARMED;
     if (state == MSCPD_LOCK_CONVERTING) {
@@ -358,11 +360,21 @@ bool mscpd_master_notify(struct mscpd_dlm_master *master, mscpd_master_notify_fn
     return true;
 }
 
-bool mscpd_master_next(struct mscpd_dlm_master *master, uint32_t *recipient, struct mscpd_dlm_grant *grant)
+static bool next_grant(struct mscpd_dlm_master *master, uint32_t *recipient,
+    struct mscpd_dlm_grant *grant, bool unprotected_only)
 {
     struct mscpd_master_copy *copy = NULL;
-    while (master->ready) {
-        struct mscpd_master_resource *node = master->ready;
+    struct mscpd_master_resource **link = &master->ready;
+    while (*link) {
+        struct mscpd_master_resource *node = *link;
+        if (unprotected_only) {
+            const struct mscpd_dlm_lock *head = node->locks.converting.first;
+            if (!head) head = node->locks.waiting.first;
+            if (head && head->protected_request) {
+                link = &node->next_ready;
+                continue;
+            }
+        }
         struct mscpd_dlm_lock *lock = mscpd_dlm_next_grant(&node->locks);
         /* A local grant completes in the process on this member. Only remote
          * master copies belong in the outgoing GRANTED stream. */
@@ -370,7 +382,7 @@ bool mscpd_master_next(struct mscpd_dlm_master *master, uint32_t *recipient, str
         copy = (struct mscpd_master_copy *)lock;
         if (copy)
             break;
-        master->ready = node->next_ready;
+        *link = node->next_ready;
         node->scheduled = false;
         discard_empty_resource(node);
     }
@@ -387,6 +399,16 @@ bool mscpd_master_next(struct mscpd_dlm_master *master, uint32_t *recipient, str
     };
     memcpy(grant->value, copy->node->locks.value, sizeof(grant->value));
     return true;
+}
+
+bool mscpd_master_next(struct mscpd_dlm_master *master, uint32_t *recipient, struct mscpd_dlm_grant *grant)
+{
+    return next_grant(master, recipient, grant, false);
+}
+
+bool mscpd_master_next_unprotected(struct mscpd_dlm_master *master, uint32_t *recipient, struct mscpd_dlm_grant *grant)
+{
+    return next_grant(master, recipient, grant, true);
 }
 
 /* A process can cancel while our asynchronous grant is in flight. In both
@@ -411,6 +433,48 @@ static bool cancel_conversion(struct mscpd_dlm_master *master, struct mscpd_mast
     copy->has_prior_grant = false;
     check_waiters(master, copy);
     schedule_grants(master, copy->node);
+    return true;
+}
+
+static void unlink_copy(struct mscpd_dlm_master *master, struct mscpd_master_copy **link)
+{
+    struct mscpd_master_copy *copy = *link;
+    struct mscpd_master_resource *node = copy->node;
+    if (copy->parent)
+        --copy->parent->children;
+    *copy->resource_link = copy->resource_next;
+    if (copy->resource_next)
+        copy->resource_next->resource_link = copy->resource_link;
+    *link = copy->next;
+    free(copy);
+    schedule_grants(master, node);
+    discard_empty_resource(node);
+}
+
+/* A child is registered only after its parent, and both belong to the
+ * same member. Move this member's copies to the front in reverse creation
+ * order. This visits children first without recursion or scratch storage. */
+bool mscpd_master_rundown_member(struct mscpd_dlm_master *master, uint32_t csid)
+{
+    if (!master || !csid) return false;
+    struct mscpd_master_copy **link = &master->copies;
+    while (*link) {
+        struct mscpd_master_copy *copy = *link;
+        if (copy->member != csid || link == &master->copies) {
+            link = &copy->next;
+            continue;
+        }
+        *link = copy->next;
+        copy->next = master->copies;
+        master->copies = copy;
+    }
+    while (master->copies && master->copies->member == csid) {
+        struct mscpd_master_copy *copy = master->copies;
+        bool writer = copy->lock.state != MSCPD_LOCK_WAITING && copy->lock.held >= MSCPD_LOCK_PW;
+        if (copy->children || !mscpd_dlm_rundown(&copy->lock)) return false;
+        if (writer) ++copy->node->value_sequence;
+        unlink_copy(master, &master->copies);
+    }
     return true;
 }
 
@@ -459,16 +523,7 @@ bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, stru
         if (!(invalidate ? mscpd_dlm_rundown(&copy->lock)
                          : mscpd_dlm_release(&copy->lock, value_present ? input.data + 36 : NULL)))
             return false;
-        struct mscpd_master_resource *node = copy->node;
-        if (copy->parent)
-            --copy->parent->children;
-        *copy->resource_link = copy->resource_next;
-        if (copy->resource_next)
-            copy->resource_next->resource_link = copy->resource_link;
-        *link = copy->next;
-        free(copy);
-        schedule_grants(master, node);
-        discard_empty_resource(node);
+        unlink_copy(master, link);
         *reply = false;
         return true;
     }
@@ -484,7 +539,7 @@ bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, stru
     uint16_t condition = 1;
     if (fresh) {
         struct mscpd_dlm_new_lock request;
-        if (copy || (flags & ~(FLAG_NOQUEUE | FLAG_SYSTEM | FLAG_VALUE))
+        if (copy || (flags & ~(FLAG_NOQUEUE | FLAG_SYSTEM | FLAG_VALUE | FLAG_PROTECT))
             || mscpd_dlm_decode_new_lock(input, &request) != MSCPD_WIRE_OK || request.group || request.access_mode != 3)
             return false;
         struct mscpd_master_copy *parent = NULL;
@@ -510,6 +565,7 @@ bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, stru
                 copy = NULL;
                 discard_empty_resource(node);
             } else {
+                copy->lock.protected_request = (flags & FLAG_PROTECT) != 0U;
                 register_copy(master, link, copy, parent, node, sender, process, id);
             }
         }

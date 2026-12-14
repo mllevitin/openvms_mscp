@@ -877,8 +877,8 @@ The Unix receiver reports its own reachable slots in TOPOLOGY. It accepts a
 directory or partial rebuild when the proposed set matches all its reachable
 members, includes the receiver and coordinator, and fits the coordinator's
 map. It checks formation, generation, quorum and merit before agreeing.
-A proposal that needs a replacement for a failed lock master or cleanup
-of that member's locks at the Unix master remains unsupported.
+A surviving process copy that needs a replacement for its failed master
+still prevents acceptance of the proposal.
 
 Phase two retires the departed connection and preserves its slot generation.
 At step four a directory rebuild redistributes the ranges. A partial rebuild
@@ -894,6 +894,24 @@ from Alpha could not acquire the lock. Its queued request acquired it once
 after explicit release and read the original 16-byte value. The reverse
 direction, with Unix releasing the recovery steps, has integration test
 coverage.
+
+### Loss of a lock owner at a surviving Unix master
+
+At step two the master removes the committed departure's copies by full
+CSID, visiting each child before its parent. An abandoned PW or EX grant
+invalidates the value block and advances its sequence. For a conversion
+the held mode controls invalidation. A pending request with no grant
+cannot invalidate the value. The master retains the order of surviving
+requests. At step eight it may grant unprotected requests. A protected
+queue head waits until step eleven without blocking other resources.
+
+Four partial rebuilds exercised this path in a virtual cluster with
+Linux x86-64, NetBSD amd64, OpenVMS VAX 7.3 and Alpha 8.3. Each Unix
+master survived loss of the other Unix participant in two states. When
+the departing member held EX, the OpenVMS waiter received EX once with
+`SS$_VALNOTVALID`, published a new value and verified all 16 bytes.
+When the departing member was queued for EX, the master retained EX
+until explicit release. The OpenVMS client then read all 16 original bytes.
 
 ### Acknowledged CM messages
 

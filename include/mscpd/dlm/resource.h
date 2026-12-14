@@ -28,6 +28,7 @@ struct mscpd_dlm_lock {
     enum mscpd_lock_mode held, requested;
     uint16_t priority, request_sequence;
     bool use_value;
+    bool protected_request;
     bool value_invalid;
     uint8_t value[16];
 };

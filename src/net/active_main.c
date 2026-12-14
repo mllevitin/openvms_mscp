@@ -265,6 +265,7 @@ struct active_peer {
     bool outbound_verified;
     bool outbound_closed;
     bool remote_disconnect, long_break;
+    uint32_t rundown_csid;
     uint64_t scs_directory_connections;
     uint64_t scs_disk_connections;
     uint64_t scs_tape_connections;
@@ -5087,9 +5088,12 @@ static bool send_blocking(void *context, uint32_t csid, const struct mscpd_dlm_b
 
 static bool drain_master(struct active_runtime *runtime)
 {
+    if (runtime->removing_members && runtime->admission->released_step < 8U) return true;
+    bool early = runtime->removing_members && runtime->admission->released_step < 11U;
     uint32_t csid;
     struct mscpd_dlm_grant grant;
-    while (mscpd_master_next(&runtime->master, &csid, &grant)) {
+    while (early ? mscpd_master_next_unprotected(&runtime->master, &csid, &grant)
+                 : mscpd_master_next(&runtime->master, &csid, &grant)) {
         struct active_peer *remote = destination_member(runtime, csid);
         uint8_t bytes[MSCPD_DLM_P27_SIZE];
         if (!remote || mscpd_dlm_encode_grant(mscpd_cm_next(remote->cm_stream.sent), remote->cm_stream.received,
@@ -5100,6 +5104,11 @@ static bool drain_master(struct active_runtime *runtime)
     }
     if (runtime->lock_phase == LOCK_MASTER_WAITING && runtime->master.local.state == MSCPD_LOCK_GRANTED) {
         struct mscpd_dlm_process_copy *copy = &runtime->process_copy;
+        if (runtime->master.local.use_value) {
+            copy->grant.value_invalid = runtime->master.local.value_invalid;
+            copy->grant.value_sequence = runtime->master.root.value_sequence;
+            memcpy(copy->grant.value, runtime->master.local.value, sizeof(copy->grant.value));
+        }
         copy->grant.granted_mode = (uint8_t)runtime->master.local.held;
         copy->grant.requested_mode = copy->grant.granted_mode;
         copy->grant.granted_start = copy->request.requested_start;
@@ -5111,7 +5120,8 @@ static bool drain_master(struct active_runtime *runtime)
     }
     if (!mscpd_master_notify(&runtime->master, send_blocking, runtime))
         return false;
-    if (runtime->lock_phase == LOCK_MASTER_DRAINING && !runtime->master.copies) {
+    if (runtime->lock_phase == LOCK_MASTER_DRAINING && !runtime->master.copies
+        && !runtime->removing_members) {
         if (runtime->lock_master) {
             return return_directory_entry(runtime->lock_master);
         }
@@ -5444,7 +5454,8 @@ static bool rebuild_root_directory(struct active_runtime *runtime)
     uint32_t hash;
     if (mscpd_dlm_root_hash(0U, 3U, probe_lock_name(runtime), &hash) != MSCPD_WIRE_OK) return false;
     runtime->lock_directory_csid = mscpd_directory_owner(store, hash);
-    if (runtime->lock_phase != LOCK_MASTER_HELD && runtime->lock_phase != LOCK_MASTER_WAITING) return true;
+    if (runtime->lock_phase != LOCK_MASTER_HELD && runtime->lock_phase != LOCK_MASTER_WAITING
+        && runtime->lock_phase != LOCK_MASTER_DRAINING) return true;
     runtime->master.directory = join->directory_sequence;
     if (runtime->lock_directory_csid == mscpd_directory_local(store)) {
         runtime->lock_master = NULL;
@@ -5521,6 +5532,8 @@ static bool continue_member_recovery(struct active_runtime *runtime)
         if (runtime->incumbent_rebuild) {
             if (runtime->removing_members) {
                 runtime->removing_members = false;
+                if (runtime->lock_phase == LOCK_MASTER_DRAINING && !runtime->master.copies
+                    && !drain_master(runtime)) return false;
                 (void)printf("layer=cluster action=removal_complete transaction=%" PRIu32 "\n", join->transaction);
             }
             runtime->incumbent_rebuild = false;
@@ -5590,10 +5603,25 @@ static bool recovery_message(struct active_peer *peer, struct mscpd_span input,
         if (join->barrier != MSCPD_JOIN_LOCAL_WORK) {
             return true;
         }
+        if (!header->response && runtime->removing_members && join->released_step == 2U) {
+            for (size_t i = 0; i < runtime->peer_count; ++i) {
+                struct active_peer *p = &runtime->peers[i];
+                if (!p->rundown_csid) continue;
+                if (mscpd_master_has_member(&runtime->master, p->rundown_csid)) {
+                    if (!mscpd_master_rundown_member(&runtime->master, p->rundown_csid)) return false;
+                    (void)printf("layer=dlm action=member_rundown csid=%08" PRIx32 " transaction=%" PRIu32 "\n",
+                        p->rundown_csid, join->transaction);
+                }
+                p->rundown_csid = 0U;
+            }
+        }
         if (!header->response && join->released_step == 4U) {
             if (!rebuild_root_directory(runtime)) return false;
             if (runtime->directory_registration_id) return true;
         }
+        if (!header->response && runtime->removing_members && runtime->master.next_id
+            && (join->released_step == 8U || join->released_step == 11U)
+            && !drain_master(runtime)) return false;
         if (!header->response) {
             (void)printf("layer=cluster action=recovery_step transaction=%" PRIu32 " step=%" PRIu32 "\n",
                 join->transaction, join->released_step);
@@ -6354,12 +6382,10 @@ static bool receive_reconfiguration(struct active_peer *peer, struct mscpd_span 
                 return false;
             if (!p->cluster_link.connected) {
                 removing = true;
-                /* Rebuilding copies at a lost master or running down its
-                 * locks requires more than a directory change. */
+                /* A surviving process copy needs a replacement master. */
                 for (const struct mscpd_dlm_process_copy *copy = runtime->search_owner.copies;
                      copy; copy = copy->next)
                     if (copy->master_csid == id) recoverable = false;
-                if (mscpd_master_has_member(&runtime->master, id)) recoverable = false;
                 continue;
             }
             votes += p->cm_status.node_votes;
@@ -6393,6 +6419,12 @@ static bool receive_reconfiguration(struct active_peer *peer, struct mscpd_span 
     case 10U:
         if (header->function == 10U && (!recoverable
             || memcmp(map, change->proposal.member_map, sizeof(map)))) return false;
+        if (header->function == 10U && removing) {
+            for (size_t i = 0; i < runtime->peer_count; ++i) {
+                struct active_peer *p = &runtime->peers[i];
+                if (p->reconnect_deadline_ms) p->rundown_csid = member_csid(p);
+            }
+        }
         if (mscpd_reconfig_finish(change, view, sender, map, input) != MSCPD_WIRE_OK) return false;
         if (header->function == 4U) return !runtime->release_deferred || release_process_lock(runtime);
         if (removing) {
