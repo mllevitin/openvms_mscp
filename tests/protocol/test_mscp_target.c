@@ -207,6 +207,81 @@ static void online(struct mscpd_mscp_target *target, struct action_log *log)
     CHECK(target_online(target));
 }
 
+static struct mscpd_mscp_message controller_command(struct mscpd_mscp_target *target,
+    uint32_t ref, uint16_t unit, uint8_t opcode, uint16_t modifier)
+{
+    uint8_t bytes[36];
+    struct action_log log = {0};
+    command(bytes, ref, unit, opcode, modifier);
+    CHECK(receive_target(target, (struct mscpd_span){bytes, sizeof(bytes)},
+        record_action, &log) == MSCPD_MSCP_TARGET_OK);
+    CHECK(log.count == 1U);
+    struct mscpd_mscp_message end = decode_end(&log.actions[0]);
+    CHECK(end.is_end && end.header.command_reference == ref && end.header.opcode == opcode);
+    return end;
+}
+
+static void test_hsc50_addressing(void)
+{
+    const uint8_t id[6] = {0x87U, 4U};
+    struct mscpd_mscp_target_config config = mscpd_mscp_target_config_hsc50(id, 135U);
+    struct mscpd_mscp_target *target = NULL;
+    struct mscpd_mscp_message end;
+    struct mscpd_mscp_unit_config unit;
+
+    config.maximum_hosts = 2U;
+    CHECK(!mscpd_mscp_target_config_add_unit(&config, 7U, 891071U, false));
+    struct mscpd_mscp_unit_config disk = {
+        .unit_number = 7U, .track = 51U, .group = 14U, .cylinder = 1U,
+        .maximum_lbn = 891071U, .media_identifier = UINT32_C(0x25641051),
+        .unit_identifier = UINT64_C(0x12a1000700000087)
+    };
+    CHECK(!mscpd_mscp_target_config_add_hsc_disk(&config, &disk));
+    disk.unit_identifier = UINT64_C(0x0205000000001007);
+    CHECK(mscpd_mscp_target_config_add_hsc_disk(&config, &disk));
+    disk.unit_number = 1U;
+    disk.writable = true;
+    CHECK(!mscpd_mscp_target_config_add_hsc_disk(&config, &disk));
+    disk.unit_identifier = UINT64_C(0x0205000000001001);
+    CHECK(mscpd_mscp_target_config_add_hsc_disk(&config, &disk));
+    CHECK(mscpd_mscp_target_create(&config, &target) == MSCPD_MSCP_TARGET_OK);
+    attach_test_host(target);
+    end = controller_command(target, 1U, 0U, 0x04U, 0U);
+    CHECK(end.stcon.identifier_or_time == UINT64_C(0x0101000000000487));
+    CHECK(end.header.unit == 135U && (end.stcon.controller_flags & MSCPD_MSCP_CF_MLTHS) != 0U);
+    CHECK(mscpd_mscp_target_wire_unit(target, 7U) == 7U);
+    CHECK(mscpd_mscp_target_unit_config(target, 1U, &unit));
+    CHECK(!mscpd_mscp_target_unit_config(target, 0x4001U, &unit));
+
+    end = controller_command(target, 2U, 1U, 0x03U, 1U);
+    CHECK(end.header.unit == 1U && end.header.modifier_status == 4U);
+    CHECK(end.unit_characteristics.unit_identifier == config.units[0].unit_identifier);
+    CHECK(end.unit_characteristics.media_identifier == UINT32_C(0x25641051));
+    CHECK(end.unit_characteristics.track == 51U && end.unit_characteristics.group == 14U
+        && end.unit_characteristics.cylinder == 1U);
+    end = controller_command(target, 3U, 2U, 0x03U, 1U);
+    CHECK(end.header.unit == 7U && end.header.modifier_status == 4U);
+    CHECK(end.unit_characteristics.unit_identifier != config.units[0].unit_identifier);
+    end = controller_command(target, 4U, 8U, 0x03U, 1U);
+    CHECK(end.header.unit == 0U && end.header.modifier_status == 3U);
+
+    /* The EMULA address must never select an HSC disk, even during polling. */
+    end = controller_command(target, 5U, 0x4001U, 0x03U, 1U);
+    CHECK(end.header.unit == 0U && end.header.modifier_status == 3U);
+    end = controller_command(target, 6U, 0x4001U, 0x09U, 0U);
+    CHECK(end.header.modifier_status == 3U && !target_online(target));
+    end = controller_command(target, 7U, 1U, 0x09U, 0U);
+    CHECK(end.header.unit == 1U && end.header.modifier_status == 0U);
+    CHECK(end.unit_characteristics.unit_size == 891072U);
+    CHECK(end.unit_characteristics.unit_identifier == config.units[0].unit_identifier);
+    CHECK(mscpd_mscp_target_host_unit_online(target, test_host, 1U));
+    CHECK(!mscpd_mscp_target_host_unit_online(target, test_host, 0x4001U));
+    end = controller_command(target, 8U, 0U, 0x03U, 0U);
+    CHECK(end.header.unit == 0U && end.header.modifier_status == 3U);
+    CHECK(mscpd_mscp_target_host_unit_online(target, test_host, 1U));
+    mscpd_mscp_target_destroy(target);
+}
+
 static void test_discovery_lifecycle(void)
 {
     struct mscpd_mscp_target *target = new_target();
@@ -1893,6 +1968,7 @@ int main(void)
 {
     test_controller_identity_is_configurable();
     test_discovery_lifecycle();
+    test_hsc50_addressing();
     test_read_and_write_protect();
     test_fail_closed_and_abort();
     test_host_detach_synchronous_cancel();

@@ -135,6 +135,11 @@ struct mscpd_mscp_target_config mscpd_mscp_target_config_init(
     const uint8_t local_system_id[6],
     uint8_t allocation_class
 );
+/* HSC50 uses native disk addresses and requires distinct disk-class IDs. */
+struct mscpd_mscp_target_config mscpd_mscp_target_config_hsc50(
+    const uint8_t local_system_id[6], uint8_t allocation_class);
+bool mscpd_mscp_target_config_add_hsc_disk(struct mscpd_mscp_target_config *config,
+    const struct mscpd_mscp_unit_config *disk);
 bool mscpd_mscp_target_config_add_unit(
     struct mscpd_mscp_target_config *config,
     uint16_t unit_number,
@@ -214,8 +219,11 @@ bool mscpd_mscp_target_host_online(
     const struct mscpd_mscp_target *target,
     struct mscpd_mscp_host_handle host
 );
-/* Copy one unit's configuration, addressed by its wire unit number
- * (MSCPD_MSCP_SLUN | unit); false if there is no such unit. */
+/* Convert a configured disk number to the address used by this controller.
+ * The disk command path still checks whether the requested unit exists. */
+uint16_t mscpd_mscp_target_wire_unit(const struct mscpd_mscp_target *target,
+    uint16_t unit_number);
+/* Copy one unit's configuration, addressed by its wire unit number. */
 bool mscpd_mscp_target_unit_config(
     const struct mscpd_mscp_target *target,
     uint16_t wire_unit,

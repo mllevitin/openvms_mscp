@@ -488,8 +488,8 @@ static void dup_status(void *context, struct mscpd_dup_status *status)
 
     for (index = 0U; index < runtime->unit_count
             && status->disk_count < MSCPD_DUP_STATUS_MAX_DISKS; ++index) {
-        uint16_t wire_unit = (uint16_t)(MSCPD_MSCP_SLUN
-            | runtime->units[index].unit_number);
+        uint16_t wire_unit = mscpd_mscp_target_wire_unit(runtime->mscp,
+            runtime->units[index].unit_number);
         struct mscpd_mscp_unit_config config;
         struct mscpd_dup_disk *disk;
         size_t peer;
@@ -2400,7 +2400,7 @@ static struct active_unit *active_unit_from_wire(
     size_t index;
 
     for (index = 0U; index < runtime->unit_count; ++index) {
-        if ((uint16_t)(MSCPD_MSCP_SLUN | runtime->units[index].unit_number)
+        if (mscpd_mscp_target_wire_unit(runtime->mscp, runtime->units[index].unit_number)
             == wire_unit) {
             return &runtime->units[index];
         }
@@ -3180,7 +3180,7 @@ static void execute_mscp_action(
 
         read = read_from_request(runtime, action->request);
         if (read == NULL || read->unit == NULL
-            || (uint16_t)(MSCPD_MSCP_SLUN | read->unit->unit_number)
+            || mscpd_mscp_target_wire_unit(runtime->mscp, read->unit->unit_number)
                 != action->unit
             || !connection_valid
             || active_peer == NULL
@@ -3256,7 +3256,7 @@ static void execute_mscp_action(
 
         read = read_from_request(runtime, action->request);
         if (read == NULL || read->unit == NULL
-            || (uint16_t)(MSCPD_MSCP_SLUN | read->unit->unit_number)
+            || mscpd_mscp_target_wire_unit(runtime->mscp, read->unit->unit_number)
                 != action->unit) {
             runtime->failed = true;
             return;
@@ -3288,7 +3288,7 @@ static void execute_mscp_action(
             return;
         }
         if (read == NULL || read->unit == NULL
-            || (uint16_t)(MSCPD_MSCP_SLUN | read->unit->unit_number)
+            || mscpd_mscp_target_wire_unit(runtime->mscp, read->unit->unit_number)
                 != action->unit
             || !read->transfer_started
             || mscpd_transfer_cancel(read->peer->transfer, read->transfer,

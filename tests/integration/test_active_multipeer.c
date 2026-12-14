@@ -761,7 +761,7 @@ static void test_dynamic_peer_discovery(void)
 }
 
 static void initialise_runtime_with_credits(struct active_runtime *runtime, uint16_t credits,
-    bool writable, bool console_enabled, uint32_t last_lbn)
+    bool writable, bool console_enabled, uint32_t last_lbn, bool hsc50)
 {
     static const uint8_t remote_mac[2][6] = {
         {0x02U, 0U, 0U, 0U, 0U, 2U},
@@ -796,12 +796,26 @@ static void initialise_runtime_with_credits(struct active_runtime *runtime, uint
     runtime->options.loaded_config.mscp_credits = credits;
     runtime->options.console_enabled = console_enabled;
     scs_config = active_scs_config(&runtime->options);
-    target_config = mscpd_mscp_target_ro_config(
-        runtime->options.local_scs_system_id, 223U, last_lbn);
+    target_config = hsc50
+        ? mscpd_mscp_target_config_hsc50(runtime->options.local_scs_system_id, 223U)
+        : mscpd_mscp_target_config_init(runtime->options.local_scs_system_id, 223U);
     target_config.maximum_hosts = 2U;
     target_config.credits_per_host = disk_connection_credits(&runtime->options);
-    target_config.units[0].writable = writable;
-    CHECK(mscpd_mscp_target_config_add_unit(&target_config, 7U, 4095U, false));
+    if (hsc50) {
+        struct mscpd_mscp_unit_config disk = {
+            .unit_number = 1U, .track = 51U, .group = 14U, .cylinder = 1U,
+            .maximum_lbn = 891071U, .media_identifier = UINT32_C(0x25641051),
+            .unit_identifier = UINT64_C(0x0205000000002001), .writable = writable
+        };
+        CHECK(mscpd_mscp_target_config_add_hsc_disk(&target_config, &disk));
+        disk.unit_number = 7U;
+        disk.unit_identifier = UINT64_C(0x0205000000002007);
+        disk.writable = false;
+        CHECK(mscpd_mscp_target_config_add_hsc_disk(&target_config, &disk));
+    } else {
+        CHECK(mscpd_mscp_target_config_add_unit(&target_config, 1U, last_lbn, writable));
+        CHECK(mscpd_mscp_target_config_add_unit(&target_config, 7U, 4095U, false));
+    }
     CHECK(mscpd_mscp_target_create(&target_config, &runtime->mscp)
         == MSCPD_MSCP_TARGET_OK);
     for (index = 0U; index < runtime->peer_count; ++index) {
@@ -827,7 +841,7 @@ static void initialise_runtime_with_credits(struct active_runtime *runtime, uint
 
 static void initialise_runtime(struct active_runtime *runtime)
 {
-    initialise_runtime_with_credits(runtime, 0U, true, false, 4095U);
+    initialise_runtime_with_credits(runtime, 0U, true, false, 4095U, false);
 }
 
 static void read_at_full_credit(struct active_runtime *runtime, uint16_t credits)
@@ -1043,7 +1057,7 @@ static bool hold_unit1_write(
     return false;
 }
 
-enum group_test { SINGLE, LARGE_DISK, MIXED_DISK, GROUP_OK, BUSY_DISK, SYNC_ERROR, WRITE_ERROR, DETACH_DURING_SYNC,
+enum group_test { SINGLE, LARGE_DISK, LARGE_HSC50, MIXED_DISK, GROUP_OK, BUSY_DISK, SYNC_ERROR, WRITE_ERROR, DETACH_DURING_SYNC,
     DISCONNECT_DURING_SYNC, CONSOLE_BESIDE_DISK, COMPARE_READ, COMPARE_READ_ONLY, CONSOLE_BESIDE_COMPARE, COMPARE_ERROR_LOG };
 
 struct group_io {
@@ -1595,7 +1609,7 @@ static bool return_large_chunk(struct active_peer *peer, struct mscpd_scs_block_
 }
 
 static bool large_disk_command(struct active_peer *peer, const struct mscpd_scs_connection_info *disk,
-    uint32_t reference, uint8_t opcode, uint32_t length, bool verify)
+    uint16_t wire_unit, uint32_t reference, uint8_t opcode, uint32_t length, bool verify)
 {
     struct active_runtime *runtime = peer->runtime;
     struct pollfd worker = {mscpd_storage_worker_notification_fd(runtime->units[1].worker), POLLIN, 0};
@@ -1606,7 +1620,7 @@ static bool large_disk_command(struct active_peer *peer, const struct mscpd_scs_
     unsigned ends = 0U;
     const uint8_t *allocation = NULL;
 
-    mscp_command(command, reference, UINT16_C(0x4001), opcode);
+    mscp_command(command, reference, wire_unit, opcode);
     command[11] = verify ? 0x40U : 0U;
     CHECK(mscpd_wire_write_le32(body, 12U, length) == MSCPD_WIRE_OK);
     CHECK(mscpd_wire_write_le32(body, 16U, 37U) == MSCPD_WIRE_OK);
@@ -1695,7 +1709,7 @@ static bool large_disk_command(struct active_peer *peer, const struct mscpd_scs_
             }
             struct mscpd_mscp_message end;
             if (mscpd_mscp_decode(reply.body, &end, &error) != MSCPD_WIRE_OK || !end.is_end
-                || end.header.command_reference != reference || end.header.opcode != opcode
+                || end.header.unit != wire_unit || end.header.command_reference != reference || end.header.opcode != opcode
                 || end.header.modifier_status != 0U || end.transfer.byte_count != length
                 || sent != (opcode == 0x21U ? length : 0U)
                 || written != (opcode == 0x22U ? length : 0U)
@@ -2330,7 +2344,10 @@ static void test_active_multipeer(enum group_test mode)
     bool writable = mode != COMPARE_READ_ONLY && mode != CONSOLE_BESIDE_COMPARE;
     bool compare = mode == COMPARE_READ || mode == COMPARE_ERROR_LOG || !writable;
     bool console = mode == CONSOLE_BESIDE_DISK || mode == CONSOLE_BESIDE_COMPARE;
-    bool gated = mode != SINGLE && mode != LARGE_DISK && mode != MIXED_DISK && !compare && !console;
+    bool hsc50 = mode == LARGE_HSC50;
+    bool large = mode == LARGE_DISK || hsc50;
+    uint16_t wire_unit = hsc50 ? 1U : UINT16_C(0x4001);
+    bool gated = mode != SINGLE && !large && mode != MIXED_DISK && !compare && !console;
     if (mode == MIXED_DISK) {
         ops.pwrite_fn = mixed_pwrite;
         ops.fdatasync_fn = mixed_sync;
@@ -2343,7 +2360,7 @@ static void test_active_multipeer(enum group_test mode)
     }
     uint16_t credits = mode == SINGLE || compare || console ? 128U : MSCPD_MSCP_CREDITS_DEFAULT;
     initialise_runtime_with_credits(&runtime, credits, writable, console,
-        mode == LARGE_DISK ? MSCPD_MSCP_MAX_DATA_BYTES / MSCPD_STORAGE_BLOCK_SIZE : 4095U);
+        large ? MSCPD_MSCP_MAX_DATA_BYTES / MSCPD_STORAGE_BLOCK_SIZE : 4095U, hsc50);
     memset(pattern, 0x7c, sizeof(pattern));
     CHECK(unit7_fd >= 0);
     if (unit7_fd < 0) {
@@ -2354,6 +2371,9 @@ static void test_active_multipeer(enum group_test mode)
         return;
     }
     CHECK(write(unit7_fd, pattern, sizeof(pattern)) == (ssize_t)sizeof(pattern));
+    if (hsc50) {
+        CHECK(ftruncate(unit7_fd, 891072U * MSCPD_STORAGE_BLOCK_SIZE) == 0);
+    }
     CHECK(close(unit7_fd) == 0);
     runtime.units[0].unit_number = 7U;
     CHECK(mscpd_storage_open(unit7_path, MSCPD_STORAGE_READ_ONLY,
@@ -2370,7 +2390,8 @@ static void test_active_multipeer(enum group_test mode)
     if (unit1_fd < 0) {
         goto cleanup;
     }
-    CHECK(ftruncate(unit1_fd, mode == LARGE_DISK ? MSCPD_MSCP_MAX_DATA_BYTES + MSCPD_STORAGE_BLOCK_SIZE
+    CHECK(ftruncate(unit1_fd, hsc50 ? 891072U * MSCPD_STORAGE_BLOCK_SIZE
+        : large ? MSCPD_MSCP_MAX_DATA_BYTES + MSCPD_STORAGE_BLOCK_SIZE
         : mode == MIXED_DISK ? MIXED_EXTENTS * MIXED_BYTES
         : 16U * MSCPD_STORAGE_BLOCK_SIZE) == 0);
     if (compare) {
@@ -2431,9 +2452,9 @@ static void test_active_multipeer(enum group_test mode)
     CHECK(end.stcon.controller_flags == MSCPD_MSCP_CF_MLTHS);
     end = send_mscp_command(&runtime.peers[1], 2U, 0U, 0x04U);
     CHECK(end.stcon.controller_flags == MSCPD_MSCP_CF_MLTHS);
-    end = send_mscp_command(&runtime.peers[0], 3U, UINT16_C(0x4001), 0x09U);
+    end = send_mscp_command(&runtime.peers[0], 3U, wire_unit, 0x09U);
     CHECK(end.header.modifier_status == 0U);
-    end = send_mscp_command(&runtime.peers[1], 4U, UINT16_C(0x4001), 0x09U);
+    end = send_mscp_command(&runtime.peers[1], 4U, wire_unit, 0x09U);
     CHECK(end.header.modifier_status == 0U);
     CHECK(mscpd_mscp_target_host_online(runtime.mscp,
         runtime.peers[0].mscp_host));
@@ -2443,20 +2464,24 @@ static void test_active_multipeer(enum group_test mode)
     acknowledge_all_transmitted(&runtime.peers[0]);
     acknowledge_all_transmitted(&runtime.peers[1]);
 
-    if (mode == LARGE_DISK) {
+    if (large) {
+        struct mscpd_dup_status status = {0};
+        dup_status(&runtime, &status);
+        CHECK(status.disk_count == 2U && status.disks[1].unit == 1U && status.disks[1].online);
+        CHECK(!status.disks[0].online);
         const uint32_t tail = MSCPD_STORAGE_MAX_TRANSFER + 513U;
         CHECK(MSCPD_MSCP_MAX_DATA_BYTES == 16777216U && MSCPD_STORAGE_MAX_TRANSFER == 1048576U);
-        CHECK(large_disk_command(&runtime.peers[0], &info0, 5U, 0x22U, MSCPD_MSCP_MAX_DATA_BYTES, false));
+        CHECK(large_disk_command(&runtime.peers[0], &info0, wire_unit, 5U, 0x22U, MSCPD_MSCP_MAX_DATA_BYTES, false));
         /* Check the backing file independently of the read path. */
         for (uint32_t i = 0U; i < MSCPD_MSCP_MAX_DATA_BYTES; i += MSCPD_STORAGE_MAX_TRANSFER) {
             uint8_t byte;
             CHECK(pread(unit1_fd, &byte, 1U, (off_t)i + MSCPD_STORAGE_BLOCK_SIZE) == 1
                 && byte == large_byte(i));
         }
-        CHECK(large_disk_command(&runtime.peers[1], &info1, 6U, 0x21U, MSCPD_MSCP_MAX_DATA_BYTES, false));
-        CHECK(large_disk_command(&runtime.peers[0], &info0, 7U, 0x20U, MSCPD_MSCP_MAX_DATA_BYTES, false));
-        CHECK(large_disk_command(&runtime.peers[0], &info0, 8U, 0x22U, tail, true));
-        CHECK(large_disk_command(&runtime.peers[1], &info1, 9U, 0x21U, tail, true));
+        CHECK(large_disk_command(&runtime.peers[1], &info1, wire_unit, 6U, 0x21U, MSCPD_MSCP_MAX_DATA_BYTES, false));
+        CHECK(large_disk_command(&runtime.peers[0], &info0, wire_unit, 7U, 0x20U, MSCPD_MSCP_MAX_DATA_BYTES, false));
+        CHECK(large_disk_command(&runtime.peers[0], &info0, wire_unit, 8U, 0x22U, tail, true));
+        CHECK(large_disk_command(&runtime.peers[1], &info1, wire_unit, 9U, 0x21U, tail, true));
         CHECK(runtime.peers[0].mscp_writes == 2U && runtime.peers[0].mscp_writes_completed == 2U);
         CHECK(runtime.peers[1].mscp_reads == 2U && runtime.peers[1].mscp_reads_completed == 2U);
         goto cleanup;
@@ -4710,6 +4735,7 @@ int main(void)
     test_tmscp_disconnect_releases_or_fails_closed();
     test_active_multipeer(SINGLE);
     test_active_multipeer(LARGE_DISK);
+    test_active_multipeer(LARGE_HSC50);
     test_active_multipeer(MIXED_DISK);
     test_active_multipeer(GROUP_OK);
     test_active_multipeer(BUSY_DISK);

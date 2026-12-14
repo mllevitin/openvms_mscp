@@ -49,6 +49,10 @@
 #define MSCP_UF_WRTPS UINT16_C(0x1000)
 #define MSCP_MEDIA_GENERIC_DU UINT32_C(0x25495c00)
 #define MSCP_DEVICE_DUA UINT16_C(0x12a1)
+#define MSCP_CONTROLLER_CLASS UINT8_C(1)
+#define MSCP_DISK_CLASS UINT8_C(2)
+#define MSCP_MODEL_HSC50 UINT8_C(1)
+#define MSCP_MODEL_EMULA UINT8_C(4)
 #define MSCP_EMULATOR_MIN_HARDWARE_REVISION UINT8_C(5)
 
 struct request {
@@ -112,6 +116,7 @@ struct target_unit {
     size_t running;
     size_t write_count;
     struct request *writes[MSCPD_MSCP_TARGET_MAX_COMMANDS];
+    uint16_t wire_unit;
     struct mscpd_mscp_unit_config config;
     struct mscpd_mscp_unit_access *access;
     bool faulted;
@@ -120,6 +125,7 @@ struct target_unit {
 struct mscpd_mscp_target {
     struct mscpd_mscp_target_config config;
     struct target_unit units[MSCPD_MSCP_TARGET_MAX_UNITS];
+    uint16_t unit_prefix;
     size_t next_unit;
     uint16_t next_log_sequence;
     bool dispatching;
@@ -147,9 +153,15 @@ static uint64_t identifier_from_system(
     return result;
 }
 
-struct mscpd_mscp_target_config mscpd_mscp_target_config_init(
-    const uint8_t local_system_id[6],
-    uint8_t allocation_class
+/* MSCP identifiers have a 48-bit number, an 8-bit model and an 8-bit class. */
+static bool is_hsc50(const struct mscpd_mscp_target_config *config)
+{
+    return (uint8_t)(config->controller_identifier >> 56U) == MSCP_CONTROLLER_CLASS
+        && (uint8_t)(config->controller_identifier >> 48U) == MSCP_MODEL_HSC50;
+}
+
+static struct mscpd_mscp_target_config controller_config(
+    const uint8_t local_system_id[6], uint8_t allocation_class, uint8_t model
 )
 {
     struct mscpd_mscp_target_config config;
@@ -162,8 +174,74 @@ struct mscpd_mscp_target_config mscpd_mscp_target_config_init(
     config.credits_per_host = MSCPD_MSCP_CREDITS_DEFAULT;
     config.allocation_class = allocation_class;
     config.controller_timeout = 20U;
-    config.controller_identifier = identifier_from_system(system_id, 4U, 1U);
+    config.controller_identifier = identifier_from_system(system_id, model, MSCP_CONTROLLER_CLASS);
     return config;
+}
+
+struct mscpd_mscp_target_config mscpd_mscp_target_config_init(
+    const uint8_t local_system_id[6], uint8_t allocation_class)
+{
+    return controller_config(local_system_id, allocation_class, MSCP_MODEL_EMULA);
+}
+
+struct mscpd_mscp_target_config mscpd_mscp_target_config_hsc50(
+    const uint8_t local_system_id[6], uint8_t allocation_class)
+{
+    return controller_config(local_system_id, allocation_class, MSCP_MODEL_HSC50);
+}
+
+static bool valid_disk(const struct mscpd_mscp_target_config *config,
+    const struct mscpd_mscp_unit_config *unit, size_t prior_count)
+{
+    if (unit->unit_number == 0U
+        || unit->unit_number > MSCPD_MSCP_TARGET_MAX_UNIT_NUMBER
+        || unit->track == 0U || unit->group == 0U || unit->cylinder == 0U
+        || unit->maximum_lbn == UINT32_MAX || unit->media_identifier == 0U
+        || unit->unit_identifier == 0U) {
+        return false;
+    }
+    if (is_hsc50(config)) {
+        /* An EMULA SLUN tuple must never be exposed as a disk identifier. */
+        if ((uint8_t)(unit->unit_identifier >> 56U) != MSCP_DISK_CLASS
+            || (uint8_t)(unit->unit_identifier >> 48U) == 0U) {
+            return false;
+        }
+        for (size_t prior = 0U; prior < prior_count; ++prior) {
+            if (unit->unit_identifier == config->units[prior].unit_identifier) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool add_disk(struct mscpd_mscp_target_config *config, struct mscpd_mscp_unit_config unit)
+{
+    size_t index;
+
+    if (config->unit_count >= MSCPD_MSCP_TARGET_MAX_UNITS
+        || !valid_disk(config, &unit, config->unit_count)) {
+        return false;
+    }
+    for (index = 0U; index < config->unit_count; ++index) {
+        if (config->units[index].unit_number == unit.unit_number) {
+            return false;
+        }
+        if (config->units[index].unit_number > unit.unit_number) {
+            break;
+        }
+    }
+    memmove(&config->units[index + 1U], &config->units[index],
+        (config->unit_count - index) * sizeof(config->units[0]));
+    config->units[index] = unit;
+    ++config->unit_count;
+    return true;
+}
+
+bool mscpd_mscp_target_config_add_hsc_disk(struct mscpd_mscp_target_config *config,
+    const struct mscpd_mscp_unit_config *disk)
+{
+    return config != NULL && disk != NULL && is_hsc50(config) && add_disk(config, *disk);
 }
 
 bool mscpd_mscp_target_config_add_unit(
@@ -186,21 +264,9 @@ bool mscpd_mscp_target_config_add_unit_with_media(
 )
 {
     struct mscpd_mscp_unit_config unit;
-    size_t index;
 
-    if (config == NULL || config->unit_count >= MSCPD_MSCP_TARGET_MAX_UNITS
-        || unit_number == 0U
-        || unit_number > MSCPD_MSCP_TARGET_MAX_UNIT_NUMBER
-        || maximum_lbn == UINT32_MAX) {
+    if (config == NULL || is_hsc50(config)) {
         return false;
-    }
-    for (index = 0U; index < config->unit_count; ++index) {
-        if (config->units[index].unit_number == unit_number) {
-            return false;
-        }
-        if (config->units[index].unit_number > unit_number) {
-            break;
-        }
     }
     memset(&unit, 0, sizeof(unit));
     unit.unit_number = unit_number;
@@ -215,11 +281,7 @@ bool mscpd_mscp_target_config_add_unit_with_media(
         | (uint64_t)MSCP_DEVICE_DUA << 48U;
     unit.writable = writable;
     unit.removable = removable;
-    memmove(&config->units[index + 1U], &config->units[index],
-        (config->unit_count - index) * sizeof(config->units[0]));
-    config->units[index] = unit;
-    ++config->unit_count;
-    return true;
+    return add_disk(config, unit);
 }
 
 struct mscpd_mscp_target_config mscpd_mscp_target_ro_config(
@@ -255,11 +317,7 @@ bool mscpd_mscp_target_config_valid(const struct mscpd_mscp_target_config *confi
     for (index = 0U; index < config->unit_count; ++index) {
         const struct mscpd_mscp_unit_config *unit = &config->units[index];
 
-        if (unit->unit_number == 0U
-            || unit->unit_number > MSCPD_MSCP_TARGET_MAX_UNIT_NUMBER
-            || unit->track == 0U || unit->group == 0U || unit->cylinder == 0U
-            || unit->maximum_lbn == UINT32_MAX || unit->media_identifier == 0U
-            || unit->unit_identifier == 0U
+        if (!valid_disk(config, unit, index)
             || (index != 0U
                 && config->units[index - 1U].unit_number >= unit->unit_number)) {
             return false;
@@ -292,8 +350,11 @@ enum mscpd_mscp_target_status mscpd_mscp_target_create(
     }
     target->config = *config;
     target->config.credits_per_host = credits;
+    target->unit_prefix = is_hsc50(config) ? 0U : MSCPD_MSCP_SLUN;
     for (size_t index = 0U; index < config->unit_count; ++index) {
         target->units[index].config = config->units[index];
+        target->units[index].wire_unit = mscpd_mscp_target_wire_unit(target,
+            config->units[index].unit_number);
         if (mscpd_mscp_unit_access_create(config->maximum_hosts,
             &target->units[index].access) != MSCPD_MSCP_ACCESS_OK) {
             while (index != 0U) {
@@ -421,9 +482,10 @@ static void emit(
     action(context, &emitted);
 }
 
-static uint16_t target_unit(const struct target_unit *unit)
+uint16_t mscpd_mscp_target_wire_unit(const struct mscpd_mscp_target *target,
+    uint16_t unit_number)
 {
-    return (uint16_t)(MSCPD_MSCP_SLUN | unit->config.unit_number);
+    return (uint16_t)(target->unit_prefix | unit_number);
 }
 
 static struct target_unit *find_unit(
@@ -434,7 +496,7 @@ static struct target_unit *find_unit(
     size_t index;
 
     for (index = 0U; index < target->config.unit_count; ++index) {
-        if (target_unit(&target->units[index]) == wire_unit) {
+        if (target->units[index].wire_unit == wire_unit) {
             return &target->units[index];
         }
     }
@@ -449,7 +511,7 @@ static const struct target_unit *find_unit_const(
     size_t index;
 
     for (index = 0U; index < target->config.unit_count; ++index) {
-        if (target_unit(&target->units[index]) == wire_unit) {
+        if (target->units[index].wire_unit == wire_unit) {
             return &target->units[index];
         }
     }
@@ -694,7 +756,7 @@ static void unit_characteristics(
 
     memset(&end, 0, sizeof(end));
     end.header.command_reference = command_reference;
-    end.header.unit = target_unit(unit);
+    end.header.unit = unit->wire_unit;
     end.header.opcode = opcode;
     end.header.modifier_status = status;
     end.is_end = true;
@@ -792,7 +854,7 @@ static struct request *allocate_request(
             request->used = true;
             request->generation = generation;
             request->host = host;
-            request->unit = target_unit(unit);
+            request->unit = unit->wire_unit;
             ++unit->running;
             handle->slot = (uint32_t)index;
             handle->generation = generation;
@@ -1081,7 +1143,7 @@ static enum mscpd_mscp_target_status handle_abort(
 
     (void)mscpd_wire_read_le32(raw, 12U, &target_reference);
     struct pending_command *pending = find_pending(target, host, target_reference);
-    if (pending != NULL && target_unit(pending->unit) == command->header.unit) {
+    if (pending != NULL && pending->unit->wire_unit == command->header.unit) {
         basic_end(&emitted, target_reference, command->header.unit,
             pending->opcode, MSCP_ST_ABRTD, end_size(pending->opcode));
         remove_pending(target, pending);
@@ -1152,7 +1214,7 @@ static void handle_gtcmd(
         progress = request->progress;
     } else {
         struct pending_command *pending = find_pending(target, host, target_reference);
-        if (pending != NULL && target_unit(pending->unit) == command->header.unit) {
+        if (pending != NULL && pending->unit->wire_unit == command->header.unit) {
             progress = UINT32_MAX;
         }
     }
@@ -1488,7 +1550,7 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
     }
     case MSCP_OP_GTUNT:
         if (command.header.modifier_status == MSCP_MD_NXUNT) {
-            uint16_t requested = command.header.unit & (uint16_t)~MSCPD_MSCP_SLUN;
+            uint16_t requested = command.header.unit & (uint16_t)~target->unit_prefix;
             struct target_unit *next = find_next_unit(target, requested);
 
             if (next == NULL) {
