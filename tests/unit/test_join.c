@@ -951,7 +951,7 @@ static int test_outgoing_reservation(void)
     struct mscpd_cm_reservation pending = {0};
     uint32_t highest = 15U;
     const uint32_t member = UINT32_C(0x10002), id = UINT32_C(0x60301022);
-    enum mscpd_cm_reservation_result result;
+    enum mscpd_cm_reply_result result;
     uint64_t expiry = 0U;
 
     CHECK(mscpd_cm_request_join_reservation(&pending, member, id, &stream, &current,
@@ -968,16 +968,16 @@ static int test_outgoing_reservation(void)
         &highest, &result) == MSCPD_WIRE_INVALID);
     CHECK(mscpd_cm_finish_reservation(&pending, member, sent, &highest, &result) == MSCPD_WIRE_INVALID);
     CHECK(mscpd_cm_finish_reservation(&pending, member + UINT32_C(0x10000), reply, &highest, &result) == MSCPD_WIRE_OK);
-    CHECK(result == MSCPD_CM_RESERVATION_STALE && pending.response_id == id && highest == 15U);
+    CHECK(result == MSCPD_CM_REPLY_STALE && pending.response_id == id && highest == 15U);
     /* A new attempt supersedes an earlier, canceled request to the same member. */
     pending = (struct mscpd_cm_reservation){0};
     CHECK(mscpd_cm_request_join_reservation(&pending, member, id + 1U, &stream, &current, out) == MSCPD_WIRE_OK);
     CHECK(mscpd_cm_finish_reservation(&pending, member, reply, &highest, &result) == MSCPD_WIRE_OK);
-    CHECK(result == MSCPD_CM_RESERVATION_STALE && pending.response_id == id + 1U && highest == 15U);
+    CHECK(result == MSCPD_CM_REPLY_STALE && pending.response_id == id + 1U && highest == 15U);
     /* The original grant is still live at the responder, so the retry is refused. */
     CHECK(mscpd_cm_reserve_transition(&stream, sent, &current, 20U, 9U, &expiry, response) == MSCPD_WIRE_OK);
     CHECK(mscpd_cm_finish_reservation(&pending, member, reply, &highest, &result) == MSCPD_WIRE_OK);
-    CHECK(result == MSCPD_CM_RESERVATION_DECLINED && !pending.response_id && highest == 15U);
+    CHECK(result == MSCPD_CM_REPLY_DECLINED && !pending.response_id && highest == 15U);
 
     uint32_t cases[][3] = {{15U, 20U, 21U}, {20U, 15U, 21U}, {20U, 20U, 21U},
         {0U, UINT32_MAX, 1U}, {UINT32_MAX - 1U, 1U, 2U}, {UINT32_MAX, UINT32_MAX, 1U},
@@ -987,10 +987,74 @@ static int test_outgoing_reservation(void)
         CHECK(mscpd_cm_request_join_reservation(&pending, member, id, &stream, &current, out) == MSCPD_WIRE_OK);
         CHECK(mscpd_cm_reserve_transition(&stream, sent, &current, cases[i][1], expiry, &expiry, response) == MSCPD_WIRE_OK);
         CHECK(mscpd_cm_finish_reservation(&pending, member, reply, &highest, &result) == MSCPD_WIRE_OK);
-        CHECK(result == MSCPD_CM_RESERVATION_GRANTED && !pending.response_id && highest == cases[i][2]);
+        CHECK(result == MSCPD_CM_REPLY_GRANTED && !pending.response_id && highest == cases[i][2]);
         CHECK(mscpd_cm_finish_reservation(&pending, member, reply, &highest, &result) == MSCPD_WIRE_OK);
-        CHECK(result == MSCPD_CM_RESERVATION_STALE && highest == cases[i][2]);
+        CHECK(result == MSCPD_CM_REPLY_STALE && highest == cases[i][2]);
     }
+    return 0;
+}
+
+static int test_coordinator_lock_order(void)
+{
+    struct mscpd_join view = {0}, receiver = {0};
+    struct mscpd_cm_lock_sequence locks = {0};
+    struct mscpd_cm_stream stream = {0};
+    struct mscpd_cluster_identity local = {{0x12U}, 9U}, a = {{0x7fU}, 1U}, b = {{0x80U}, 2U};
+    const uint32_t first = UINT32_C(0x20007), second = UINT32_C(0x30004), self = UINT32_C(0x10003);
+    view.local = local;
+    view.members[3] = (struct mscpd_cluster_member){.identity = local, .csid = self};
+    view.members[4] = (struct mscpd_cluster_member){.identity = a, .csid = second};
+    uint8_t absent[MSCPD_CLUSTER_VECTOR_BYTES] = {0};
+    CHECK(mscpd_cm_first_reserver(&view, absent) == self);
+    view.members[7] = (struct mscpd_cluster_member){.identity = b, .csid = first};
+    CHECK(mscpd_cm_first_reserver(&view, absent) == first);
+    absent[0] = 0x80U;
+    CHECK(mscpd_cm_first_reserver(&view, absent) == self);
+    absent[0] |= 8U;
+    CHECK(mscpd_cm_first_reserver(&view, absent) == second);
+    absent[0] |= 16U;
+    CHECK(mscpd_cm_first_reserver(&view, absent) == 0U);
+
+    uint8_t bytes[132], answer[132];
+    struct mscpd_mut_span out = {bytes, sizeof(bytes)}, reply_out = {answer, sizeof(answer)};
+    struct mscpd_span sent = {bytes, sizeof(bytes)}, reply = {answer, sizeof(answer)};
+    const uint64_t stamp = UINT64_C(0x0102070d10203040);
+    CHECK(mscpd_cm_begin_locks(&locks, &view, 19U, stamp) == MSCPD_WIRE_OK);
+    CHECK(locks.count == 2U && locks.target[0] == first && locks.target[1] == second);
+    CHECK(mscpd_cm_request_lock(&locks, second, 13U, &stream, out) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_cm_request_lock(&locks, first, 13U, &stream, out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cm_request_lock(&locks, first, 14U, &stream, out) == MSCPD_WIRE_INVALID);
+    struct mscpd_cluster_header h;
+    uint32_t highest = 18U;
+    bool accepted;
+    CHECK(mscpd_join_receive_lock(&receiver, &highest, true, &b, &local, sent, &accepted) == MSCPD_WIRE_OK);
+    CHECK(accepted && receiver.timestamp == stamp && receiver.transaction == 19U);
+    CHECK(mscpd_cluster_decode_header(sent, &h) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cm_join_response(&receiver, &stream, &h, accepted, reply_out) == MSCPD_WIRE_OK);
+    enum mscpd_cm_reply_result result;
+    CHECK(mscpd_cm_finish_lock(&locks, second, reply, &result) == MSCPD_WIRE_OK);
+    CHECK(result == MSCPD_CM_REPLY_STALE && !locks.granted && locks.pending_response == 13U);
+    CHECK(mscpd_cm_finish_lock(&locks, first, reply, &result) == MSCPD_WIRE_OK);
+    CHECK(result == MSCPD_CM_REPLY_GRANTED && locks.granted == 1U && !locks.pending_response);
+    CHECK(mscpd_cm_request_lock(&locks, second, 14U, &stream, out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cm_finish_lock(&locks, first, reply, &result) == MSCPD_WIRE_OK);
+    CHECK(result == MSCPD_CM_REPLY_STALE && locks.pending_response == 14U);
+    struct mscpd_cm_lock_sequence interrupted = locks;
+    interrupted.canceling = true;
+    CHECK(mscpd_cm_unlock(&interrupted, first, &stream, out) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_cluster_decode_header(sent, &h) == MSCPD_WIRE_OK && h.response_id == 14U);
+    CHECK(mscpd_cm_join_response(&receiver, &stream, &h, true, reply_out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cm_finish_lock(&interrupted, second, reply, &result) == MSCPD_WIRE_OK);
+    CHECK(interrupted.canceling && interrupted.granted == 2U);
+    CHECK(mscpd_cm_join_response(&receiver, &stream, &h, false, reply_out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cm_finish_lock(&locks, second, reply, &result) == MSCPD_WIRE_OK);
+    CHECK(result == MSCPD_CM_REPLY_DECLINED && locks.canceling && locks.granted == 1U);
+    CHECK(mscpd_cm_unlock(&locks, second, &stream, out) == MSCPD_WIRE_INVALID);
+    CHECK(mscpd_cm_unlock(&locks, first, &stream, out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cluster_decode_header(sent, &h) == MSCPD_WIRE_OK && !h.response && !h.response_id && h.function == 4U);
+    CHECK(bytes[12] == 19U && bytes[16] == 0x50U && bytes[17] == 2U);
+    ++locks.released;
+    CHECK(mscpd_cm_unlock(&locks, first, &stream, out) == MSCPD_WIRE_INVALID);
     return 0;
 }
 
@@ -999,6 +1063,7 @@ int main(void)
     CHECK(test_csid_allocation() == 0);
     CHECK(test_transition_reservation() == 0);
     CHECK(test_outgoing_reservation() == 0);
+    CHECK(test_coordinator_lock_order() == 0);
     CHECK(test_quorum_transition() == 0);
     CHECK(test_cwlnm_inactive_reply() == 0);
     CHECK(test_quorum_messages() == 0);

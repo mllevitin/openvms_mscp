@@ -211,7 +211,7 @@ enum mscpd_wire_status mscpd_cm_request_join_reservation(struct mscpd_cm_reserva
 
 enum mscpd_wire_status mscpd_cm_finish_reservation(struct mscpd_cm_reservation *pending,
     uint32_t sender_csid, struct mscpd_span reply, uint32_t *highest_seen,
-    enum mscpd_cm_reservation_result *result)
+    enum mscpd_cm_reply_result *result)
 {
     struct mscpd_cluster_header header;
     if (!pending || !highest_seen || !result || !sender_csid || reply.size != MSCPD_CLUSTER_P27_MESSAGE_SIZE)
@@ -221,12 +221,12 @@ enum mscpd_wire_status mscpd_cm_finish_reservation(struct mscpd_cm_reservation *
     if (!header.response || header.facility != 1U || header.function != MSCPD_CM_RESLOCK || !header.response_id)
         return MSCPD_WIRE_INVALID;
     if (pending->response_id != header.response_id || pending->member_csid != sender_csid) {
-        *result = MSCPD_CM_RESERVATION_STALE;
+        *result = MSCPD_CM_REPLY_STALE;
         return MSCPD_WIRE_OK;
     }
     *pending = (struct mscpd_cm_reservation){0};
     if (!(reply.data[18] & 1U)) {
-        *result = MSCPD_CM_RESERVATION_DECLINED;
+        *result = MSCPD_CM_REPLY_DECLINED;
         return MSCPD_WIRE_OK;
     }
     uint32_t remote_highest;
@@ -234,7 +234,112 @@ enum mscpd_wire_status mscpd_cm_finish_reservation(struct mscpd_cm_reservation *
     uint32_t highest = *highest_seen;
     if ((highest - remote_highest) & UINT32_C(0x80000000)) highest = remote_highest;
     *highest_seen = mscpd_cm_next_transaction(highest);
-    *result = MSCPD_CM_RESERVATION_GRANTED;
+    *result = MSCPD_CM_REPLY_GRANTED;
+    return MSCPD_WIRE_OK;
+}
+
+bool mscpd_cm_system_precedes(const uint8_t first[6], const uint8_t second[6])
+{
+    for (size_t i = 0U; i < 6U; ++i) {
+        if (first[i] != second[i]) return (first[i] ^ 0x80U) < (second[i] ^ 0x80U);
+    }
+    return false;
+}
+
+uint32_t mscpd_cm_first_reserver(const struct mscpd_join *view,
+    const uint8_t long_break[MSCPD_CLUSTER_VECTOR_BYTES])
+{
+    const struct mscpd_cluster_member *first = NULL;
+    if (!view || !long_break) return 0U;
+    for (size_t i = 1U; i < MSCPD_CLUSTER_SLOTS; ++i) {
+        const struct mscpd_cluster_member *member = &view->members[i];
+        if (member->csid && !(long_break[i / 8U] & (1U << (i % 8U)))
+            && (!first || mscpd_cm_system_precedes(member->identity.system_id, first->identity.system_id)))
+            first = member;
+    }
+    return first ? first->csid : 0U;
+}
+
+enum mscpd_wire_status mscpd_cm_begin_locks(struct mscpd_cm_lock_sequence *locks,
+    const struct mscpd_join *selected, uint32_t transaction, uint64_t timestamp)
+{
+    if (!locks || locks->transaction || !selected || !transaction || !timestamp) return MSCPD_WIRE_INVALID;
+    size_t count = 0U;
+    bool local = false;
+    for (size_t i = 1U; i < MSCPD_CLUSTER_SLOTS; ++i) {
+        const struct mscpd_cluster_member *member = &selected->members[i];
+        if (!member->csid) continue;
+        if ((member->csid & UINT16_MAX) != i) return MSCPD_WIRE_INVALID;
+        if (!memcmp(selected->local.system_id, member->identity.system_id, sizeof(selected->local.system_id))) {
+            if (local || selected->local.incarnation != member->identity.incarnation) return MSCPD_WIRE_INVALID;
+            local = true;
+            continue;
+        }
+        size_t pos = count;
+        while (pos) {
+            const struct mscpd_cluster_member *previous = &selected->members[locks->target[pos - 1U] & UINT16_MAX];
+            if (!mscpd_cm_system_precedes(member->identity.system_id, previous->identity.system_id)) break;
+            locks->target[pos] = locks->target[pos - 1U];
+            --pos;
+        }
+        locks->target[pos] = member->csid;
+        ++count;
+    }
+    if (!local || !count) return MSCPD_WIRE_INVALID;
+    locks->count = count;
+    locks->transaction = transaction;
+    locks->timestamp = timestamp;
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_cm_request_lock(struct mscpd_cm_lock_sequence *locks,
+    uint32_t member_csid, uint32_t response_id, const struct mscpd_cm_stream *stream, struct mscpd_mut_span output)
+{
+    if (!locks || !locks->transaction || locks->canceling || locks->pending_response || !response_id
+        || locks->granted >= locks->count || member_csid != locks->target[locks->granted]) return MSCPD_WIRE_INVALID;
+    enum mscpd_wire_status status = begin_message(stream, 1U, 3U, response_id, output);
+    if (status != MSCPD_WIRE_OK) return status;
+    const struct mscpd_cm_transition lock = {locks->transaction, 0x20U, 2U};
+    put_transition(output, &lock);
+    (void)mscpd_wire_write_le64(output, 20U, locks->timestamp);
+    locks->pending_response = response_id;
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_cm_finish_lock(struct mscpd_cm_lock_sequence *locks,
+    uint32_t sender_csid, struct mscpd_span reply, enum mscpd_cm_reply_result *result)
+{
+    struct mscpd_cluster_header header;
+    if (!locks || !sender_csid || !result || reply.size != MSCPD_CLUSTER_P27_MESSAGE_SIZE) return MSCPD_WIRE_INVALID;
+    enum mscpd_wire_status status = mscpd_cluster_decode_header(reply, &header);
+    if (status != MSCPD_WIRE_OK) return status;
+    if (!header.response || header.facility != 1U || header.function != 3U || !header.response_id)
+        return MSCPD_WIRE_INVALID;
+    if (locks->pending_response != header.response_id || locks->granted >= locks->count
+        || sender_csid != locks->target[locks->granted]) {
+        *result = MSCPD_CM_REPLY_STALE;
+        return MSCPD_WIRE_OK;
+    }
+    locks->pending_response = 0U;
+    if (reply.data[18] & 1U) {
+        ++locks->granted;
+        *result = MSCPD_CM_REPLY_GRANTED;
+    } else {
+        locks->canceling = true;
+        *result = MSCPD_CM_REPLY_DECLINED;
+    }
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_cm_unlock(const struct mscpd_cm_lock_sequence *locks,
+    uint32_t member_csid, const struct mscpd_cm_stream *stream, struct mscpd_mut_span output)
+{
+    if (!locks || !locks->canceling || locks->pending_response || locks->released >= locks->granted
+        || member_csid != locks->target[locks->released]) return MSCPD_WIRE_INVALID;
+    enum mscpd_wire_status status = begin_message(stream, 1U, 4U, 0U, output);
+    if (status != MSCPD_WIRE_OK) return status;
+    const struct mscpd_cm_transition unlock = {locks->transaction, 0x50U, 2U};
+    put_transition(output, &unlock);
     return MSCPD_WIRE_OK;
 }
 

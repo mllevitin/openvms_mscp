@@ -750,6 +750,28 @@ selected its coordinator. Busy and outranked members can defer it while keeping
 their sessions. An elected Unix member still needs to drive the outgoing JOIN
 transaction before it can admit a new member.
 
+### Coordinator reservation and lock ordering
+
+The coordinator reserves the first incumbent in signed system ID order whose
+connection has no long break. When that member is local, the coordinator
+allocates a transition number directly. A remote reservation carries the
+previous transaction number, the current phase and the JOIN operation code.
+The responder reports its own transition context. Only an ACK matching the
+member CSID and outstanding response ID can advance the transaction number.
+Allocation skips zero on wrap.
+
+After provisional CSID assignment, the coordinator takes its local lock and
+requests one remote lock at a time in system ID order, including the joining
+node. Each accepted reply extends the list of peers to unlock on cancellation.
+If cancellation races an outstanding LOCK, its ACK still obliges the
+coordinator to send that member an UNLOCK.
+
+The CM library implements these operations. The active coordinator still
+needs to drive them through membership proposal and commit. The active Unix
+candidate handles cancellation both before and after the first proposal.
+It retains its SCS connection and highest transaction number and schedules
+a new admission attempt after the short CM timeout.
+
 ### Acknowledged CM messages
 
 Each CM peer owns a FIFO of transmitted P27 messages. A cumulative CM

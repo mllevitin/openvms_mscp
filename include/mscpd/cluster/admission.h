@@ -53,8 +53,8 @@ struct mscpd_cm_reservation {
     uint32_t member_csid, response_id;
 };
 
-enum mscpd_cm_reservation_result {
-    MSCPD_CM_RESERVATION_STALE, MSCPD_CM_RESERVATION_DECLINED, MSCPD_CM_RESERVATION_GRANTED
+enum mscpd_cm_reply_result {
+    MSCPD_CM_REPLY_STALE, MSCPD_CM_REPLY_DECLINED, MSCPD_CM_REPLY_GRANTED
 };
 
 enum mscpd_wire_status mscpd_cm_request_join_reservation(struct mscpd_cm_reservation *pending,
@@ -64,9 +64,38 @@ enum mscpd_wire_status mscpd_cm_request_join_reservation(struct mscpd_cm_reserva
  * highest_seen intact. A reply reports the responder's own transition. */
 enum mscpd_wire_status mscpd_cm_finish_reservation(struct mscpd_cm_reservation *pending,
     uint32_t sender_csid, struct mscpd_span reply, uint32_t *highest_seen,
-    enum mscpd_cm_reservation_result *result);
+    enum mscpd_cm_reply_result *result);
 /* A coordinator reserving itself uses the same allocation without a packet. */
 uint32_t mscpd_cm_next_transaction(uint32_t highest_seen);
+
+/* CM scans system IDs as six signed bytes in wire order. */
+bool mscpd_cm_system_precedes(const uint8_t first[6], const uint8_t second[6]);
+/* Before assignment, reserve the first eligible incumbent, including self. */
+uint32_t mscpd_cm_first_reserver(const struct mscpd_join *view,
+    const uint8_t long_break[MSCPD_CLUSTER_VECTOR_BYTES]);
+
+struct mscpd_cm_lock_sequence {
+    uint32_t transaction, pending_response;
+    uint64_t timestamp;
+    size_t count, granted, released;
+    uint32_t target[MSCPD_CLUSTER_SLOTS - 1U];
+    bool canceling;
+};
+
+/* The selected view contains the candidate with its provisional CSID.
+ * The local node takes its own lock immediately. Remote requests follow
+ * in system ID order. Keep the sequence for the entire transaction. */
+enum mscpd_wire_status mscpd_cm_begin_locks(struct mscpd_cm_lock_sequence *locks,
+    const struct mscpd_join *selected, uint32_t transaction, uint64_t timestamp);
+enum mscpd_wire_status mscpd_cm_request_lock(struct mscpd_cm_lock_sequence *locks,
+    uint32_t member_csid, uint32_t response_id, const struct mscpd_cm_stream *stream, struct mscpd_mut_span output);
+enum mscpd_wire_status mscpd_cm_finish_lock(struct mscpd_cm_lock_sequence *locks,
+    uint32_t sender_csid, struct mscpd_span reply, enum mscpd_cm_reply_result *result);
+/* Set canceling when a transition is abandoned. Resolve any in-flight
+ * request before releasing all acknowledged peers in their original order.
+ * Advance released only after the send has been accepted by the CM stream. */
+enum mscpd_wire_status mscpd_cm_unlock(const struct mscpd_cm_lock_sequence *locks,
+    uint32_t member_csid, const struct mscpd_cm_stream *stream, struct mscpd_mut_span output);
 
 enum mscpd_wire_status mscpd_cm_reserve_transition(const struct mscpd_cm_stream *stream,
     struct mscpd_span request, const struct mscpd_cm_transition *current, uint32_t highest_seen,

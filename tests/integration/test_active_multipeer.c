@@ -3300,6 +3300,39 @@ static void check_unanswered_join(struct active_runtime *runtime)
     sent = earlier->cm_stream.sent;
     runtime->now_ms += 20000U;
     CHECK(request_admission(runtime) && earlier->cm_stream.sent == sent && !runtime->admission_retry_at_ms);
+    /* Cancellation can arrive before DESC or after a candidate accepted
+     * phase one. In either case ordinary JOIN must remain usable. */
+    runtime->options.cluster_probe = CLUSTER_JOIN;
+    for (unsigned attempt = 0U; attempt < 2U; ++attempt) {
+        struct active_peer *owner = runtime->admission_coordinator;
+        uint32_t tx = runtime->admission->transaction;
+        struct mscpd_mut_span out = {bytes, sizeof(bytes)};
+        CHECK(mscpd_wire_write_le32(out, 12U, tx) == MSCPD_WIRE_OK);
+        bytes[4] = 0U;
+        bytes[9] = 4U;
+        bytes[16] = 0x50U;
+        struct mscpd_cluster_header unlock;
+        CHECK(mscpd_cluster_decode_header(input, &unlock) == MSCPD_WIRE_OK);
+        uint32_t high = runtime->admission_highest;
+        CHECK(stage_admission_request(owner, input, &unlock));
+        CHECK(runtime->admission->phase == MSCPD_JOIN_IDLE && !runtime->admission_released && !runtime->proposal_seen);
+        CHECK(runtime->admission_highest == high && !runtime->failed && owner->cluster_link.connected);
+        CHECK(runtime->admission_retry_at_ms >= runtime->now_ms + 500U
+            && runtime->admission_retry_at_ms < runtime->now_ms + 5000U);
+        runtime->now_ms = runtime->admission_retry_at_ms;
+        CHECK(request_admission(runtime) && runtime->admission_coordinator == later);
+        bytes[4] = 15U;
+        bytes[9] = 3U;
+        bytes[16] = 0x20U;
+        CHECK(mscpd_wire_write_le32(out, 12U, high + 1U) == MSCPD_WIRE_OK);
+        CHECK(mscpd_cluster_decode_header(input, &lock) == MSCPD_WIRE_OK);
+        CHECK(stage_admission_request(later, input, &lock) && runtime->admission->phase == MSCPD_JOIN_COLLECTING);
+        if (!attempt) {
+            runtime->admission->phase = MSCPD_JOIN_PREPARED;
+            runtime->proposal_seen = true;
+        }
+    }
+
 }
 
 static void test_cluster_connect(enum cluster_probe_test scenario)
