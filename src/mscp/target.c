@@ -473,7 +473,7 @@ static struct target_unit *find_next_unit(
 
 static bool transfer_descriptor_valid(const struct mscpd_mscp_transfer *transfer)
 {
-    return transfer->byte_count <= MSCPD_STORAGE_MAX_TRANSFER
+    return transfer->byte_count <= MSCPD_MSCP_MAX_DATA_BYTES
         && transfer->buffer_name != 0U && transfer->remote_connection != 0U
         && transfer->buffer_offset <= UINT32_MAX - transfer->byte_count;
 }
@@ -485,12 +485,20 @@ static bool transfer_fits_unit(const struct mscpd_mscp_transfer *transfer, uint3
         && (transfer->byte_count - 1U) / MSCPD_STORAGE_BLOCK_SIZE <= maximum_lbn - transfer->logical_block;
 }
 
+/* A multi-chunk WRITE owns the unit until its final completion. Only
+ * single-buffer writes are eligible for a shared durability barrier. */
+static bool groupable_write(const struct mscpd_mscp_message *command)
+{
+    return command->header.opcode == MSCP_OP_WRITE && command->header.modifier_status == 0U
+        && command->transfer.byte_count > 0U
+        && command->transfer.byte_count <= MSCPD_STORAGE_MAX_TRANSFER;
+}
+
 static struct write_range plain_write_range(const struct mscpd_mscp_message *command,
     const struct target_unit *unit)
 {
     struct write_range range = {0};
-    if (command->header.opcode == MSCP_OP_WRITE && command->header.modifier_status == 0U
-        && command->transfer.byte_count != 0U && transfer_descriptor_valid(&command->transfer)
+    if (groupable_write(command) && transfer_descriptor_valid(&command->transfer)
         && transfer_fits_unit(&command->transfer, unit->config.maximum_lbn)) {
         range.offset = (uint64_t)command->transfer.logical_block * MSCPD_STORAGE_BLOCK_SIZE;
         range.bytes = command->transfer.byte_count;
@@ -1209,14 +1217,22 @@ static void emit_data_action(
 {
     struct mscpd_mscp_action emitted = {0};
 
+    if (type == MSCPD_MSCP_ACTION_READ_TRANSFER && !request->verify
+        && request->chunk_bytes == request->byte_count - request->completed_bytes) {
+        read_end(request, &emitted);
+    }
     emitted.request = handle;
     emitted.unit = request->unit;
-    emitted.storage_offset = (uint64_t)request->logical_block * MSCPD_STORAGE_BLOCK_SIZE;
-    emitted.byte_count = request->byte_count;
-    emitted.remote_buffer_offset = request->remote_buffer_offset;
+    emitted.storage_offset = (uint64_t)request->logical_block * MSCPD_STORAGE_BLOCK_SIZE
+        + request->completed_bytes;
+    emitted.byte_count = request->chunk_bytes;
+    emitted.remote_buffer_offset = request->remote_buffer_offset + request->completed_bytes;
     emitted.remote_buffer_name = request->remote_buffer_name;
     emitted.remote_connection = request->remote_connection;
-    emitted.verify = request->verify;
+    /* WRITE verification re-fetches the host bytes after durable storage. */
+    emitted.verify = request->verify && type != MSCPD_MSCP_ACTION_WRITE_STORAGE;
+    emitted.reuse_buffer = request->completed_bytes != 0U || request->compare_retried
+        || (type == MSCPD_MSCP_ACTION_COMPARE_TRANSFER && request->verify);
     emit(type, &emitted, action, context);
 }
 
@@ -1229,6 +1245,39 @@ static void fetch_for_compare(
     request->compare_phase = COMPARE_FETCH;
     --request->progress;
     emit_data_action(request, handle, MSCPD_MSCP_ACTION_COMPARE_TRANSFER, action, context);
+}
+
+/* Keep the original descriptor for the single END. A retry stays on the
+ * same chunk. Only fully completed chunks advance both byte offsets. */
+static void start_data_chunk(struct request *request, struct mscpd_mscp_request_handle handle,
+    mscpd_mscp_action_fn action, void *context)
+{
+    bool write = request->opcode == MSCP_OP_WRITE;
+    uint32_t remaining = request->byte_count - request->completed_bytes;
+
+    request->chunk_bytes = remaining > MSCPD_STORAGE_MAX_TRANSFER
+        ? MSCPD_STORAGE_MAX_TRANSFER : remaining;
+    request->compare_phase = COMPARE_NONE;
+    request->compare_retried = false;
+    if (request->opcode == MSCP_OP_COMP) {
+        fetch_for_compare(request, handle, action, context);
+        return;
+    }
+    request->state = write ? MSCPD_MSCP_REQUEST_TRANSFER : MSCPD_MSCP_REQUEST_STORAGE;
+    emit_data_action(request, handle,
+        write ? MSCPD_MSCP_ACTION_WRITE_TRANSFER : MSCPD_MSCP_ACTION_READ_STORAGE, action, context);
+}
+
+static bool next_data_chunk(struct request *request, struct mscpd_mscp_request_handle handle,
+    mscpd_mscp_action_fn action, void *context)
+{
+    request->completed_bytes += request->chunk_bytes;
+    if (request->completed_bytes == request->byte_count) {
+        return false;
+    }
+    --request->progress;
+    start_data_chunk(request, handle, action, context);
+    return true;
 }
 
 static enum mscpd_mscp_target_status handle_transfer(
@@ -1292,11 +1341,9 @@ static enum mscpd_mscp_target_status handle_transfer(
         emit(MSCPD_MSCP_ACTION_FATAL, NULL, action, context);
         return MSCPD_MSCP_TARGET_CAPACITY;
     }
-    request->state = write ? MSCPD_MSCP_REQUEST_TRANSFER : MSCPD_MSCP_REQUEST_STORAGE;
     request->opcode = opcode;
     request->command_reference = command->header.command_reference;
     request->byte_count = command->transfer.byte_count;
-    request->chunk_bytes = request->byte_count;
     request->verify = (command->header.modifier_status & MSCP_MD_COMP) != 0U;
     request->suppress_recovery = (command->header.modifier_status & MSCP_MD_SEREC) != 0U;
     request->logical_block = command->transfer.logical_block;
@@ -1304,20 +1351,15 @@ static enum mscpd_mscp_target_status handle_transfer(
     request->remote_buffer_name = command->transfer.buffer_name;
     request->remote_connection = command->transfer.remote_connection;
     request->progress = UINT32_MAX - 1U;
-    if (opcode == MSCP_OP_COMP) {
-        /* COMP fetches the host bytes once and never submits a write. */
-        fetch_for_compare(request, handle, action, context);
-        return MSCPD_MSCP_TARGET_OK;
-    }
-    if (write && command->header.modifier_status == 0U) {
+    if (groupable_write(command)) {
         unit->writes[unit->write_count++] = request;
     }
     if (erase) {
+        request->state = MSCPD_MSCP_REQUEST_STORAGE;
         erase_chunk(request, handle, action, context);
-        return MSCPD_MSCP_TARGET_OK;
+    } else {
+        start_data_chunk(request, handle, action, context);
     }
-    emit_data_action(request, handle,
-        write ? MSCPD_MSCP_ACTION_WRITE_TRANSFER : MSCPD_MSCP_ACTION_READ_STORAGE, action, context);
     return MSCPD_MSCP_TARGET_OK;
 }
 
@@ -1760,7 +1802,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
             }
             /* A deliberate host comparison can differ without a device error. */
             if (request->opcode != MSCP_OP_COMP) {
-                log_compare_error(target, request, unit, (uint32_t)result->bytes_transferred, &route);
+                log_compare_error(target, request, unit,
+                    request->completed_bytes + (uint32_t)result->bytes_transferred, &route);
             }
         }
         if (request->detached) {
@@ -1780,10 +1823,10 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
             basic_end(&emitted, request->command_reference, request->unit,
                 request->opcode, result->status == MSCPD_STORAGE_COMPARE_FAILED
                     ? MSCP_ST_COMP : MSCP_ST_DRIVE, transfer_end_size(request->opcode));
-            if (result->status == MSCPD_STORAGE_COMPARE_FAILED) {
-                (void)mscpd_wire_write_le32((struct mscpd_mut_span){emitted.message,
-                    emitted.message_size}, 12U, (uint32_t)result->bytes_transferred);
-            }
+            uint32_t matched = result->status == MSCPD_STORAGE_COMPARE_FAILED
+                ? (uint32_t)result->bytes_transferred : 0U;
+            (void)mscpd_wire_write_le32((struct mscpd_mut_span){emitted.message,
+                emitted.message_size}, 12U, request->completed_bytes + matched);
             emitted.request = handle;
             emit_request_end(request, &emitted, action, context);
             release_request(target, request);
@@ -1813,7 +1856,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
     if (result->status != MSCPD_STORAGE_OK
         || result->bytes_transferred != request->chunk_bytes) {
         if (result->status == MSCPD_STORAGE_MEDIA_CHANGED
-            || (request->opcode == MSCP_OP_COMP && result->status == MSCPD_STORAGE_IO)
+            || (result->status == MSCPD_STORAGE_IO
+                && (request->opcode == MSCP_OP_COMP || request->completed_bytes != 0U))
             || (unit->config.writable && (result->status == MSCPD_STORAGE_IO
                 || result->status == MSCPD_STORAGE_NO_SPACE
                 || result->status == MSCPD_STORAGE_SYNC_FAILED
@@ -1841,6 +1885,11 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
     }
     if (request->opcode == MSCP_OP_WRITE && request->verify && request->compare_phase == COMPARE_NONE) {
         fetch_for_compare(request, handle, action, context);
+        return MSCPD_MSCP_TARGET_OK;
+    }
+    /* Plain READ advances on the transport ACK, never on the disk read. */
+    if ((request->opcode == MSCP_OP_WRITE || request->compare_phase == COMPARE_CHECK)
+        && next_data_chunk(request, handle, action, context)) {
         return MSCPD_MSCP_TARGET_OK;
     }
     if (request->opcode == MSCP_OP_READ && request->compare_phase == COMPARE_CHECK) {
@@ -1872,16 +1921,7 @@ enum mscpd_mscp_target_status mscpd_mscp_target_storage_complete(
     }
     request->state = MSCPD_MSCP_REQUEST_TRANSFER;
     --request->progress;
-    read_end(request, &emitted);
-    emitted.request = handle;
-    emitted.unit = request->unit;
-    emitted.byte_count = request->byte_count;
-    emitted.remote_buffer_offset = request->remote_buffer_offset;
-    emitted.remote_buffer_name = request->remote_buffer_name;
-    emitted.remote_connection = request->remote_connection;
-    /* A compare READ sends its END only after the compare. */
-    emitted.verify = request->verify;
-    emit(MSCPD_MSCP_ACTION_READ_TRANSFER, &emitted, action, context);
+    emit_data_action(request, handle, MSCPD_MSCP_ACTION_READ_TRANSFER, action, context);
     return MSCPD_MSCP_TARGET_OK;
 }
 
@@ -1897,7 +1937,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_commit_read_end(
     }
     request = request_from_handle(target, handle);
     if (request == NULL || request->state != MSCPD_MSCP_REQUEST_TRANSFER
-        || request->opcode != MSCP_OP_READ
+        || request->opcode != MSCP_OP_READ || request->verify
+        || request->chunk_bytes != request->byte_count - request->completed_bytes
         || request->abort_requested || request->end_committed) {
         return MSCPD_MSCP_TARGET_BAD_STATE;
     }
@@ -1937,6 +1978,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_transfer_complete(
 
         basic_end(&emitted, request->command_reference, request->unit,
             request->opcode, MSCP_ST_HSTBF, transfer_end_size(request->opcode));
+        (void)mscpd_wire_write_le32((struct mscpd_mut_span){emitted.message,
+            emitted.message_size}, 12U, request->completed_bytes);
         emitted.request = handle;
         emit_request_end(request, &emitted, action, context);
         release_request(target, request);
@@ -1952,8 +1995,6 @@ enum mscpd_mscp_target_status mscpd_mscp_target_transfer_complete(
     } else if (request->opcode == MSCP_OP_READ && request->verify) {
         fetch_for_compare(request, handle, action, context);
     } else if (request->opcode == MSCP_OP_WRITE) {
-        struct mscpd_mscp_action emitted;
-
         struct target_unit *unit = find_unit(target, request->unit);
         --request->progress;
         if (unit->write_count != 0U) {
@@ -1962,14 +2003,8 @@ enum mscpd_mscp_target_status mscpd_mscp_target_transfer_complete(
             return MSCPD_MSCP_TARGET_OK;
         }
         request->state = MSCPD_MSCP_REQUEST_STORAGE;
-        memset(&emitted, 0, sizeof(emitted));
-        emitted.request = handle;
-        emitted.unit = request->unit;
-        emitted.byte_count = request->byte_count;
-        emitted.storage_offset = (uint64_t)request->logical_block
-            * MSCPD_STORAGE_BLOCK_SIZE;
-        emit(MSCPD_MSCP_ACTION_WRITE_STORAGE, &emitted, action, context);
-    } else {
+        emit_data_action(request, handle, MSCPD_MSCP_ACTION_WRITE_STORAGE, action, context);
+    } else if (!next_data_chunk(request, handle, action, context)) {
         release_request(target, request);
     }
     return MSCPD_MSCP_TARGET_OK;

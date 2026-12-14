@@ -168,6 +168,7 @@ struct active_read {
     uint32_t waiting_sequence;
     uint8_t *buffer;
     uint32_t length;
+    uint32_t capacity;
     struct active_peer *peer;
     struct active_unit *unit;
 };
@@ -2472,7 +2473,7 @@ static void release_read(struct active_runtime *runtime, struct active_read *rea
         read->buffer_registered = false;
     }
     if (read->buffer != NULL) {
-        memset(read->buffer, 0, read->length);
+        memset(read->buffer, 0, read->capacity);
         free(read->buffer);
     }
     memset(read, 0, sizeof(*read));
@@ -2970,6 +2971,12 @@ static void execute_mscp_action(
             && action->message[10] == 6U && action->message[11] == 0U) {
             ++active_peer->mscp_write_refusals;
         }
+        /* Verified reads return a separate END after their last comparison. */
+        if (action->message_size == 32U && action->message[8] == UINT8_C(0xa1)
+            && action->message[10] == 0U && action->message[11] == 0U
+            && action->request.generation != 0U) {
+            ++active_peer->mscp_reads_completed;
+        }
         if (action->message_size == 36U
             && action->message[8] == UINT8_C(0xa2)
             && action->message[10] == 0U && action->message[11] == 0U
@@ -3004,19 +3011,13 @@ static void execute_mscp_action(
             runtime->failed = true;
             return;
         }
-        read = action->verify ? read_from_request(runtime, action->request) : NULL;
-        /* Only verification after READ/WRITE needs a previous transfer.
-         * Standalone COMP starts here with a fresh host receive buffer. */
-        if (refetch && action->verify && read == NULL) {
-            runtime->failed = true;
-            return;
-        }
-        if (read != NULL) {
-            /* The original transfer and any storage job have completed.
-             * Reuse their buffer for the host re-fetch and for retries. */
-            if (read->peer != active_peer || read->unit != unit
+        if (action->reuse_buffer) {
+            read = read_from_request(runtime, action->request);
+            /* The prior operation has completed. Reuse its allocation for
+             * retries, verification and subsequent chunks, including a short tail. */
+            if (read == NULL || read->peer != active_peer || read->unit != unit
                 || read->transfer_started || read->buffer == NULL
-                || read->length != action->byte_count) {
+                || action->byte_count > read->capacity) {
                 runtime->failed = true;
                 return;
             }
@@ -3036,7 +3037,8 @@ static void execute_mscp_action(
             }
             memset(read, 0, sizeof(*read));
             if (!sync) {
-                read->buffer = malloc(action->byte_count);
+                read->capacity = action->byte_count;
+                read->buffer = malloc(read->capacity);
                 if (read->buffer == NULL) {
                     runtime->failed = true;
                     return;
@@ -3113,7 +3115,7 @@ static void execute_mscp_action(
         if (status != MSCPD_STORAGE_WORKER_OK) {
             release_read(runtime, read);
             runtime->failed = true;
-        } else if (!sync) {
+        } else if (!sync && !action->reuse_buffer) {
             ++active_peer->mscp_reads;
         }
         return;
@@ -3143,7 +3145,8 @@ static void execute_mscp_action(
                 return;
             }
             memset(read, 0, sizeof(*read));
-            read->buffer = calloc(1U, action->byte_count);
+            read->capacity = action->byte_count;
+            read->buffer = calloc(1U, read->capacity);
             if (read->buffer == NULL) {
                 runtime->failed = true;
                 return;
@@ -3184,8 +3187,8 @@ static void execute_mscp_action(
             || !mscpd_scs_session_connection_info(active_peer->scs,
                 connection, &info)
             || action->remote_connection != info.local_connection
-            /* A compare READ sends its END only after the compare. */
-            || (!action->verify && mscpd_scs_session_prepare_reply_application(
+            /* Only the last plain READ chunk can carry the command reply. */
+            || (action->message_size != 0U && mscpd_scs_session_prepare_reply_application(
                 active_peer->scs, connection,
                 (struct mscpd_span){action->message, action->message_size},
                 runtime->now_ms,
@@ -3207,14 +3210,13 @@ static void execute_mscp_action(
                 connection.generation, info.local_connection, response_id,
                 read->buffer_handle, 0U, action->remote_buffer_name,
                 action->remote_buffer_offset, action->byte_count,
-                action->verify ? (struct mscpd_span){NULL, 0U}
-                    : (struct mscpd_span){final_message, final_size},
+                (struct mscpd_span){final_message, final_size},
                 runtime->now_ms, &read->transfer) != MSCPD_TRANSFER_OK) {
             runtime->failed = true;
             return;
         }
         read->transfer_started = true;
-        if ((!action->verify && mscpd_mscp_target_commit_read_end(runtime->mscp,
+        if ((final_size != 0U && mscpd_mscp_target_commit_read_end(runtime->mscp,
                 read->request) != MSCPD_MSCP_TARGET_OK)
             || !pump_read_transfers(active_peer)) {
             runtime->failed = true;
@@ -3593,9 +3595,9 @@ static void finish_transfer(
         runtime->failed = true;
     }
     bool finished = !mscpd_mscp_target_request_info(runtime->mscp, request, &info);
-    /* COMP receives host data too, but cannot satisfy a READ probe. */
+    /* Intermediate chunks keep the same request alive. */
     if (!runtime->failed && success && read->used && !read->receiving
-        && (finished ? !fetched : fetched && info.opcode == 0x21U)) {
+        && finished && !fetched) {
         ++active_peer->mscp_reads_completed;
     }
     /* A submitted storage job still owns the slot and its buffer. */

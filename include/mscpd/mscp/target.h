@@ -19,6 +19,8 @@
 #define MSCPD_MSCP_TARGET_MAX_UNIT_NUMBER UINT16_C(255)
 #define MSCPD_MSCP_SLUN UINT16_C(0x4000)
 #define MSCPD_MSCP_TARGET_MESSAGE_MAX 52U
+/* A single READ, WRITE or COMP may span multiple storage and SCS operations. */
+#define MSCPD_MSCP_MAX_DATA_BYTES (UINT32_C(16) * UINT32_C(1024) * UINT32_C(1024))
 
 enum mscpd_mscp_target_status {
     MSCPD_MSCP_TARGET_OK = 0,
@@ -93,11 +95,14 @@ struct mscpd_mscp_action {
     uint64_t storage_offset;
     uint32_t byte_count;
     bool verify;
+    /* Continue with the buffer already owned by this request. */
+    bool reuse_buffer;
     uint32_t remote_buffer_offset;
     uint32_t remote_buffer_name;
     uint32_t remote_connection;
     /* WRITE_GROUP lists the ready requests in disk submission order. */
     size_t group_count;
+    /* READ_TRANSFER carries an END only on the last unverified chunk. */
     size_t message_size;
     union {
         struct mscpd_mscp_compare_log compare_log;

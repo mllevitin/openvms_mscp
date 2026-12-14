@@ -462,7 +462,7 @@ static void test_invalid_paths(void)
 
     online(target, &log);
     command(bytes, UINT32_C(0x4002), UINT16_C(0x4001), 0x21U, 0U);
-    set_transfer(bytes, MSCPD_STORAGE_MAX_TRANSFER + 1U, 0U, 1U, 2U, 0U);
+    set_transfer(bytes, MSCPD_MSCP_MAX_DATA_BYTES + 1U, 0U, 1U, 2U, 0U);
     log.count = 0U;
     CHECK(receive_target(target,
         (struct mscpd_span){bytes, 36U}, record_action, &log)
@@ -1189,10 +1189,26 @@ static void test_error_log_lbn_boundary(void)
         struct mscpd_storage_result mismatch = {MSCPD_STORAGE_COMPARE_FAILED, 1000U, 0};
         log.count = 0U;
         command(cmd, 3U + i, 0x4001U, 0x21U, 0x4000U);
-        set_transfer(cmd, 1024U, 0U, 1U, 2U, start);
+        /* Trigger the error on the second chunk and retry only this suffix. */
+        set_transfer(cmd, MSCPD_STORAGE_MAX_TRANSFER + 1024U, 0U, 1U, 2U,
+            start - MSCPD_STORAGE_MAX_TRANSFER / MSCPD_STORAGE_BLOCK_SIZE);
         CHECK(receive_target(target, (struct mscpd_span){cmd, sizeof(cmd)}, record_action, &log) == MSCPD_MSCP_TARGET_OK);
         struct mscpd_mscp_request_handle request = log.actions[0].request;
+        const struct mscpd_storage_result first = {MSCPD_STORAGE_OK, MSCPD_STORAGE_MAX_TRANSFER, 0};
+        CHECK(mscpd_mscp_target_storage_complete(target, request, &first, record_action, &log)
+            == MSCPD_MSCP_TARGET_OK);
+        CHECK(mscpd_mscp_target_transfer_complete(target, request, true, record_action, &log)
+            == MSCPD_MSCP_TARGET_OK);
+        CHECK(mscpd_mscp_target_transfer_complete(target, request, true, record_action, &log)
+            == MSCPD_MSCP_TARGET_OK);
+        log.count = 0U;
+        CHECK(mscpd_mscp_target_storage_complete(target, request, &first, record_action, &log)
+            == MSCPD_MSCP_TARGET_OK);
         for (unsigned attempt = 0U; attempt < 2U; ++attempt) {
+            CHECK(log.actions[attempt].type == MSCPD_MSCP_ACTION_READ_STORAGE
+                && log.actions[attempt].byte_count == 1024U
+                && log.actions[attempt].storage_offset == (uint64_t)start * MSCPD_STORAGE_BLOCK_SIZE
+                && log.actions[attempt].remote_buffer_offset == MSCPD_STORAGE_MAX_TRANSFER);
             CHECK(mscpd_mscp_target_storage_complete(target, request, &ok, record_action, &log) == MSCPD_MSCP_TARGET_OK);
             CHECK(mscpd_mscp_target_transfer_complete(target, request, true, record_action, &log) == MSCPD_MSCP_TARGET_OK);
             CHECK(mscpd_mscp_target_transfer_complete(target, request, true, record_action, &log) == MSCPD_MSCP_TARGET_OK);
@@ -1325,18 +1341,173 @@ static void test_ready_write_after_disk_failure(void)
     mscpd_mscp_target_destroy(target);
 }
 
+static struct mscpd_mscp_request_handle start_large(struct mscpd_mscp_target *target,
+    struct action_log *log, uint8_t opcode, uint16_t modifier)
+{
+    uint8_t bytes[36];
+    command(bytes, 900U, UINT16_C(0x4001), opcode, modifier);
+    set_transfer(bytes, 2U * MSCPD_STORAGE_MAX_TRANSFER + 1U, 23U, 7U, 8U, 3U);
+    log->count = 0U;
+    CHECK(receive_target(target, (struct mscpd_span){bytes, sizeof(bytes)},
+        record_action, log) == MSCPD_MSCP_TARGET_OK);
+    CHECK(log->count == 1U && log->actions[0].byte_count == MSCPD_STORAGE_MAX_TRANSFER);
+    return log->actions[0].request;
+}
+
+static void test_large_write_order_and_failure(void)
+{
+    const uint32_t chunk = MSCPD_STORAGE_MAX_TRANSFER;
+    const struct mscpd_storage_result ok = {MSCPD_STORAGE_OK, chunk, 0};
+    const struct mscpd_storage_result failed = {MSCPD_STORAGE_SYNC_FAILED, chunk, EIO};
+
+    enum { ABORT_RECEIVE, DETACH_STORAGE, FAIL_SYNC, ABORT_STORAGE };
+    for (unsigned scenario = ABORT_RECEIVE; scenario <= ABORT_STORAGE; ++scenario) {
+        struct action_log log;
+        struct mscpd_mscp_target *target = new_writable(&log);
+        struct mscpd_mscp_request_handle h = start_large(target, &log, 0x22U, 0U);
+        CHECK(log.actions[0].type == MSCPD_MSCP_ACTION_WRITE_TRANSFER);
+        log.count = 0U;
+        CHECK(mscpd_mscp_target_transfer_complete(target, h, true, record_action, &log)
+            == MSCPD_MSCP_TARGET_OK);
+        CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_WRITE_STORAGE);
+        /* Even a disjoint short write cannot bypass the pending durability barrier. */
+        writable_command(target, &log, 901U, 0x22U, 8192U);
+        CHECK(log.count == 0U);
+        CHECK(mscpd_mscp_target_storage_complete(target, h, &ok, record_action, &log)
+            == MSCPD_MSCP_TARGET_OK);
+        CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_WRITE_TRANSFER);
+        CHECK(log.actions[0].remote_buffer_offset == 23U + chunk);
+        log.count = 0U;
+        CHECK(mscpd_mscp_target_pump(target, record_action, &log) == MSCPD_MSCP_TARGET_OK);
+        CHECK(log.count == 0U);
+        if (scenario == ABORT_RECEIVE) {
+            writable_command(target, &log, 902U, 0x01U, 900U);
+            CHECK(log.count == 0U);
+        }
+        CHECK(mscpd_mscp_target_transfer_complete(target, h, true, record_action, &log)
+            == MSCPD_MSCP_TARGET_OK);
+        if (scenario == ABORT_RECEIVE) {
+            CHECK(log.count == 2U && decode_end(&log.actions[0]).header.modifier_status == 2U);
+            CHECK(decode_end(&log.actions[1]).header.command_reference == 902U);
+        } else {
+            CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_WRITE_STORAGE);
+            CHECK(log.actions[0].storage_offset == 3U * 512U + chunk);
+            log.count = 0U;
+            if (scenario == DETACH_STORAGE) {
+                CHECK(mscpd_mscp_target_host_detach(target, test_host, record_action, &log)
+                    == MSCPD_MSCP_TARGET_OK);
+                CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_CANCEL_STORAGE);
+                CHECK(mscpd_mscp_target_outstanding(target) == 1U);
+                log.count = 0U;
+                CHECK(mscpd_mscp_target_storage_complete(target, h, &ok, record_action, &log)
+                    == MSCPD_MSCP_TARGET_OK);
+                CHECK(log.count == 0U && mscpd_mscp_target_outstanding(target) == 0U);
+                mscpd_mscp_target_destroy(target);
+                continue;
+            }
+            if (scenario == FAIL_SYNC) {
+                CHECK(mscpd_mscp_target_storage_complete(target, h, &failed, record_action, &log)
+                    == MSCPD_MSCP_TARGET_OK);
+                CHECK(log.count == 1U && decode_end(&log.actions[0]).header.modifier_status == 11U);
+                CHECK(decode_end(&log.actions[0]).transfer.byte_count == chunk && !target_online(target));
+            } else {
+                writable_command(target, &log, 902U, 0x01U, 900U);
+                CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_CANCEL_STORAGE);
+                log.count = 0U;
+                CHECK(mscpd_mscp_target_storage_complete(target, h, &ok, record_action, &log)
+                    == MSCPD_MSCP_TARGET_OK);
+                CHECK(log.count == 2U && decode_end(&log.actions[0]).header.modifier_status == 2U);
+            }
+        }
+        log.count = 0U;
+        CHECK(mscpd_mscp_target_pump(target, record_action, &log) == MSCPD_MSCP_TARGET_OK);
+        CHECK(log.count == 1U);
+        if (scenario == FAIL_SYNC) {
+            CHECK(decode_end(&log.actions[0]).header.modifier_status == 3U);
+        } else {
+            CHECK(log.actions[0].type == MSCPD_MSCP_ACTION_WRITE_TRANSFER);
+        }
+        mscpd_mscp_target_destroy(target);
+    }
+}
+
+static void test_large_read_and_compare(void)
+{
+    const uint32_t chunk = MSCPD_STORAGE_MAX_TRANSFER;
+    const struct mscpd_storage_result ok = {MSCPD_STORAGE_OK, chunk, 0};
+    const struct mscpd_storage_result mismatch = {MSCPD_STORAGE_COMPARE_FAILED, 777U, 0};
+    struct action_log log;
+    struct mscpd_mscp_target *target = new_writable(&log);
+    struct mscpd_mscp_request_handle h = start_large(target, &log, 0x21U, 0U);
+
+    log.count = 0U;
+    CHECK(mscpd_mscp_target_storage_complete(target, h, &ok, record_action, &log)
+        == MSCPD_MSCP_TARGET_OK);
+    CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_READ_TRANSFER
+        && log.actions[0].message_size == 0U);
+    CHECK(mscpd_mscp_target_commit_read_end(target, h) == MSCPD_MSCP_TARGET_BAD_STATE);
+    log.count = 0U;
+    CHECK(mscpd_mscp_target_transfer_complete(target, h, true, record_action, &log)
+        == MSCPD_MSCP_TARGET_OK);
+    CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_READ_STORAGE
+        && log.actions[0].storage_offset == 3U * 512U + chunk);
+    writable_command(target, &log, 901U, 0x01U, 900U);
+    CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_CANCEL_STORAGE);
+    log.count = 0U;
+    CHECK(mscpd_mscp_target_storage_complete(target, h, &ok, record_action, &log)
+        == MSCPD_MSCP_TARGET_OK);
+    CHECK(log.count == 2U && decode_end(&log.actions[0]).header.modifier_status == 2U);
+    CHECK(mscpd_mscp_target_outstanding(target) == 0U);
+
+    h = start_large(target, &log, 0x20U, 0U);
+    for (unsigned i = 0U; i < 2U; ++i) {
+        CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_COMPARE_TRANSFER
+            && log.actions[0].remote_buffer_offset == 23U + i * chunk);
+        log.count = 0U;
+        CHECK(mscpd_mscp_target_transfer_complete(target, h, true, record_action, &log)
+            == MSCPD_MSCP_TARGET_OK);
+        CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_COMPARE_STORAGE
+            && log.actions[0].storage_offset == 3U * 512U + i * chunk);
+        log.count = 0U;
+        CHECK(mscpd_mscp_target_storage_complete(target, h, i == 0U ? &ok : &mismatch,
+            record_action, &log) == MSCPD_MSCP_TARGET_OK);
+    }
+    CHECK(log.count == 1U && decode_end(&log.actions[0]).header.modifier_status == 7U);
+    CHECK(decode_end(&log.actions[0]).transfer.byte_count == chunk + 777U);
+    CHECK(target_online(target) && mscpd_mscp_target_outstanding(target) == 0U);
+    mscpd_mscp_target_destroy(target);
+
+    target = new_target();
+    configure(target, &log);
+    online(target, &log);
+    h = start_large(target, &log, 0x21U, 0U);
+    CHECK(mscpd_mscp_target_storage_complete(target, h, &ok, record_action, &log)
+        == MSCPD_MSCP_TARGET_OK);
+    CHECK(mscpd_mscp_target_transfer_complete(target, h, true, record_action, &log)
+        == MSCPD_MSCP_TARGET_OK);
+    log.count = 0U;
+    const struct mscpd_storage_result io_error = {MSCPD_STORAGE_IO, 37U, EIO};
+    CHECK(mscpd_mscp_target_storage_complete(target, h, &io_error, record_action, &log)
+        == MSCPD_MSCP_TARGET_OK);
+    CHECK(log.count == 1U && decode_end(&log.actions[0]).header.modifier_status == 11U);
+    CHECK(decode_end(&log.actions[0]).transfer.byte_count == chunk && !target_online(target));
+    mscpd_mscp_target_destroy(target);
+}
+
 static void test_writable_bounds(void)
 {
     struct action_log log;
     struct mscpd_mscp_target *target = new_writable(&log);
-    const uint32_t counts[] = {MSCPD_STORAGE_MAX_TRANSFER + 1U,
-        UINT32_MAX, 1024U, 1024U};
+    const uint32_t counts[] = {MSCPD_MSCP_MAX_DATA_BYTES + 1U,
+        UINT32_MAX, 1024U, 1024U, MSCPD_MSCP_MAX_DATA_BYTES, MSCPD_MSCP_MAX_DATA_BYTES};
     uint8_t bytes[36];
 
     for (size_t i = 0U; i < sizeof(counts) / sizeof(counts[0]); ++i) {
         command(bytes, (uint32_t)i + 140U, UINT16_C(0x4001), 0x22U, 0U);
-        set_transfer(bytes, counts[i], i == 2U ? UINT32_MAX : 0U,
-            7U, 8U, i == 3U ? UINT32_C(0x007fffff) : 0U);
+        /* Check the whole host buffer and disk range before touching the first chunk. */
+        uint32_t offset = i == 2U ? UINT32_MAX : i == 4U ? UINT32_MAX - counts[i] + 1U : 0U;
+        uint32_t lbn = i == 3U ? UINT32_C(0x007fffff) : i == 5U ? UINT32_C(0x007ff000) : 0U;
+        set_transfer(bytes, counts[i], offset, 7U, 8U, lbn);
         log.count = 0U;
         CHECK(receive_target(target, (struct mscpd_span){bytes, 36U},
             record_action, &log) == MSCPD_MSCP_TARGET_OK);
@@ -1734,6 +1905,8 @@ int main(void)
     test_queued_available();
     test_writable_failures();
     test_writable_abort_and_epoch();
+    test_large_write_order_and_failure();
+    test_large_read_and_compare();
     test_writable_bounds();
     test_group_order_and_abort();
     test_compare_write_barrier();

@@ -136,9 +136,11 @@ and coordination between nodes.
 | SCSI and Fibre Channel tape drives | Yes | — |
 
 Each disk has one ordered command queue shared by its clients and an
-independent worker. Up to 16 ready writes to the same disk can share a
-single storage synchronization. Each command completes individually
-after synchronization succeeds.
+independent worker. The controller accepts READ, WRITE and COMPARE HOST DATA
+commands up to 16 MiB, using at most 1 MiB of disk data buffer per command.
+Up to 16 ready writes of 1 MiB or less can share one synchronization.
+Larger writes run individually and synchronize each chunk before requesting
+the next. The client receives one completion per command.
 
 MSCP READ and WRITE support the compare modifier. By default, the
 controller retries a mismatch once and can send Compare Error log

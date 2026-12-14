@@ -157,6 +157,16 @@ OpenVMS client
     TMSCP tape target -> per-device worker -> non-rewinding tape device
 ```
 
+**Disk command size.** READ, WRITE and COMPARE HOST DATA accept up to 16 MiB.
+The target checks the entire disk range and host buffer offset before I/O.
+A command keeps one request slot, one command reference and one buffer of
+at most 1 MiB. Each chunk advances both offsets. Only the final plain READ
+transfer carries the END. A verified transfer compares each chunk before
+advancing and retries a mismatch on that chunk alone. The reported mismatch
+offset counts bytes from the start of the command. The 16 MiB limit is a
+server capability. The EMULA STCON reply still omits MAXBCNT, so a client
+may issue much smaller commands.
+
 **Disk reads.** The target validates the unit, access state, byte count, and
 logical block range. The backend reads the requested bytes. The event loop
 then sends the data through the SCS block-transfer engine and completes the
@@ -166,15 +176,23 @@ worker and transport stages are finished.
 **Disk writes.** The target validates write access, requests the data from the
 client, and waits for the receive transfer to finish. Only then does it submit
 the local write. When the disk worker is available, the target takes the
-ready prefix of the disk queue, up to sixteen ordinary writes, with no timer
-to collect a larger group. The worker writes each range and synchronizes the
-file or block device once. Each client receives its own successful end only
-after that synchronization. A write or synchronization error fails the group
+ready prefix of the disk queue, up to sixteen ordinary writes of at most
+1 MiB each. It does not wait for more writes to arrive. The worker writes
+each range and synchronizes the file or block device once. Each client
+receives its own successful end only after that synchronization.
+A write or synchronization error fails the group
 with zero confirmed bytes and takes the unit offline. Earlier writes may have
 modified storage. A comparison write runs individually and verifies the data
-after synchronization. A lost connection or reply can leave the client uncertain whether the
-write reached storage. The protocol path does not guarantee exactly-once
-execution or survival through physical power loss.
+after synchronization.
+
+A larger WRITE runs alone on its disk. Each chunk completes a storage sync
+before the controller requests the next chunk. Other disks can keep working.
+On a write or sync failure the END counts only previously completed chunks.
+ABORT stops further work once the current operation drains. Neither ABORT
+nor disconnect rolls back data already written. A lost connection or reply
+can leave the client uncertain whether the write reached storage. The
+protocol path does not guarantee exactly-once execution or survival
+through physical power loss.
 
 **Tape operations.** Each tape unit has an exclusive owner because the drive
 has one physical position. One worker serializes record I/O, file marks, and
