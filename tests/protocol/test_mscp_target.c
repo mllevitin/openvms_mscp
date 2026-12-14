@@ -232,7 +232,7 @@ static void test_hsc50_addressing(void)
     config.maximum_hosts = 2U;
     CHECK(!mscpd_mscp_target_config_add_unit(&config, 7U, 891071U, false));
     struct mscpd_mscp_unit_config disk = {
-        .unit_number = 7U, .track = 51U, .group = 14U, .cylinder = 1U,
+        .unit_number = 7U, .track = 51U, .group = 1U, .cylinder = 14U,
         .maximum_lbn = 891071U, .media_identifier = UINT32_C(0x25641051),
         .unit_identifier = UINT64_C(0x12a1000700000087)
     };
@@ -257,8 +257,8 @@ static void test_hsc50_addressing(void)
     CHECK(end.header.unit == 1U && end.header.modifier_status == 4U);
     CHECK(end.unit_characteristics.unit_identifier == config.units[0].unit_identifier);
     CHECK(end.unit_characteristics.media_identifier == UINT32_C(0x25641051));
-    CHECK(end.unit_characteristics.track == 51U && end.unit_characteristics.group == 14U
-        && end.unit_characteristics.cylinder == 1U);
+    CHECK(end.unit_characteristics.track == 51U && end.unit_characteristics.group == 1U
+        && end.unit_characteristics.cylinder == 14U);
     end = controller_command(target, 3U, 2U, 0x03U, 1U);
     CHECK(end.header.unit == 7U && end.header.modifier_status == 4U);
     CHECK(end.unit_characteristics.unit_identifier != config.units[0].unit_identifier);

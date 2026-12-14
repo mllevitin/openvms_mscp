@@ -803,7 +803,7 @@ static void initialise_runtime_with_credits(struct active_runtime *runtime, uint
     target_config.credits_per_host = disk_connection_credits(&runtime->options);
     if (hsc50) {
         struct mscpd_mscp_unit_config disk = {
-            .unit_number = 1U, .track = 51U, .group = 14U, .cylinder = 1U,
+            .unit_number = 1U, .track = 51U, .group = 1U, .cylinder = 14U,
             .maximum_lbn = 891071U, .media_identifier = UINT32_C(0x25641051),
             .unit_identifier = UINT64_C(0x0205000000002001), .writable = writable
         };

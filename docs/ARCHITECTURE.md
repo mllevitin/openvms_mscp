@@ -8,6 +8,9 @@ over Ethernet. The server host owns the backing storage. OpenVMS owns Files-11
 metadata, mounts, and cluster-wide filesystem coordination. The daemon
 participates as a storage endpoint and runs outside cluster membership.
 
+The [RA81 replacement control table design](RA81_RCT.md) describes the
+proposed HSC50 disk profile and the remaining compatibility tests.
+
 ## Storage and membership profiles
 
 The executable selects one role at startup. The packaged service uses the
