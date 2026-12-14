@@ -172,7 +172,12 @@ journalctl -u mscpd.service -b
 
 The first diagnostic validates configuration syntax and supported fields.
 The second checks the password file and attempts to open each backend
-without opening the network. The service repeats preflight before launch
+without opening the network. On failure, stderr identifies the check and
+the configured path. For example, a missing password file reports the
+failed open and the operating system error. The password itself is never
+printed. A busy image may fail its exclusive lock before the duplicate
+device check runs.
+The service repeats preflight before launch
 with a 15-second readiness window. It retries eligible transient failures,
 such as a missing or busy block device, within that window. The direct
 preflight command checks host permissions. The packaged preflight also
@@ -223,6 +228,25 @@ quiesce the clients, and check the new build with preflight before opening
 the volumes again. Copy or back up disk images only after confirming
 the old process has released them. Recover uncertain writes or tape
 position from the OpenVMS client and the media state.
+
+## Verify COMPARE HOST DATA from OpenVMS
+
+Copy [MSCP_COMPARE.C](../tests/openvms/mscp_compare.c) to a writable
+OpenVMS directory. Choose an idle, foreign-mounted MSCP scratch disk
+with at least 66 blocks. Use its device name in place of the example.
+
+```text
+$ CC MSCP_COMPARE.C
+$ LINK MSCP_COMPARE.OBJ
+$ MSCP_COMPARE :== $'F$ENVIRONMENT("DEFAULT")'MSCP_COMPARE.EXE
+$ MSCP_COMPARE $1$DUA1:
+```
+
+The test reads 1,024 bytes at LBN 64, then uses `IO$_WRITECHECK` three
+times. Only the local buffer changes. Expect a match, `SS$_DATACHECK`
+with a count of 777, and another match after restoring the byte.
+`RESULT=1` indicates success. The test passed on emulated OpenVMS VAX
+7.3 and Alpha 8.3 with both read-only and writable images.
 
 ## HSC console
 

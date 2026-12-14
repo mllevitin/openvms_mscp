@@ -140,9 +140,10 @@ independent worker. Up to 16 ready writes to the same disk can share a
 single storage synchronization. Each command completes individually
 after synchronization succeeds.
 
-MSCP READ and WRITE support the compare modifier. The controller retries
-a mismatch once and can send Compare Error log datagrams to clients
-that request them. [Disk command handling](docs/ARCHITECTURE.md)
+MSCP READ and WRITE support the compare modifier. By default, the
+controller retries a mismatch once and can send Compare Error log
+datagrams to subscribed clients. COMPARE HOST DATA checks a host buffer
+against the disk without writing to either one. [Disk command handling](docs/ARCHITECTURE.md)
 
 ### Tape storage — TMSCP
 
