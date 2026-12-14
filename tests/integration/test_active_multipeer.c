@@ -145,7 +145,7 @@ static struct mscpd_nisca_cc15 remote_cc(
     return value;
 }
 
-static void open_nisca(struct active_peer *active_peer, uint64_t base)
+static void open_nisca_with_quota(struct active_peer *active_peer, uint64_t base, uint8_t quota)
 {
     struct active_runtime *runtime = active_peer->runtime;
     struct mscpd_nisca_cc15 hello = remote_cc(runtime, MSCPD_CC_HELLO, 0U);
@@ -153,6 +153,7 @@ static void open_nisca(struct active_peer *active_peer, uint64_t base)
         (uint16_t)(100U + active_peer->index));
     uint64_t tick = base + active_peer->transport_config.hello_delay_ms;
 
+    hello.pipe_quota = verf.pipe_quota = quota;
     runtime->now_ms = base;
     CHECK(mscpd_nisca_peer_on_cc(active_peer->peer, &hello, base,
         process_action, active_peer) == MSCPD_NISCA_OK);
@@ -166,6 +167,11 @@ static void open_nisca(struct active_peer *active_peer, uint64_t base)
         == MSCPD_NISCA_CHANNEL_OPEN);
     CHECK(active_peer->channel_opened);
     CHECK(active_peer->mscp_host_attached == runtime->options.mscp_enabled);
+}
+
+static void open_nisca(struct active_peer *active_peer, uint64_t base)
+{
+    open_nisca_with_quota(active_peer, base, 0U);
 }
 
 static void acknowledge_transmitted(struct active_peer *active_peer)
@@ -3319,6 +3325,8 @@ static void check_unanswered_join(struct active_runtime *runtime)
         CHECK(runtime->admission_highest == high && !runtime->failed && owner->cluster_link.connected);
         CHECK(runtime->admission_retry_at_ms >= runtime->now_ms + 500U
             && runtime->admission_retry_at_ms < runtime->now_ms + 5000U);
+        acknowledge_all_transmitted(later);
+        CHECK(drain_cm_stream(later));
         runtime->now_ms = runtime->admission_retry_at_ms;
         CHECK(request_admission(runtime) && runtime->admission_coordinator == later);
         bytes[4] = 15U;
@@ -3333,6 +3341,43 @@ static void check_unanswered_join(struct active_runtime *runtime)
         }
     }
 
+}
+
+/* A CM burst can have SCS credits left when NISCA is out of slots. */
+static void check_cm_window(struct active_peer *peer)
+{
+    struct mscpd_cm_stream *stream = &peer->cm_stream;
+    uint16_t sequence = stream->sent;
+    uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
+    const uint32_t count = 6U;
+    captured_count = 0U;
+    for (uint32_t step = 1U; step <= count; ++step) {
+        CHECK(mscpd_cm_dostep(stream, 17U, step,
+            (struct mscpd_mut_span){bytes, sizeof(bytes)}) == MSCPD_WIRE_OK);
+        CHECK(send_cm_message(peer, bytes));
+    }
+    struct mscpd_scs_connection_info info;
+    CHECK(mscpd_scs_session_connection_info(peer->scs, peer->outbound_connection, &info) && info.send_credit);
+    CHECK(stream->replay_remaining && !cm_window_available(peer));
+    CHECK(!mscpd_cm_can_resume(stream, stream->sent));
+    size_t pending = stream->replay_remaining;
+    CHECK(drain_cm_stream(peer) && stream->replay_remaining == pending);
+    for (unsigned int i = 0; i < count && stream->replay_remaining; ++i) {
+        acknowledge_all_transmitted(peer);
+        CHECK(drain_cm_stream(peer));
+    }
+    CHECK(!stream->replay_remaining && mscpd_cm_can_resume(stream, stream->sent));
+    uint32_t received = 0U;
+    for (size_t i = 0; i < captured_count; ++i) {
+        struct mscpd_scs_message message;
+        if (!decode_captured_scs(i, &message) || message.type != MSCPD_SCS_APPL_MSG) continue;
+        struct mscpd_cluster_step step;
+        sequence = mscpd_cm_next(sequence);
+        ++received;
+        CHECK(mscpd_cluster_decode_step(message.body, &step) == MSCPD_WIRE_OK
+            && step.header.sequence == sequence && step.transaction == 17U && step.step == received);
+    }
+    CHECK(received == count && sequence == stream->sent && !peer->runtime->failed);
 }
 
 static void test_cluster_connect(enum cluster_probe_test scenario)
@@ -3412,7 +3457,7 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
         mscpd_scs_session_destroy(peer->scs);
         CHECK(mscpd_scs_session_create(&config, &peer->scs) == MSCPD_SCS_SESSION_OK);
         captured_count = 0U;
-        open_nisca(peer, runtime.now_ms + 10U);
+        open_nisca_with_quota(peer, runtime.now_ms + 10U, scenario == PROBE_PREPARE ? 4U : 0U);
         receive_ppd(peer, MSCPD_PPD_START);
         receive_ppd(peer, MSCPD_PPD_STACK);
         receive_ppd(peer, MSCPD_PPD_ACK);
@@ -3458,6 +3503,10 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
             continue;
         }
         if (wait_status) {
+            /* The fixture injects SCS directly, so supply the transport ACK
+             * that normally arrives with the remote STATUS. */
+            acknowledge_all_transmitted(peer);
+            CHECK(drain_cm_stream(peer));
             uint8_t status[MSCPD_CLUSTER_P27_MESSAGE_SIZE] = {0};
             uint8_t application[MSCPD_CLUSTER_P27_MESSAGE_SIZE + 16U];
             status[0] = scenario == PROBE_INCOMPLETE_STATUS ? 2U : 1U;
@@ -3475,6 +3524,8 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
                 receive_scs(peer, application, size);
             }
             if (prepare) {
+                acknowledge_all_transmitted(peer);
+                CHECK(drain_cm_stream(peer));
                 CHECK(peer->cm_has_status && peer->cm_stream.received == 1U);
                 CHECK(!peer->outbound_verified && !peer->outbound_closed);
                 if (tie) {
@@ -3564,6 +3615,7 @@ static void test_cluster_connect(enum cluster_probe_test scenario)
             CHECK(runtime.admission_released && peer_acceptance_satisfied(&runtime, peer));
             peer->outbound_closed = false;
             CHECK(!peer_acceptance_satisfied(&runtime, peer));
+            check_cm_window(peer);
         }
     }
     captured_count = 0U;
@@ -3779,6 +3831,89 @@ static void test_advertised_identity(void)
     mscpd_mscp_target_destroy(runtime.mscp);
     destroy_transfer_runtime(&runtime);
     destroy_peer_protocols(&runtime);
+}
+
+static void test_coordinated_join(void)
+{
+    struct active_runtime runtime = {0};
+    struct mscpd_join view = {.phase = MSCPD_JOIN_REBUILD, .released_step = 12U,
+        .local = {{2U}, 12U}, .next_csid = 3U, .next_node = 3U, .quorum = 2U,
+        .transaction = 7U, .vector_received = {8U}};
+    struct mscpd_join_addition addition = {0};
+    view.members[1] = (struct mscpd_cluster_member){.identity = {{1U}, 11U}, .csid = 0x10001U};
+    view.members[2] = (struct mscpd_cluster_member){.identity = view.local, .csid = 0x10002U};
+    view.proposal.member_map[0] = 6U;
+    runtime.admission = &view;
+    runtime.addition = &addition;
+    runtime.options.node_votes = 1U;
+    runtime.options.local_scs_system_id[0] = 2U;
+    runtime.options.cluster_probe = CLUSTER_JOIN;
+    runtime.admission_highest = 7U;
+    runtime.idle_transition = (struct mscpd_cm_transition){7U, MSCPD_CM_IDLE_PHASE, 2U};
+    runtime.peer_count = 2U;
+    struct active_peer *member = &runtime.peers[0], *candidate = &runtime.peers[1];
+    /* Queue CM messages without a transport window. */
+    for (size_t i = 0; i < runtime.peer_count; ++i) {
+        struct active_peer *p = &runtime.peers[i];
+        p->runtime = &runtime;
+        p->remote_scs_system_id[0] = (uint8_t)(1U + 2U * i);
+        p->remote_ppd_incarnation = 11U + 2U * i;
+        p->remote_ppd_incarnation_known = p->cluster_link.connected = p->cm_has_status = true;
+        p->cm_offer = initial_offer();
+        p->cm_status.node_votes = 1U;
+    }
+    runtime.directory_store = mscpd_directory_store_create(&view, runtime.directory_weights, 16U);
+    CHECK(runtime.directory_store && observe_member_quorum(&runtime) && runtime.quorate);
+    uint8_t bytes[MSCPD_CLUSTER_P27_MESSAGE_SIZE];
+    struct mscpd_mut_span out = {bytes, sizeof(bytes)};
+    struct mscpd_span input = {bytes, sizeof(bytes)};
+    struct mscpd_cluster_header header;
+    CHECK(mscpd_cm_first_enter(&candidate->cm_stream, out) == MSCPD_WIRE_OK);
+    CHECK(mscpd_cluster_decode_header(input, &header) == MSCPD_WIRE_OK);
+    CHECK(stage_admission_request(candidate, input, &header));
+    CHECK(stage_admission_request(candidate, input, &header));
+    struct active_join_coordinator *coord = &runtime.coordinator;
+    CHECK(coord->candidate == candidate && member->cm_stream.count == 1U);
+    CHECK(mscpd_cm_transition_reply(&member->cm_stream, &runtime.idle_transition,
+        &header, true, out) == MSCPD_WIRE_INVALID);
+    memset(bytes, 0, sizeof(bytes));
+    bytes[4] = 1U; bytes[8] = 0x81U; bytes[9] = MSCPD_CM_RESLOCK; bytes[18] = 1U;
+    CHECK(coordinator_reply(member, input, bytes[9]));
+    CHECK(coord->locks.transaction == 8U && coord->locks.pending_response == 2U);
+    bytes[9] = 3U;
+    CHECK(coordinator_reply(member, input, bytes[9]) && !coord->locks.granted);
+    bytes[4] = 2U;
+    CHECK(coordinator_reply(member, input, bytes[9]) && coord->locks.granted == 1U);
+    CHECK(cancel_local_join(&runtime) && coord->locks.pending_response == 3U);
+    bytes[4] = 3U;
+    ++candidate->remote_ppd_incarnation;
+    CHECK(coordinator_reply(candidate, input, bytes[9]) && coord->candidate == candidate);
+    --candidate->remote_ppd_incarnation;
+    CHECK(coordinator_reply(candidate, input, bytes[9]) && !coord->candidate);
+    CHECK(member->cm_stream.count == 3U && member->cm_stream.saved[2][9] == 4U);
+    CHECK(candidate->cm_stream.count == 2U && candidate->cm_stream.saved[1][9] == 4U);
+    CHECK(coordinator_reply(candidate, input, bytes[9]) && candidate->cm_stream.count == 2U);
+    CHECK(view.transaction == 7U && view.next_csid == 3U && !view.members[3].csid);
+
+    runtime.incumbent_rebuild = true;
+    view.released_step = 0U;
+    view.rebuild_type = 3U;
+    CHECK(mscpd_cluster_encode_ready(6U, 1U, 1U, 0U, 21U, out) == MSCPD_WIRE_OK);
+    CHECK(coordinate_ready(member, input) && view.released_step == 0U);
+    CHECK(member->cm_stream.count == 4U && !member->cm_stream.saved[3][18]);
+    for (uint32_t i = 1U; i <= 12U; ++i) {
+        CHECK(mscpd_cluster_encode_ready(7U, i, 1U, 0U, i, out) == MSCPD_WIRE_OK);
+        CHECK(coordinate_ready(member, input) && view.released_step == i);
+        CHECK(member->cm_stream.count == 4U + i * 2U);
+        if (member->cm_stream.count == 4U + i * 2U) {
+            CHECK(member->cm_stream.saved[2U + i * 2U][18] == 1U);
+            CHECK(member->cm_stream.saved[3U + i * 2U][9] == 12U);
+        }
+    }
+    CHECK(mscpd_join_recovered(&view) && !runtime.incumbent_rebuild && !runtime.failed);
+    mscpd_cm_stream_clear(&member->cm_stream);
+    mscpd_cm_stream_clear(&candidate->cm_stream);
+    mscpd_directory_store_destroy(runtime.directory_store);
 }
 
 static void test_incoming_enter(void)
@@ -4182,6 +4317,7 @@ int main(void)
     test_advertised_identity();
     test_join_coordinator_order();
     test_incoming_enter();
+    test_coordinated_join();
     test_incoming_member_reconnect();
     test_candidate_disconnect_keeps_member();
     test_departing_member_with_closed_peer();

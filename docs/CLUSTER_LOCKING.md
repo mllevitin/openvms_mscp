@@ -781,8 +781,9 @@ continues to permit recovery.
 
 A competing ENTER can arrive during an existing transition or after a candidate
 selected its coordinator. Busy and outranked members can defer it while keeping
-their sessions. An elected Unix member still needs to drive the outgoing JOIN
-transaction before it can admit a new member.
+their sessions. An elected Unix member handles one admission at a time.
+A second ENTER while that admission is pending leaves the original
+candidate and transaction intact.
 
 ### Coordinator reservation and lock ordering
 
@@ -839,15 +840,45 @@ queues a PH2 notification on each remote stream and applies the same
 membership change locally. Directory recovery still has to finish before
 the new generation can serve requests.
 
-The CM library implements these rounds. The active Unix coordinator still
-needs to drive them from ENTER through commit and recovery. The active Unix
-candidate handles cancellation both before and after the first proposal.
-It retains its SCS connection and highest transaction number and schedules
-a new admission attempt after the short CM timeout.
+If a candidate disconnects before commit, the Unix coordinator cancels its
+pending admission and unlocks the surviving participants. An outstanding
+LOCK to another member can still return a grant. Cancellation waits for
+that response so the grant is released too. A Unix candidate receiving
+UNLOCK retains its SCS connection and highest transaction number and
+schedules a new admission attempt after the short CM timeout.
+
+### Recovery after an incoming JOIN
+
+For a directory rebuild, the coordinator records the local node and the
+remote READY responses for the current transaction. It releases a step
+only when the complete membership has responded. It sends DOSTEP in
+descending slot order. After step four, registration of a locally mastered
+root at a remote directory must finish before the local node is ready
+for step five.
+
+A MERGE can be followed by a separate RECONFIG initiated by OpenVMS.
+The active Unix receiver handles a directory rebuild with unchanged
+membership. It reports its own reachable slots in TOPOLOGY, checks the
+formation, generation, participants, quorum and merit, and waits for PH2.
+It then follows the remote coordinator through recovery. Removing a
+member and rebuilding locks from a failed master require separate handling.
+
+In separate virtual cluster tests, OpenVMS Alpha 8.3 selected Linux x86-64
+and NetBSD amd64 as JOIN coordinators alongside VAX/VMS 7.3. Each Unix
+member already held an exclusive lock. Alpha joined by MERGE, initiated
+a directory rebuild and released all twelve steps. A nonblocking request
+from Alpha could not acquire the lock. Its queued request acquired it once
+after explicit release and read the original 16-byte value. The reverse
+direction, with Unix releasing the recovery steps, has integration test
+coverage.
 
 ### Acknowledged CM messages
 
-Each CM peer owns a FIFO of transmitted P27 messages. A cumulative CM
+Each CM peer owns a FIFO of pending and transmitted P27 messages.
+SCS send credits and the NISCA transmit window independently limit a burst
+of VEC messages. When either runs out, later messages wait in sequence.
+An acknowledgement cannot advance past a message that has yet to go
+on the wire. A cumulative CM
 acknowledgement frees the corresponding transport copies. A DLM request
 that expects a reply keeps its response ID and lock state until the DLM
 operation completes. The send sequence skips zero. The sender keeps the

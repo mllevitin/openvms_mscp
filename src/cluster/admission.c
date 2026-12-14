@@ -647,6 +647,31 @@ enum mscpd_wire_status mscpd_cm_first_enter(const struct mscpd_cm_stream *stream
     return status;
 }
 
+enum mscpd_wire_status mscpd_cm_transition_reply(const struct mscpd_cm_stream *stream,
+    const struct mscpd_cm_transition *current, const struct mscpd_cluster_header *request,
+    bool accepted, struct mscpd_mut_span output)
+{
+    if (!current || !request || request->response || !request->response_id || request->facility != 1U
+        || (request->function != 3U && request->function != 8U && request->function != 11U))
+        return MSCPD_WIRE_INVALID;
+    enum mscpd_wire_status status = begin_message(stream, 0x81U, request->function, request->response_id, output);
+    if (status != MSCPD_WIRE_OK) return status;
+    put_transition(output, current);
+    output.data[18] = accepted ? 1U : 0U;
+    return MSCPD_WIRE_OK;
+}
+
+enum mscpd_wire_status mscpd_cm_dostep(const struct mscpd_cm_stream *stream,
+    uint32_t transaction, uint32_t step, struct mscpd_mut_span output)
+{
+    if (!step) return MSCPD_WIRE_INVALID;
+    enum mscpd_wire_status status = begin_message(stream, 1U, 12U, 0U, output);
+    if (status != MSCPD_WIRE_OK) return status;
+    (void)mscpd_wire_write_le32(output, 12U, transaction);
+    (void)mscpd_wire_write_le32(output, 16U, step);
+    return MSCPD_WIRE_OK;
+}
+
 enum mscpd_wire_status mscpd_cm_ack(const struct mscpd_cm_stream *stream, struct mscpd_mut_span output)
 {
     return begin_message(stream, 4U, 0U, 0U, output);

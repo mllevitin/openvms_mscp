@@ -562,6 +562,34 @@ static int test_reconfig(uint8_t rebuild, bool abort)
     nodes[3] = (struct mscpd_reconfig_node){.csid = local, .votes = 1, .reachable = {10}};
     nodes[1] = (struct mscpd_reconfig_node){.csid = remote, .votes = 1};
     msg[26] = 3; msg[28] = 2; msg[29] = 2; /* Two nodes with one vote each. */
+    if (rebuild == 3U) {
+        struct mscpd_reconfig dir = change;
+        const uint8_t all[MSCPD_CLUSTER_VECTOR_BYTES] = {14};
+        msg[55] = 14;
+        msg[28] = 3;
+        msg[29] = 3;
+        CHECK(mscpd_reconfig_directory(&dir, &view, remote, reachable, 3U, input, &accepted)
+            == MSCPD_WIRE_OK && !accepted);
+        msg[55] = 10;
+        CHECK(mscpd_reconfig_directory(&dir, &view, remote, all, 3U, input, &accepted)
+            == MSCPD_WIRE_OK && !accepted);
+        msg[55] = 14;
+        msg[48] = MSCPD_CM_PROPOSE_DISK_VOTE;
+        msg[26] = 1;
+        view.disk_vote_limit = 1;
+        CHECK(mscpd_reconfig_directory(&dir, &view, remote, all, 3U, input, &accepted)
+            == MSCPD_WIRE_OK && !accepted);
+        view.members[1].quorum_file_active = true;
+        CHECK(mscpd_reconfig_directory(&dir, &view, remote, all, 3U, input, &accepted)
+            == MSCPD_WIRE_OK && !accepted);
+        msg[29] = 4;
+        CHECK(mscpd_reconfig_directory(&dir, &view, remote, all, 3U, input, &accepted)
+            == MSCPD_WIRE_OK && accepted && dir.phase == MSCPD_RECONFIG_PREPARED);
+        CHECK(view.transaction == 7U && view.released_step == 12U);
+        msg[26] = 3; msg[28] = 2; msg[29] = 2; msg[48] = 0;
+        view.members[1].quorum_file_active = false;
+        view.disk_vote_limit = 0;
+    }
     msg[55] = 14; /* The coordinator proposes a path the receiver has lost. */
     CHECK(mscpd_reconfig_prepare(&change, &view, remote, nodes, input, &accepted) == MSCPD_WIRE_OK && !accepted);
     msg[55] = 2; /* The receiver must be included. */

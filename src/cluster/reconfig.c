@@ -244,6 +244,47 @@ enum mscpd_wire_status mscpd_reconfig_prepare(struct mscpd_reconfig *change, con
     return MSCPD_WIRE_OK;
 }
 
+/* A directory rebuild can immediately follow a merge. The coordinator
+ * exchanged topology with every member. A receiver only knows its own
+ * row and the coordinator's row. For unchanged membership an upper bound
+ * on merit suffices, without inventing connectivity between third parties. */
+enum mscpd_wire_status mscpd_reconfig_directory(struct mscpd_reconfig *change,
+    const struct mscpd_join *view, uint32_t sender, const uint8_t reachable[MSCPD_CLUSTER_VECTOR_BYTES],
+    uint16_t node_votes, struct mscpd_span input, bool *accepted)
+{
+    if (!change || !view || !reachable || !accepted || change->phase != MSCPD_RECONFIG_TOPOLOGY
+        || !sender || sender != change->coordinator || view->transaction != change->previous_transaction)
+        return MSCPD_WIRE_INVALID;
+    struct mscpd_cluster_reconfig proposal;
+    enum mscpd_wire_status status = mscpd_cluster_decode_reconfig(input, &proposal);
+    if (status != MSCPD_WIRE_OK) return status;
+    if (proposal.transaction != change->transaction) return MSCPD_WIRE_INVALID;
+    *accepted = false;
+    if (proposal.membership_sequence != view->membership_sequence
+        || proposal.formation_time != view->proposal.formation_time
+        || memcmp(proposal.founder, view->proposal.founder, sizeof(proposal.founder))
+        || proposal.rebuild_type != 3U || !proposal.quorum || (proposal.member_map[0] & 1U)
+        || !contains(change->remote_map, proposal.member_map) || !contains(reachable, proposal.member_map))
+        return MSCPD_WIRE_OK;
+    bool active = false;
+    uint32_t count = 0U;
+    for (size_t i = 1U; i < MSCPD_CLUSTER_SLOTS; ++i) {
+        const struct mscpd_cluster_member *m = &view->members[i];
+        if (mapped(proposal.member_map, i) != (m->csid != 0U)) return MSCPD_WIRE_OK;
+        if (!m->csid) continue;
+        ++count;
+        active |= m->quorum_file_active;
+    }
+    bool disk = (proposal.flags & MSCPD_CM_PROPOSE_DISK_VOTE) != 0U;
+    if (disk && (!active || proposal.quorum_disk_votes > view->disk_vote_limit)) return MSCPD_WIRE_OK;
+    uint32_t votes = node_votes + (disk ? proposal.quorum_disk_votes : 0U);
+    if (votes < proposal.quorum || proposal.figure_of_merit < votes * 256U + count) return MSCPD_WIRE_OK;
+    change->proposal = proposal;
+    change->phase = MSCPD_RECONFIG_PREPARED;
+    *accepted = true;
+    return MSCPD_WIRE_OK;
+}
+
 enum mscpd_wire_status mscpd_reconfig_finish(struct mscpd_reconfig *change, struct mscpd_join *view,
     uint32_t sender, const uint8_t reachable[MSCPD_CLUSTER_VECTOR_BYTES], struct mscpd_span input)
 {

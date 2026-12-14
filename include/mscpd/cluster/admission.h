@@ -179,6 +179,11 @@ enum mscpd_wire_status mscpd_cm_quorum_reply(const struct mscpd_cm_stream *strea
     bool trusted, struct mscpd_mut_span output);
 enum mscpd_wire_status mscpd_cm_first_enter(const struct mscpd_cm_stream *stream,
     struct mscpd_mut_span output);
+enum mscpd_wire_status mscpd_cm_transition_reply(const struct mscpd_cm_stream *stream,
+    const struct mscpd_cm_transition *current, const struct mscpd_cluster_header *request,
+    bool accepted, struct mscpd_mut_span output);
+enum mscpd_wire_status mscpd_cm_dostep(const struct mscpd_cm_stream *stream,
+    uint32_t transaction, uint32_t step, struct mscpd_mut_span output);
 enum mscpd_wire_status mscpd_cm_ack(const struct mscpd_cm_stream *stream, struct mscpd_mut_span output);
 /* The coordinator sends each occupied slot's identity and the previous
  * sequence for every slot that was empty before admission. */
