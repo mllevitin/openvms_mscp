@@ -3,10 +3,11 @@
 
 # mscpd
 
-`mscpd` presents disks and tape drives to OpenVMS Cluster nodes over Ethernet
-as a standalone HSC-compatible storage controller. It implements NISCA, PPD
-path establishment, SCS connections and block transfers, MSCP for disks, and
-TMSCP for tapes. The controller operates outside cluster membership.
+`mscpd` is a standalone HSC-compatible storage controller for BSD and Linux.
+NetBSD/amd64 and Linux hosts can serve disks to OpenVMS Cluster nodes over
+Ethernet. Linux hosts can also serve tape drives. The protocol stack includes
+NISCA, PPD path establishment, SCS connections and block transfers, MSCP for
+disks, and TMSCP for tapes. The controller operates outside cluster membership.
 
 ## Platforms and storage
 
@@ -16,8 +17,9 @@ TMSCP for tapes. The controller operates outside cluster membership.
 | NetBSD server | NetBSD/amd64 serves file-image disks over Ethernet using BPF. See the [NetBSD setup guide](docs/OPERATIONS.md#netbsd-file-image-disks). |
 | OpenVMS clients | Physical VAX/VMS 7.3 and OpenVMS Alpha 8.4 nodes mounted the same Files-11 volume and verified each other's writes. Tests also covered tape I/O and connection recovery. Itanium testing is pending. |
 
-The same Linux source supports little-endian and big-endian machines.
-Earlier hardware tests used a Raspberry Pi 2 and a 32-bit Power Mac G4.
+The controller uses the same wire format on little-endian and big-endian hosts.
+Hardware tests covered both byte orders on Linux with a Raspberry Pi 2 and a
+32-bit Power Mac G4.
 
 ## Controller features
 
@@ -35,8 +37,8 @@ Earlier hardware tests used a Raspberry Pi 2 and a 32-bit Power Mac G4.
   `SHOW CONNECTIONS`. Console access was tested on OpenVMS Alpha 8.4-2L2.
   [Supported commands and setup](docs/OPERATIONS.md#hsc-console)
 
-Native Unix cluster membership, distributed lock management, and quorum-disk
-watching are being developed on the experimental
+Native cluster membership, distributed lock management, and quorum-disk
+watching for BSD and Linux are being developed on the experimental
 [`feature/dlm` branch](https://github.com/mllevitin/openvms_mscp/blob/feature/dlm/docs/CLUSTER_LOCKING.md).
 
 ## Building and testing
