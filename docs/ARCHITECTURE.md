@@ -164,6 +164,13 @@ verification failure in the Controller Errors format. In that format,
 mscpd puts the unit number at byte 22 and the full LBN at byte 24 of the
 record, both little-endian, in the controller-dependent data.
 
+Each channel schedules ready disk reads, tape sends and DUP console output
+in round-robin order, one data segment per turn. Even a one-frame window
+resumes after the last sender when an ACK arrives. Larger windows reserve
+one position for control traffic. A retransmission reuses its original
+sequence number and leaves the next sender unchanged. A new channel starts
+a fresh rotation.
+
 The client grants SCS credits for traffic in the reply direction. When a
 client runs out of reply credits or the transport transmit cache fills,
 the event loop holds disk output for that connection. A new credit grant

@@ -180,7 +180,9 @@ static void open_nisca(struct active_peer *active_peer, uint64_t base)
     open_nisca_with_quota(active_peer, base, 0U);
 }
 
-static void acknowledge_transmitted(struct active_peer *active_peer)
+static void acknowledge_with(
+    struct active_peer *active_peer, mscpd_nisca_action_fn action
+)
 {
     struct active_runtime *runtime = active_peer->runtime;
     struct mscpd_nisca_tr15 acknowledgement;
@@ -200,7 +202,12 @@ static void acknowledge_transmitted(struct active_peer *active_peer)
     acknowledgement.flags_extension = 1U;
     ++runtime->now_ms;
     CHECK(mscpd_nisca_peer_on_tr(active_peer->peer, &acknowledgement,
-        runtime->now_ms, process_action, active_peer) == MSCPD_NISCA_OK);
+        runtime->now_ms, action, active_peer) == MSCPD_NISCA_OK);
+}
+
+static void acknowledge_transmitted(struct active_peer *active_peer)
+{
+    acknowledge_with(active_peer, process_action);
 }
 
 static void acknowledge_all_transmitted(struct active_peer *peer)
@@ -864,6 +871,120 @@ static void tick_ack(struct active_peer *peer, uint64_t now)
 {
     peer->runtime->now_ms = now;
     CHECK(mscpd_nisca_peer_tick(peer->peer, now, ack_action, peer) == MSCPD_NISCA_OK);
+}
+
+/* These sends use real transfer handles but no backing MSCP commands.
+ * Acknowledge the transport directly and inspect the final packets here. */
+static void test_mixed_send_window(uint8_t quota)
+{
+    struct active_runtime runtime;
+    struct active_peer *peer = &runtime.peers[0];
+    static uint8_t data[MSCPD_STORAGE_MAX_TRANSFER];
+    struct mscpd_transfer_handle tasks[4];
+    struct mscpd_transfer_buffer_handle buffers[4];
+    const uint32_t lengths[4] = {sizeof(data), sizeof(data), 512U, 512U};
+    uint32_t sent[4] = {0U};
+    size_t frames = 0U;
+
+    initialise_runtime(&runtime);
+    runtime.options.tmscp_enabled = true;
+    runtime.options.console_enabled = true;
+    open_nisca_with_quota(peer, 100U, quota);
+    acknowledge_all_transmitted(peer);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        uint32_t id = i + 1U;
+        CHECK(mscpd_transfer_buffer_register(peer->transfer, id, data, lengths[i],
+            MSCPD_TRANSFER_BUFFER_READ, &buffers[i]) == MSCPD_TRANSFER_OK);
+        CHECK(mscpd_transfer_start_send_with_message(peer->transfer, id, id, id,
+            buffers[i], 0U, 1U, 0U, lengths[i], (struct mscpd_span){0},
+            runtime.now_ms, &tasks[i]) == MSCPD_TRANSFER_OK);
+    }
+    runtime.reads[0] = (struct active_read){.used = true, .peer = peer,
+        .transfer_started = true, .transfer = tasks[0]};
+    runtime.reads[ACTIVE_IO_SLOTS - 1U] = (struct active_read){.used = true,
+        .peer = peer, .transfer_started = true, .transfer = tasks[1]};
+    runtime.tape_ios[0] = (struct active_tape_io){.used = true, .peer = peer,
+        .transfer_started = true, .transfer = tasks[2]};
+    peer->dup.transfer_started = true;
+    peer->dup.transfer = tasks[3];
+
+    for (size_t round = 0U; round < 12U; ++round) {
+        size_t window = mscpd_nisca_peer_transmit_window(peer->peer);
+        captured_count = 0U;
+        CHECK(pump_all_transfers(peer));
+        CHECK(captured_count == (window > 1U ? window - 1U : window));
+        for (size_t j = 0U; j < captured_count; ++j) {
+            struct mscpd_nisca_envelope envelope;
+            struct mscpd_nisca_tr15 tr;
+            struct mscpd_scs_block_descriptor block;
+            struct mscpd_wire_error error;
+
+            if (mscpd_nisca_decode_envelope((struct mscpd_span){captured[j].bytes,
+                    captured[j].size}, &envelope, &error) != MSCPD_WIRE_OK
+                || mscpd_nisca_decode_tr15(envelope.body, &tr, &error) != MSCPD_WIRE_OK
+                || tr.ppc.size <= 1U + MSCPD_SCS_BLOCK_DESCRIPTOR_SIZE
+                || mscpd_scs_decode_block_descriptor((struct mscpd_span){
+                    tr.ppc.data + 1U, MSCPD_SCS_BLOCK_DESCRIPTOR_SIZE},
+                    &block, &error) != MSCPD_WIRE_OK
+                || block.response_id == 0U || block.response_id > 4U) {
+                CHECK(false);
+                continue;
+            }
+            size_t slot = block.response_id - 1U;
+            CHECK(block.send_offset == sent[slot] && block.receive_offset == sent[slot]);
+            CHECK(block.transfer_length == lengths[slot] - sent[slot]);
+            sent[slot] += (uint32_t)(tr.ppc.size - 1U - MSCPD_SCS_BLOCK_DESCRIPTOR_SIZE);
+            CHECK(sent[slot] <= lengths[slot]);
+            if (++frames == 4U) {
+                CHECK(sent[0] != 0U && sent[1] != 0U);
+                CHECK(sent[2] == 512U && sent[3] == 512U);
+            }
+        }
+        if (round == 1U && quota > 1U) {
+            /* Retransmit the first segment, shrink the window and check that
+             * the next new opportunity still goes to a different transfer. */
+            CHECK(window == 2U && captured_count == 1U);
+            tick_ack(peer, runtime.now_ms + peer->transport_config.retransmit_initial_ms);
+            CHECK(mscpd_nisca_peer_transmit_window(peer->peer) == 1U);
+            CHECK(captured_count == 2U);
+            if (captured_count == 2U) {
+                struct mscpd_nisca_tr15 packets[2] = {0};
+                for (size_t j = 0U; j < 2U; ++j) {
+                    struct mscpd_nisca_envelope envelope;
+                    struct mscpd_wire_error error;
+                    CHECK(mscpd_nisca_decode_envelope((struct mscpd_span){
+                        captured[j].bytes, captured[j].size}, &envelope, &error)
+                            == MSCPD_WIRE_OK
+                        && mscpd_nisca_decode_tr15(envelope.body, &packets[j], &error)
+                            == MSCPD_WIRE_OK);
+                }
+                CHECK(packets[0].message_sequence == packets[1].message_sequence);
+                CHECK(packets[0].ppc.size > 0U && packets[0].ppc.size == packets[1].ppc.size
+                    && memcmp(packets[0].ppc.data, packets[1].ppc.data,
+                        packets[0].ppc.size) == 0);
+            }
+            CHECK(pump_all_transfers(peer) && captured_count == 2U);
+        }
+        acknowledge_with(peer, NULL);
+        if (round == 6U) {
+            CHECK(sent[0] > 0U && sent[1] > 0U);
+            CHECK(mscpd_transfer_cancel(peer->transfer, tasks[0], NULL) == MSCPD_TRANSFER_OK);
+            runtime.reads[0].used = false;
+        }
+    }
+    CHECK(runtime.tape_ios[0].packet_waiting && peer->dup.packet_waiting);
+    CHECK(sent[0] < lengths[0] && sent[1] > sent[0] && sent[1] < lengths[1]);
+    for (size_t i = 1U; i < 4U; ++i) {
+        CHECK(mscpd_transfer_cancel(peer->transfer, tasks[i], NULL) == MSCPD_TRANSFER_OK);
+    }
+    for (size_t i = 0U; i < 4U; ++i) {
+        CHECK(mscpd_transfer_buffer_unregister(peer->transfer, buffers[i]) == MSCPD_TRANSFER_OK);
+    }
+    CHECK(mscpd_nisca_peer_close(peer->peer, process_action, peer) == MSCPD_NISCA_OK);
+    CHECK(!runtime.failed && !peer->channel_opened);
+    destroy_transfer_runtime(&runtime);
+    mscpd_mscp_target_destroy(runtime.mscp);
+    destroy_peer_protocols(&runtime);
 }
 
 static void test_discovery_during_foreign_io(void)
@@ -5023,6 +5144,8 @@ int main(void)
 {
     test_ack_backpressure();
     test_discovery_during_foreign_io();
+    test_mixed_send_window(1U);
+    test_mixed_send_window(8U);
     test_quorum_watcher_disconnect();
     test_cluster_password_file();
     test_local_identity_resolution();
