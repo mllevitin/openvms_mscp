@@ -1075,8 +1075,25 @@ static void test_packet_initialization(void)
             for (uint32_t part = 0U; part < 2U; ++part) {
                 uint32_t index = 1U + 2U * with_message + part;
                 struct mscpd_transfer_packet *packet = &packets[pass][index];
-                CHECK(mscpd_transfer_prepare_send(engine, transfer, packet)
-                    == MSCPD_TRANSFER_OK);
+                if (pass == 0U) {
+                    CHECK(mscpd_transfer_prepare_send(engine, transfer, packet)
+                        == MSCPD_TRANSFER_OK);
+                } else {
+                    uint8_t external[MSCPD_TRANSFER_PACKET_HARD_MAX + 2U];
+                    const size_t size = packets[0][index].size;
+                    memset(external, fill, sizeof(external));
+                    CHECK(size > 1U && size < sizeof(external) - 1U);
+                    CHECK(mscpd_transfer_prepare_send_into(engine, transfer,
+                        (struct mscpd_mut_span){external + 1U, size - 1U}, packet)
+                        == MSCPD_TRANSFER_CAPACITY);
+                    CHECK(memcmp(external, packet->bytes, sizeof(packet->bytes)) == 0);
+                    CHECK(mscpd_transfer_prepare_send_into(engine, transfer,
+                        (struct mscpd_mut_span){external + 1U, size}, packet)
+                        == MSCPD_TRANSFER_OK);
+                    CHECK(packet->size == size && external[0] == fill && external[size + 1U] == fill);
+                    CHECK(packet->bytes[0] == fill);
+                    memcpy(packet->bytes, external + 1U, size);
+                }
                 CHECK(packet->preparation != 0U && packet->final == (part == 1U));
                 CHECK(packet->data_offset == part * config.maximum_segment_bytes);
                 CHECK(packet->data_length == (part == 0U ? config.maximum_segment_bytes : 1U));

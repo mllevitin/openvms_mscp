@@ -774,6 +774,18 @@ enum mscpd_nisca_status mscpd_nisca_peer_on_tr(
     return MSCPD_NISCA_OK;
 }
 
+static size_t copy_frame(void *context, uint32_t sequence, struct mscpd_mut_span output)
+{
+    const struct mscpd_span *source = context;
+    (void)sequence;
+
+    if (source->size > output.size) {
+        return 0U;
+    }
+    memcpy(output.data, source->data, source->size);
+    return source->size;
+}
+
 enum mscpd_nisca_status mscpd_nisca_peer_cache_transmit(
     struct mscpd_nisca_peer *peer,
     struct mscpd_span encoded_frame,
@@ -781,11 +793,28 @@ enum mscpd_nisca_status mscpd_nisca_peer_cache_transmit(
     uint32_t *sequence
 )
 {
+    struct mscpd_span frame;
+
+    if (peer == NULL || encoded_frame.data == NULL || encoded_frame.size == 0U
+        || encoded_frame.size > peer->config.maximum_frame_bytes) {
+        return MSCPD_NISCA_INVALID;
+    }
+    return mscpd_nisca_peer_build_transmit(peer, now_ms, copy_frame,
+        &encoded_frame, &frame, sequence);
+}
+
+enum mscpd_nisca_status mscpd_nisca_peer_build_transmit(
+    struct mscpd_nisca_peer *peer,
+    uint64_t now_ms,
+    mscpd_nisca_frame_builder build,
+    void *context,
+    struct mscpd_span *frame,
+    uint32_t *sequence
+)
+{
     size_t index;
 
-    if (peer == NULL || sequence == NULL
-        || encoded_frame.data == NULL || encoded_frame.size == 0U
-        || encoded_frame.size > peer->config.maximum_frame_bytes
+    if (peer == NULL || sequence == NULL || build == NULL || frame == NULL
         || !advance_time(peer, now_ms)) {
         return MSCPD_NISCA_INVALID;
     }
@@ -797,14 +826,22 @@ enum mscpd_nisca_status mscpd_nisca_peer_cache_transmit(
     }
     for (index = 0U; index < peer->config.transmit_cache; ++index) {
         if (!peer->tx[index].used) {
+            struct mscpd_mut_span slot = {
+                peer->tx[index].bytes, peer->config.maximum_frame_bytes
+            };
+            size_t length = build(context, peer->next_transmit_sequence, slot);
+
+            if (length == 0U || length > slot.size) {
+                return MSCPD_NISCA_INVALID;
+            }
             peer->tx[index].used = true;
             peer->tx[index].sequence = peer->next_transmit_sequence;
             peer->tx[index].deadline_ms = deadline_after(now_ms,
                 peer->config.retransmit_initial_ms);
             peer->tx[index].interval_ms = peer->config.retransmit_initial_ms;
             peer->tx[index].retransmits = 0U;
-            peer->tx[index].length = encoded_frame.size;
-            memcpy(peer->tx[index].bytes, encoded_frame.data, encoded_frame.size);
+            peer->tx[index].length = length;
+            *frame = (struct mscpd_span){slot.data, length};
             *sequence = peer->next_transmit_sequence;
             ++peer->next_transmit_sequence;
             ++peer->tx_count;

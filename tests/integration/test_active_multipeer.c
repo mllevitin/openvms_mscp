@@ -987,6 +987,74 @@ static void test_mixed_send_window(uint8_t quota)
     destroy_peer_protocols(&runtime);
 }
 
+static void test_cached_tape_record(void)
+{
+    struct active_runtime runtime;
+    struct active_peer *peer = &runtime.peers[0];
+    struct mscpd_transfer_handle transfer;
+    struct mscpd_transfer_buffer_handle buffer;
+    struct mscpd_nisca_tr15 original = {0}, retry = {0};
+    struct mscpd_nisca_envelope envelope;
+    struct mscpd_scs_block_lp block;
+    struct mscpd_wire_error error;
+    uint8_t record[37];
+    uint8_t end[32] = {0};
+    uint8_t message[MSCPD_TRANSFER_MESSAGE_HARD_MAX];
+    size_t size = encode_application(message, sizeof(message), 1U, 2U, end, sizeof(end));
+
+    initialise_runtime(&runtime);
+    runtime.options.tmscp_enabled = true;
+    open_nisca(peer, 100U);
+    acknowledge_all_transmitted(peer);
+    captured_count = 0U;
+    memset(record, 0x37, sizeof(record));
+    CHECK(mscpd_transfer_buffer_register(peer->transfer, 1U, record, sizeof(record),
+        MSCPD_TRANSFER_BUFFER_READ, &buffer) == MSCPD_TRANSFER_OK);
+    CHECK(mscpd_transfer_start_send_with_message(peer->transfer, 1U, 2U, 3U,
+        buffer, 0U, 4U, 0U, sizeof(record), (struct mscpd_span){message, size},
+        runtime.now_ms, &transfer) == MSCPD_TRANSFER_OK);
+    runtime.tape_ios[0] = (struct active_tape_io){.used = true, .peer = peer,
+        .transfer_started = true, .transfer = transfer};
+    CHECK(pump_all_transfers(peer) && captured_count == 1U);
+    CHECK(mscpd_nisca_decode_envelope((struct mscpd_span){captured[0].bytes, captured[0].size},
+        &envelope, &error) == MSCPD_WIRE_OK
+        && mscpd_nisca_decode_tr15(envelope.body, &original, &error) == MSCPD_WIRE_OK);
+    CHECK(original.ppc.size > 1U && original.ppc.data[0] == MSCPD_PPC_SNT_DATWM_LP
+        && mscpd_scs_decode_block_lp((struct mscpd_span){original.ppc.data + 1U,
+            original.ppc.size - 1U}, &block, &error) == MSCPD_WIRE_OK
+        && block.data.size == sizeof(record) && memcmp(block.data.data, record, sizeof(record)) == 0);
+
+    /* The transport must still own the original bytes after the application
+     * has cancelled the transfer and reused both the data and END buffers. */
+    CHECK(mscpd_transfer_cancel(peer->transfer, transfer, NULL) == MSCPD_TRANSFER_OK);
+    CHECK(mscpd_transfer_buffer_unregister(peer->transfer, buffer) == MSCPD_TRANSFER_OK);
+    runtime.tape_ios[0].used = false;
+    memset(record, 0xb6, sizeof(record));
+    memset(message, 0xa5, sizeof(message));
+    tick_ack(peer, runtime.now_ms + peer->transport_config.retransmit_initial_ms);
+    CHECK(!runtime.failed && captured_count == 2U);
+    CHECK(mscpd_nisca_decode_envelope((struct mscpd_span){captured[1].bytes, captured[1].size},
+        &envelope, &error) == MSCPD_WIRE_OK
+        && mscpd_nisca_decode_tr15(envelope.body, &retry, &error) == MSCPD_WIRE_OK);
+    CHECK(retry.message_sequence == original.message_sequence
+        && retry.ppc.size != 0U && retry.ppc.size == original.ppc.size
+        && memcmp(retry.ppc.data, original.ppc.data, retry.ppc.size) == 0);
+    acknowledge_transmitted(peer);
+    struct mscpd_nisca_tr15 duplicate = {
+        .flags = ACTIVE_TR_ACK_EXT, .flags_extension = 1U,
+        .remote_channel_sequence = peer->transport_config.local_channel_sequence,
+        .ack_compat = (uint16_t)original.message_sequence,
+        .ack_sequence = original.message_sequence
+    };
+    CHECK(mscpd_nisca_peer_on_tr(peer->peer, &duplicate, ++runtime.now_ms,
+        process_action, peer) == MSCPD_NISCA_OK);
+    CHECK(mscpd_nisca_peer_tx_cached(peer->peer) == 0U && !runtime.failed);
+    CHECK(captured_count == 2U);
+    destroy_transfer_runtime(&runtime);
+    mscpd_mscp_target_destroy(runtime.mscp);
+    destroy_peer_protocols(&runtime);
+}
+
 static void test_discovery_during_foreign_io(void)
 {
     struct active_runtime runtime;
@@ -5348,6 +5416,7 @@ int main(void)
     test_discovery_during_foreign_io();
     test_mixed_send_window(1U);
     test_mixed_send_window(8U);
+    test_cached_tape_record();
     test_quorum_watcher_disconnect();
     test_cluster_password_file();
     test_local_identity_resolution();

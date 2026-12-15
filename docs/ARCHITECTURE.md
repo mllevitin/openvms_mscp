@@ -179,6 +179,17 @@ one position for control traffic. A retransmission reuses its original
 sequence number and leaves the next sender unchanged. A new channel starts
 a fresh rotation.
 
+For an outgoing disk, tape or console data segment the transport lends
+the encoder a free retransmission slot for the duration of one call.
+The encoder copies the payload once from the worker or console buffer,
+placing it after the headers and any final SCS message. Only a successful
+build consumes a sequence number. The packet socket or BPF descriptor
+sends directly from that slot. Until acknowledgement or channel teardown
+the cache owns the complete frame, even if the command is cancelled.
+A retry refreshes the transport header and preserves the original PPC
+bytes. Each active channel has 31 transmit slots of 2,048 bytes each.
+No worker buffer is pinned by the retransmission cache.
+
 The client grants SCS credits for traffic in the reply direction. When a
 client runs out of reply credits or the transport transmit cache fills,
 the event loop holds disk output for that connection. A new credit grant

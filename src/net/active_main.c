@@ -2175,7 +2175,7 @@ static bool build_tr_frame(
     uint32_t acknowledgement,
     uint32_t message_sequence,
     uint32_t last_accepted,
-    uint8_t output[ACTIVE_FRAME_BYTES],
+    struct mscpd_mut_span output,
     size_t *result_size
 )
 {
@@ -2186,7 +2186,8 @@ static bool build_tr_frame(
     size_t body_size;
 
     if (!mscpd_checked_add_size(MSCPD_NISCA_TR15_SIZE, ppc.size, &body_size)
-        || body_size > UINT16_MAX - MSCPD_NISCA_DX_SIZE) {
+        || body_size > UINT16_MAX - MSCPD_NISCA_DX_SIZE
+        || output.size < MSCPD_NISCA_PREFIX_SIZE + body_size) {
         return false;
     }
     memset(&envelope, 0, sizeof(envelope));
@@ -2216,17 +2217,17 @@ static bool build_tr_frame(
     tr.ppc = ppc;
     if (tr.remote_channel_sequence == 0U
         || mscpd_nisca_encode_prefix(&envelope, body_size,
-            (struct mscpd_mut_span){output, ACTIVE_FRAME_BYTES}, &error)
+            output, &error)
             != MSCPD_WIRE_OK
         || mscpd_nisca_encode_tr15(&tr,
-            (struct mscpd_mut_span){output + MSCPD_NISCA_PREFIX_SIZE,
-                ACTIVE_FRAME_BYTES - MSCPD_NISCA_PREFIX_SIZE},
+            (struct mscpd_mut_span){output.data + MSCPD_NISCA_PREFIX_SIZE,
+                output.size - MSCPD_NISCA_PREFIX_SIZE},
             &error) != MSCPD_WIRE_OK) {
         return false;
     }
-    if (ppc.size != 0U) {
-        memcpy(output + MSCPD_NISCA_PREFIX_SIZE + MSCPD_NISCA_TR15_SIZE,
-            ppc.data, ppc.size);
+    uint8_t *destination = output.data + MSCPD_NISCA_PREFIX_SIZE + MSCPD_NISCA_TR15_SIZE;
+    if (ppc.size != 0U && ppc.data != destination) {
+        memcpy(destination, ppc.data, ppc.size);
     }
     *result_size = MSCPD_NISCA_PREFIX_SIZE + body_size;
     return true;
@@ -2248,7 +2249,7 @@ static bool send_tr(
     enum mscpd_packet_status status;
 
     if (!build_tr_frame(active_peer, ppc, flags, acknowledgement, message_sequence,
-        last_accepted, frame, &length)) {
+        last_accepted, (struct mscpd_mut_span){frame, sizeof(frame)}, &length)) {
         return false;
     }
     status = mscpd_packet_send(runtime->packet, frame, length);
@@ -2367,7 +2368,7 @@ static bool send_scs(struct active_peer *active_peer, struct mscpd_span message)
     if (!build_tr_frame(active_peer,
         (struct mscpd_span){ppc_bytes, 1U + message.size},
         ACTIVE_TR_SEQUENCE_EXT, acknowledgement, sequence, last_accepted,
-        frame, &frame_size)) {
+        (struct mscpd_mut_span){frame, sizeof(frame)}, &frame_size)) {
         return false;
     }
     if (mscpd_nisca_peer_cache_transmit(active_peer->peer,
@@ -2385,6 +2386,64 @@ static bool send_scs(struct active_peer *active_peer, struct mscpd_span message)
     return true;
 }
 
+struct transfer_frame {
+    struct active_peer *peer;
+    struct mscpd_span ppc;
+    struct mscpd_transfer_packet *packet;
+    struct mscpd_transfer_handle transfer;
+    bool request_ack;
+};
+
+static size_t build_transfer_frame(
+    void *context, uint32_t sequence, struct mscpd_mut_span output
+)
+{
+    struct transfer_frame *frame = context;
+    struct active_peer *peer = frame->peer;
+    struct mscpd_span ppc = frame->ppc;
+    bool request_ack = frame->request_ack;
+    size_t size;
+
+    if (frame->packet != NULL) {
+        const size_t header = MSCPD_NISCA_PREFIX_SIZE + MSCPD_NISCA_TR15_SIZE;
+
+        if (output.size <= header
+            || mscpd_transfer_prepare_send_into(peer->transfer, frame->transfer,
+                (struct mscpd_mut_span){output.data + header, output.size - header},
+                frame->packet) != MSCPD_TRANSFER_OK) {
+            return 0U;
+        }
+        ppc = (struct mscpd_span){output.data + header, frame->packet->size};
+        request_ack = request_ack || frame->packet->final;
+    }
+    if (ppc.data == NULL || ppc.size == 0U
+        || !build_tr_frame(peer, ppc,
+            (uint8_t)(ACTIVE_TR_SEQUENCE_EXT | (request_ack ? ACTIVE_TR_RSVP : 0U)),
+            mscpd_nisca_peer_receive_acknowledgement(peer->peer), sequence,
+            mscpd_nisca_peer_receive_last_accepted(peer->peer), output, &size)) {
+        return 0U;
+    }
+    return size;
+}
+
+static bool send_transfer_frame(struct transfer_frame *frame, uint32_t *sequence)
+{
+    struct active_peer *peer = frame->peer;
+    struct active_runtime *runtime = peer->runtime;
+    struct mscpd_span cached;
+
+    if (mscpd_nisca_peer_build_transmit(peer->peer, runtime->now_ms,
+            build_transfer_frame, frame, &cached, sequence) != MSCPD_NISCA_OK
+        || mscpd_packet_send(runtime->packet, cached.data, cached.size) != MSCPD_PACKET_OK) {
+        return false;
+    }
+    ++peer->sent_tr;
+    FRAME_TRACE("time_ms=%" PRIu64
+        " layer=transfer action=send sequence=%" PRIu32 " bytes=%zu\n",
+        runtime->now_ms, *sequence, cached.size - MSCPD_NISCA_PREFIX_SIZE - MSCPD_NISCA_TR15_SIZE);
+    return true;
+}
+
 static bool send_transfer_ppc(
     struct active_peer *active_peer,
     struct mscpd_span ppc,
@@ -2392,41 +2451,10 @@ static bool send_transfer_ppc(
     uint32_t *result_sequence
 )
 {
-    struct active_runtime *runtime = active_peer->runtime;
-    uint8_t frame[ACTIVE_FRAME_BYTES];
-    uint32_t sequence;
-    uint32_t cached_sequence;
-    uint32_t acknowledgement;
-    uint32_t last_accepted;
-    size_t frame_size;
-
-    if (result_sequence == NULL || ppc.data == NULL || ppc.size == 0U
-        || mscpd_nisca_peer_next_transmit_sequence(active_peer->peer, &sequence)
-            != MSCPD_NISCA_OK) {
-        return false;
-    }
-    acknowledgement = mscpd_nisca_peer_receive_acknowledgement(active_peer->peer);
-    last_accepted = mscpd_nisca_peer_receive_last_accepted(active_peer->peer);
-    if (!build_tr_frame(active_peer, ppc,
-        (uint8_t)(ACTIVE_TR_SEQUENCE_EXT
-            | (request_ack ? ACTIVE_TR_RSVP : 0U)),
-        acknowledgement, sequence, last_accepted, frame, &frame_size)) {
-        return false;
-    }
-    if (mscpd_nisca_peer_cache_transmit(active_peer->peer,
-        (struct mscpd_span){frame, frame_size}, runtime->now_ms,
-        &cached_sequence) != MSCPD_NISCA_OK || cached_sequence != sequence) {
-        return false;
-    }
-    if (mscpd_packet_send(runtime->packet, frame, frame_size) != MSCPD_PACKET_OK) {
-        return false;
-    }
-    ++active_peer->sent_tr;
-    *result_sequence = sequence;
-    FRAME_TRACE("time_ms=%" PRIu64
-        " layer=transfer action=send sequence=%" PRIu32 " bytes=%zu\n",
-        runtime->now_ms, sequence, ppc.size);
-    return true;
+    struct transfer_frame frame = {
+        .peer = active_peer, .ppc = ppc, .request_ack = request_ack
+    };
+    return send_transfer_frame(&frame, result_sequence);
 }
 
 static struct active_read *read_from_request(
@@ -2712,10 +2740,11 @@ static bool pump_all_transfers(struct active_peer *peer)
                 return true;
             }
         }
-        if (mscpd_transfer_prepare_send(peer->transfer, sender.transfer, &packet)
-                != MSCPD_TRANSFER_OK
-            || !send_transfer_ppc(peer, (struct mscpd_span){packet.bytes, packet.size},
-                packet.final || transmitted + 1U == limit, &sequence)
+        struct transfer_frame frame = {
+            .peer = peer, .transfer = sender.transfer, .packet = &packet,
+            .request_ack = transmitted + 1U == limit
+        };
+        if (!send_transfer_frame(&frame, &sequence)
             || mscpd_transfer_commit_send(peer->transfer, &packet, sequence,
                 peer->runtime->now_ms) != MSCPD_TRANSFER_OK) {
             return false;
