@@ -161,6 +161,21 @@ enum mscpd_nisca_status mscpd_nisca_peer_on_tr(
     mscpd_nisca_action_fn action,
     void *action_context
 );
+/* Encode synchronously into one free cache slot. The callback must not
+ * retain the output or re-enter this peer. Returning zero rejects the
+ * frame without consuming a sequence number. The returned read-only span
+ * is valid until the next peer operation (send it before processing ACKs). */
+typedef size_t (*mscpd_nisca_frame_builder)(
+    void *context, uint32_t sequence, struct mscpd_mut_span output
+);
+enum mscpd_nisca_status mscpd_nisca_peer_build_transmit(
+    struct mscpd_nisca_peer *peer,
+    uint64_t now_ms,
+    mscpd_nisca_frame_builder build,
+    void *context,
+    struct mscpd_span *frame,
+    uint32_t *sequence
+);
 enum mscpd_nisca_status mscpd_nisca_peer_cache_transmit(
     struct mscpd_nisca_peer *peer,
     struct mscpd_span encoded_frame,
@@ -171,6 +186,10 @@ enum mscpd_nisca_status mscpd_nisca_peer_next_transmit_sequence(
     const struct mscpd_nisca_peer *peer,
     uint32_t *sequence
 );
+/* Called synchronously from SEND_ACK on local output pressure. The next
+ * attempt uses the current receive watermark. False exhausts the retry budget. */
+bool mscpd_nisca_peer_defer_ack(struct mscpd_nisca_peer *peer);
+bool mscpd_nisca_peer_ack_pending(const struct mscpd_nisca_peer *peer);
 enum mscpd_nisca_status mscpd_nisca_peer_tick(
     struct mscpd_nisca_peer *peer,
     uint64_t now_ms,

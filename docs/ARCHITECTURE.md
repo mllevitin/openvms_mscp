@@ -115,11 +115,19 @@ Each disk has its own FIFO for ordered MSCP commands from all clients.
 A writable disk can fetch the payloads of successive ordinary WRITE commands
 for disjoint byte ranges concurrently. It submits ready writes in arrival
 order across all clients. Overlapping ranges, comparison writes, READ, FLUSH,
-ERASE and unit-state changes wait for earlier writes. A read-only disk can
-overlap reads.
-A queued unit-state change waits for earlier reads to finish, and later
-reads wait behind that change. When an execution slot becomes available,
-the event loop visits ready disks in round-robin order. A disk waiting for
+ERASE and unit-state changes wait for earlier writes.
+
+Successive ordinary reads on a writable disk can share the available execution slots
+across online clients. The disk worker reads each request in order while
+the event loop can still be transferring data for earlier reads. The next
+WRITE, FLUSH, ERASE or unit-state change waits for the final transport
+acknowledgements of those reads. Later reads stay behind that command.
+A read with comparison also runs alone on a writable disk. If one disk
+read faults the unit, the controller discards later worker results and
+reports the number of bytes already acknowledged for a partial read.
+An END already sent with the final data remains valid.
+Read-only disks also support overlapping reads. When an execution slot
+becomes available, the event loop visits ready disks in round-robin order. A disk waiting for
 write data, durable storage completion, or a final ACK can be skipped.
 GTCMD can report the status of a waiting command. ABORT can remove it
 from the disk queue. Both look up the command in its client connection.
@@ -164,12 +172,40 @@ verification failure in the Controller Errors format. In that format,
 mscpd puts the unit number at byte 22 and the full LBN at byte 24 of the
 record, both little-endian, in the controller-dependent data.
 
+Each channel schedules ready disk reads, tape sends and DUP console output
+in round-robin order, one data segment per turn. Even a one-frame window
+resumes after the last sender when an ACK arrives. Larger windows reserve
+one position for control traffic. A retransmission reuses its original
+sequence number and leaves the next sender unchanged. A new channel starts
+a fresh rotation.
+
+For an outgoing disk, tape or console data segment the transport lends
+the encoder a free retransmission slot for the duration of one call.
+The encoder copies the payload once from the worker or console buffer,
+placing it after the headers and any final SCS message. Only a successful
+build consumes a sequence number. The packet socket or BPF descriptor
+sends directly from that slot. Until acknowledgement or channel teardown
+the cache owns the complete frame, even if the command is cancelled.
+A retry refreshes the transport header and preserves the original PPC
+bytes. Each active channel has 31 transmit slots of 2,048 bytes each.
+No worker buffer is pinned by the retransmission cache.
+
 The client grants SCS credits for traffic in the reply direction. When a
 client runs out of reply credits or the transport transmit cache fills,
 the event loop holds disk output for that connection. A new credit grant
 or transport acknowledgement resumes delivery. This queue grows only while
 output is waiting and is bounded by the credits granted to the connection.
 Disconnecting discards its pending output.
+
+A standalone NISCA acknowledgement needs no SCS credit or transmit slot.
+If the Linux packet socket or NetBSD BPF descriptor would block, the peer
+arms its existing delayed ACK timer. Further arrivals advance the cumulative
+acknowledgement without postponing the retry. The timer rebuilds the ACK
+from current receive state. A channel reset discards it. Persistent pressure
+exhausts the peer's retransmission budget and requests channel closure.
+A blocked retransmission stays in its original cache slot on its existing
+retry schedule. The packet layer retries one interrupted system call inline.
+Short writes and permanent errors still report failure.
 
 The passive diagnostic executable decodes observed Ethernet frames without
 advertising a controller. The wire decoder works on supplied byte vectors
@@ -197,6 +233,13 @@ path without creating another node identity. When a directory response
 advertises a service and the corresponding connection fails to appear, the
 controller can retry that peer's path once per remote PPD incarnation. The
 current policy uses a 90-second timer and waits for the daemon to become idle.
+
+If a client finds a service in the SCS directory but never connects, the
+discovery timer can restart that client's channel once. It waits for the
+client's pending output, unacknowledged frames, active transfers, disk and
+tape commands, buffers still held by workers, and console media refresh to
+finish. Work on another channel cannot keep the stalled channel waiting.
+Shutdown still drains work across the entire controller.
 
 ## Data and completion paths
 

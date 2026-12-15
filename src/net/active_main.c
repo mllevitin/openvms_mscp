@@ -162,6 +162,7 @@ struct active_read {
     bool receiving;
     /* Host data for COMP or verification after READ or WRITE. */
     bool fetching;
+    bool final_read;
     struct mscpd_mscp_request_handle request;
     uint32_t storage_channel;
     struct mscpd_scs_handle scs;
@@ -232,6 +233,7 @@ struct active_dup {
 
 struct active_peer {
     struct active_dup dup;
+    size_t next_sender;
     struct waiting_disk_output *first_output;
     struct waiting_disk_output *last_output;
     size_t waiting_outputs;
@@ -396,7 +398,7 @@ static void process_tmscp_action(
 );
 static bool attach_mscp_host(struct active_peer *active_peer);
 static uint64_t deadline_after_ms(uint64_t now_ms, uint32_t interval_ms);
-static bool runtime_busy(const struct active_runtime *runtime);
+static bool peer_busy(const struct active_peer *peer);
 static bool pump_all_transfers(struct active_peer *active_peer);
 static bool send_transfer_ppc(
     struct active_peer *active_peer,
@@ -908,7 +910,7 @@ static bool tick_service_discovery(struct active_peer *active_peer)
         active_peer->service_discovery_deadline_ms = 0U;
         return true;
     }
-    if (runtime_busy(runtime)) {
+    if (peer_busy(active_peer)) {
         return true;
     }
     active_peer->service_discovery_pending = 0U;
@@ -2173,7 +2175,7 @@ static bool build_tr_frame(
     uint32_t acknowledgement,
     uint32_t message_sequence,
     uint32_t last_accepted,
-    uint8_t output[ACTIVE_FRAME_BYTES],
+    struct mscpd_mut_span output,
     size_t *result_size
 )
 {
@@ -2184,7 +2186,8 @@ static bool build_tr_frame(
     size_t body_size;
 
     if (!mscpd_checked_add_size(MSCPD_NISCA_TR15_SIZE, ppc.size, &body_size)
-        || body_size > UINT16_MAX - MSCPD_NISCA_DX_SIZE) {
+        || body_size > UINT16_MAX - MSCPD_NISCA_DX_SIZE
+        || output.size < MSCPD_NISCA_PREFIX_SIZE + body_size) {
         return false;
     }
     memset(&envelope, 0, sizeof(envelope));
@@ -2214,17 +2217,17 @@ static bool build_tr_frame(
     tr.ppc = ppc;
     if (tr.remote_channel_sequence == 0U
         || mscpd_nisca_encode_prefix(&envelope, body_size,
-            (struct mscpd_mut_span){output, ACTIVE_FRAME_BYTES}, &error)
+            output, &error)
             != MSCPD_WIRE_OK
         || mscpd_nisca_encode_tr15(&tr,
-            (struct mscpd_mut_span){output + MSCPD_NISCA_PREFIX_SIZE,
-                ACTIVE_FRAME_BYTES - MSCPD_NISCA_PREFIX_SIZE},
+            (struct mscpd_mut_span){output.data + MSCPD_NISCA_PREFIX_SIZE,
+                output.size - MSCPD_NISCA_PREFIX_SIZE},
             &error) != MSCPD_WIRE_OK) {
         return false;
     }
-    if (ppc.size != 0U) {
-        memcpy(output + MSCPD_NISCA_PREFIX_SIZE + MSCPD_NISCA_TR15_SIZE,
-            ppc.data, ppc.size);
+    uint8_t *destination = output.data + MSCPD_NISCA_PREFIX_SIZE + MSCPD_NISCA_TR15_SIZE;
+    if (ppc.size != 0U && ppc.data != destination) {
+        memcpy(destination, ppc.data, ppc.size);
     }
     *result_size = MSCPD_NISCA_PREFIX_SIZE + body_size;
     return true;
@@ -2246,11 +2249,23 @@ static bool send_tr(
     enum mscpd_packet_status status;
 
     if (!build_tr_frame(active_peer, ppc, flags, acknowledgement, message_sequence,
-        last_accepted, frame, &length)) {
+        last_accepted, (struct mscpd_mut_span){frame, sizeof(frame)}, &length)) {
         return false;
     }
     status = mscpd_packet_send(runtime->packet, frame, length);
     memset(frame, 0, sizeof(frame));
+    /* A retried frame still owns a transmit slot and has a retry timer.
+     * Do not charge another credit or allocate a new sequence number. */
+    if (status == MSCPD_PACKET_AGAIN
+        && (flags & ACTIVE_TR_RETRANSMIT_FLAGS) == ACTIVE_TR_RETRANSMIT_FLAGS) {
+        return true;
+    }
+    if (status == MSCPD_PACKET_AGAIN && flags == ACTIVE_TR_ACK_EXT) {
+        if (!mscpd_nisca_peer_defer_ack(active_peer->peer)) {
+            request_peer_channel_close(active_peer);
+        }
+        return true;
+    }
     if (status != MSCPD_PACKET_OK) {
         return false;
     }
@@ -2353,7 +2368,7 @@ static bool send_scs(struct active_peer *active_peer, struct mscpd_span message)
     if (!build_tr_frame(active_peer,
         (struct mscpd_span){ppc_bytes, 1U + message.size},
         ACTIVE_TR_SEQUENCE_EXT, acknowledgement, sequence, last_accepted,
-        frame, &frame_size)) {
+        (struct mscpd_mut_span){frame, sizeof(frame)}, &frame_size)) {
         return false;
     }
     if (mscpd_nisca_peer_cache_transmit(active_peer->peer,
@@ -2371,6 +2386,64 @@ static bool send_scs(struct active_peer *active_peer, struct mscpd_span message)
     return true;
 }
 
+struct transfer_frame {
+    struct active_peer *peer;
+    struct mscpd_span ppc;
+    struct mscpd_transfer_packet *packet;
+    struct mscpd_transfer_handle transfer;
+    bool request_ack;
+};
+
+static size_t build_transfer_frame(
+    void *context, uint32_t sequence, struct mscpd_mut_span output
+)
+{
+    struct transfer_frame *frame = context;
+    struct active_peer *peer = frame->peer;
+    struct mscpd_span ppc = frame->ppc;
+    bool request_ack = frame->request_ack;
+    size_t size;
+
+    if (frame->packet != NULL) {
+        const size_t header = MSCPD_NISCA_PREFIX_SIZE + MSCPD_NISCA_TR15_SIZE;
+
+        if (output.size <= header
+            || mscpd_transfer_prepare_send_into(peer->transfer, frame->transfer,
+                (struct mscpd_mut_span){output.data + header, output.size - header},
+                frame->packet) != MSCPD_TRANSFER_OK) {
+            return 0U;
+        }
+        ppc = (struct mscpd_span){output.data + header, frame->packet->size};
+        request_ack = request_ack || frame->packet->final;
+    }
+    if (ppc.data == NULL || ppc.size == 0U
+        || !build_tr_frame(peer, ppc,
+            (uint8_t)(ACTIVE_TR_SEQUENCE_EXT | (request_ack ? ACTIVE_TR_RSVP : 0U)),
+            mscpd_nisca_peer_receive_acknowledgement(peer->peer), sequence,
+            mscpd_nisca_peer_receive_last_accepted(peer->peer), output, &size)) {
+        return 0U;
+    }
+    return size;
+}
+
+static bool send_transfer_frame(struct transfer_frame *frame, uint32_t *sequence)
+{
+    struct active_peer *peer = frame->peer;
+    struct active_runtime *runtime = peer->runtime;
+    struct mscpd_span cached;
+
+    if (mscpd_nisca_peer_build_transmit(peer->peer, runtime->now_ms,
+            build_transfer_frame, frame, &cached, sequence) != MSCPD_NISCA_OK
+        || mscpd_packet_send(runtime->packet, cached.data, cached.size) != MSCPD_PACKET_OK) {
+        return false;
+    }
+    ++peer->sent_tr;
+    FRAME_TRACE("time_ms=%" PRIu64
+        " layer=transfer action=send sequence=%" PRIu32 " bytes=%zu\n",
+        runtime->now_ms, *sequence, cached.size - MSCPD_NISCA_PREFIX_SIZE - MSCPD_NISCA_TR15_SIZE);
+    return true;
+}
+
 static bool send_transfer_ppc(
     struct active_peer *active_peer,
     struct mscpd_span ppc,
@@ -2378,41 +2451,10 @@ static bool send_transfer_ppc(
     uint32_t *result_sequence
 )
 {
-    struct active_runtime *runtime = active_peer->runtime;
-    uint8_t frame[ACTIVE_FRAME_BYTES];
-    uint32_t sequence;
-    uint32_t cached_sequence;
-    uint32_t acknowledgement;
-    uint32_t last_accepted;
-    size_t frame_size;
-
-    if (result_sequence == NULL || ppc.data == NULL || ppc.size == 0U
-        || mscpd_nisca_peer_next_transmit_sequence(active_peer->peer, &sequence)
-            != MSCPD_NISCA_OK) {
-        return false;
-    }
-    acknowledgement = mscpd_nisca_peer_receive_acknowledgement(active_peer->peer);
-    last_accepted = mscpd_nisca_peer_receive_last_accepted(active_peer->peer);
-    if (!build_tr_frame(active_peer, ppc,
-        (uint8_t)(ACTIVE_TR_SEQUENCE_EXT
-            | (request_ack ? ACTIVE_TR_RSVP : 0U)),
-        acknowledgement, sequence, last_accepted, frame, &frame_size)) {
-        return false;
-    }
-    if (mscpd_nisca_peer_cache_transmit(active_peer->peer,
-        (struct mscpd_span){frame, frame_size}, runtime->now_ms,
-        &cached_sequence) != MSCPD_NISCA_OK || cached_sequence != sequence) {
-        return false;
-    }
-    if (mscpd_packet_send(runtime->packet, frame, frame_size) != MSCPD_PACKET_OK) {
-        return false;
-    }
-    ++active_peer->sent_tr;
-    *result_sequence = sequence;
-    FRAME_TRACE("time_ms=%" PRIu64
-        " layer=transfer action=send sequence=%" PRIu32 " bytes=%zu\n",
-        runtime->now_ms, sequence, ppc.size);
-    return true;
+    struct transfer_frame frame = {
+        .peer = active_peer, .ppc = ppc, .request_ack = request_ack
+    };
+    return send_transfer_frame(&frame, result_sequence);
 }
 
 static struct active_read *read_from_request(
@@ -2523,72 +2565,6 @@ static void release_read(struct active_runtime *runtime, struct active_read *rea
     memset(read, 0, sizeof(*read));
 }
 
-static bool pump_read_transfer(
-    struct active_runtime *runtime,
-    struct active_read *read
-)
-{
-    struct active_peer *active_peer;
-    struct mscpd_transfer_packet packet;
-    size_t transmit_limit;
-    size_t transmitted;
-    uint32_t sequence;
-
-    if (read == NULL || read->peer == NULL || read->receiving) {
-        return false;
-    }
-    active_peer = read->peer;
-    if (!read->transfer_started || read->packet_waiting) {
-        return read != NULL;
-    }
-    transmit_limit = mscpd_nisca_peer_transmit_window(active_peer->peer);
-    if (transmit_limit > 1U) {
-        --transmit_limit;
-    }
-    transmitted = mscpd_nisca_peer_tx_cached(active_peer->peer);
-    if (transmit_limit == 0U || transmitted >= transmit_limit) {
-        return true;
-    }
-    if (mscpd_transfer_prepare_send(active_peer->transfer, read->transfer, &packet)
-        != MSCPD_TRANSFER_OK
-        || !send_transfer_ppc(active_peer,
-            (struct mscpd_span){packet.bytes, packet.size},
-            packet.final || transmitted + 1U >= transmit_limit, &sequence)
-        || mscpd_transfer_commit_send(active_peer->transfer, &packet, sequence,
-            runtime->now_ms) != MSCPD_TRANSFER_OK) {
-        return false;
-    }
-    if (packet.final) {
-        read->packet_waiting = true;
-        read->waiting_sequence = sequence;
-    }
-    return true;
-}
-
-static bool pump_read_transfers(struct active_peer *active_peer)
-{
-    struct active_runtime *runtime = active_peer->runtime;
-    bool progressed;
-
-    do {
-        size_t index;
-        size_t before = mscpd_nisca_peer_tx_cached(active_peer->peer);
-
-        for (index = 0U; index < ACTIVE_IO_SLOTS; ++index) {
-            struct active_read *read = &runtime->reads[index];
-
-            if (read->used && read->peer == active_peer
-                && read->transfer_started && !read->receiving
-                && !read->fetching && !read->packet_waiting
-                && !pump_read_transfer(runtime, read)) {
-                return false;
-            }
-        }
-        progressed = mscpd_nisca_peer_tx_cached(active_peer->peer) > before;
-    } while (progressed);
-    return true;
-}
-
 static struct active_tape_unit *active_tape_unit_from_wire(
     struct active_runtime *runtime,
     uint16_t wire_unit
@@ -2697,110 +2673,91 @@ static void release_tape_io(
     memset(io, 0, sizeof(*io));
 }
 
-static bool pump_tape_transfer(
-    struct active_runtime *runtime,
-    struct active_tape_io *io
+/* A sender is borrowed for one segment. Only a slot number survives the
+ * call, so cancellation or slot reuse cannot leave a stale pointer. */
+struct active_sender {
+    struct mscpd_transfer_handle transfer;
+    bool *packet_waiting;
+    uint32_t *waiting_sequence;
+};
+
+static bool ready_sender(
+    struct active_peer *peer,
+    size_t slot,
+    struct active_sender *sender
 )
 {
-    struct active_peer *active_peer;
-    struct mscpd_transfer_packet packet;
-    size_t transmit_limit;
-    size_t transmitted;
-    uint32_t sequence;
+    struct active_runtime *runtime = peer->runtime;
 
-    if (io == NULL || io->peer == NULL || io->receiving) {
-        return false;
-    }
-    active_peer = io->peer;
-    if (!io->transfer_started || io->packet_waiting) {
-        return true;
-    }
-    transmit_limit = mscpd_nisca_peer_transmit_window(active_peer->peer);
-    if (transmit_limit > 1U) {
-        --transmit_limit;
-    }
-    transmitted = mscpd_nisca_peer_tx_cached(active_peer->peer);
-    if (transmit_limit == 0U || transmitted >= transmit_limit) {
-        return true;
-    }
-    if (mscpd_transfer_prepare_send(active_peer->transfer, io->transfer,
-            &packet) != MSCPD_TRANSFER_OK
-        || !send_transfer_ppc(active_peer,
-            (struct mscpd_span){packet.bytes, packet.size},
-            packet.final || transmitted + 1U >= transmit_limit, &sequence)
-        || mscpd_transfer_commit_send(active_peer->transfer, &packet, sequence,
-            runtime->now_ms) != MSCPD_TRANSFER_OK) {
-        return false;
-    }
-    if (packet.final) {
-        io->packet_waiting = true;
-        io->waiting_sequence = sequence;
+    if (slot < ACTIVE_IO_SLOTS) {
+        struct active_read *read = &runtime->reads[slot];
+        if (!read->used || read->peer != peer || !read->transfer_started
+            || read->receiving || read->fetching || read->packet_waiting) {
+            return false;
+        }
+        *sender = (struct active_sender){read->transfer,
+            &read->packet_waiting, &read->waiting_sequence};
+    } else if (slot < ACTIVE_IO_SLOTS + MSCPD_TMSCP_TARGET_MAX_COMMANDS) {
+        struct active_tape_io *io = &runtime->tape_ios[slot - ACTIVE_IO_SLOTS];
+        if (!io->used || io->peer != peer || !io->transfer_started
+            || io->receiving || io->packet_waiting) {
+            return false;
+        }
+        *sender = (struct active_sender){io->transfer,
+            &io->packet_waiting, &io->waiting_sequence};
+    } else {
+        struct active_dup *dup = &peer->dup;
+        if (!dup->transfer_started || dup->receiving || dup->packet_waiting) {
+            return false;
+        }
+        *sender = (struct active_sender){dup->transfer,
+            &dup->packet_waiting, &dup->waiting_sequence};
     }
     return true;
 }
 
-static bool pump_tape_transfers(struct active_peer *active_peer)
+static bool pump_all_transfers(struct active_peer *peer)
 {
-    struct active_runtime *runtime = active_peer->runtime;
-    bool progressed;
+    const size_t slots = ACTIVE_IO_SLOTS + MSCPD_TMSCP_TARGET_MAX_COMMANDS + 1U;
+    size_t limit = mscpd_nisca_peer_transmit_window(peer->peer);
+    size_t transmitted = mscpd_nisca_peer_tx_cached(peer->peer);
+    size_t slot = peer->next_sender;
 
-    do {
-        size_t index;
-        size_t before = mscpd_nisca_peer_tx_cached(active_peer->peer);
+    /* Leave room for control traffic whenever the window permits it. */
+    if (limit > 1U) {
+        --limit;
+    }
+    while (transmitted < limit) {
+        struct active_sender sender;
+        struct mscpd_transfer_packet packet;
+        uint32_t sequence;
 
-        for (index = 0U; index < MSCPD_TMSCP_TARGET_MAX_COMMANDS; ++index) {
-            struct active_tape_io *io = &runtime->tape_ios[index];
-
-            if (io->used && io->peer == active_peer && io->transfer_started
-                && !io->receiving && !io->packet_waiting
-                && !pump_tape_transfer(runtime, io)) {
-                return false;
+        while (!ready_sender(peer, slot, &sender)) {
+            if (++slot == slots) {
+                slot = 0U;
+            }
+            if (slot == peer->next_sender) {
+                return true;
             }
         }
-        progressed = mscpd_nisca_peer_tx_cached(active_peer->peer) > before;
-    } while (progressed);
-    return true;
-}
-
-static bool pump_dup_transfer(struct active_peer *active_peer)
-{
-    struct active_dup *dup = &active_peer->dup;
-    struct mscpd_transfer_packet packet;
-    size_t transmit_limit;
-    size_t transmitted;
-    uint32_t sequence;
-
-    while (dup->transfer_started && !dup->receiving && !dup->packet_waiting) {
-        transmit_limit = mscpd_nisca_peer_transmit_window(active_peer->peer);
-        if (transmit_limit > 1U) {
-            --transmit_limit;
-        }
-        transmitted = mscpd_nisca_peer_tx_cached(active_peer->peer);
-        if (transmit_limit == 0U || transmitted >= transmit_limit) {
-            return true;
-        }
-        if (mscpd_transfer_prepare_send(active_peer->transfer, dup->transfer,
-                &packet) != MSCPD_TRANSFER_OK
-            || !send_transfer_ppc(active_peer,
-                (struct mscpd_span){packet.bytes, packet.size},
-                packet.final || transmitted + 1U >= transmit_limit, &sequence)
-            || mscpd_transfer_commit_send(active_peer->transfer, &packet,
-                sequence, active_peer->runtime->now_ms) != MSCPD_TRANSFER_OK) {
+        struct transfer_frame frame = {
+            .peer = peer, .transfer = sender.transfer, .packet = &packet,
+            .request_ack = transmitted + 1U == limit
+        };
+        if (!send_transfer_frame(&frame, &sequence)
+            || mscpd_transfer_commit_send(peer->transfer, &packet, sequence,
+                peer->runtime->now_ms) != MSCPD_TRANSFER_OK) {
             return false;
         }
         if (packet.final) {
-            dup->packet_waiting = true;
-            dup->waiting_sequence = sequence;
+            *sender.packet_waiting = true;
+            *sender.waiting_sequence = sequence;
         }
+        ++transmitted;
+        slot = slot + 1U == slots ? 0U : slot + 1U;
+        peer->next_sender = slot;
     }
     return true;
-}
-
-static bool pump_all_transfers(struct active_peer *active_peer)
-{
-    return pump_read_transfers(active_peer)
-        && pump_tape_transfers(active_peer)
-        && pump_dup_transfer(active_peer);
 }
 
 static bool mscp_host_equal(
@@ -3265,9 +3222,10 @@ static void execute_mscp_action(
             return;
         }
         read->transfer_started = true;
+        read->final_read = final_size != 0U;
         if ((final_size != 0U && mscpd_mscp_target_commit_read_end(runtime->mscp,
                 read->request) != MSCPD_MSCP_TARGET_OK)
-            || !pump_read_transfers(active_peer)) {
+            || !pump_all_transfers(active_peer)) {
             runtime->failed = true;
         }
         return;
@@ -3748,7 +3706,7 @@ static void finish_transfer(
     bool finished = !mscpd_mscp_target_request_info(runtime->mscp, request, &info);
     /* Intermediate chunks keep the same request alive. */
     if (!runtime->failed && success && read->used && !read->receiving
-        && finished && !fetched) {
+        && finished && read->final_read && !fetched) {
         ++active_peer->mscp_reads_completed;
     }
     /* A submitted storage job still owns the slot and its buffer. */
@@ -7729,6 +7687,7 @@ static void process_action(void *context, const struct mscpd_nisca_action *actio
         active_peer->channel_close_requested = false;
         active_peer->channel_opened = true;
         active_peer->vc_generation = action->vc_generation;
+        active_peer->next_sender = 0U;
         if (active_peer->scs_identity_known && !attach_mscp_host(active_peer)) {
             runtime->failed = true;
             return;
@@ -8499,15 +8458,59 @@ static struct active_peer *route_frame(
     return NULL;
 }
 
+static bool peer_transport_busy(const struct active_peer *peer)
+{
+    return peer->waiting_outputs != 0U
+        || mscpd_nisca_peer_tx_cached(peer->peer) != 0U
+        || (peer->transfer != NULL && mscpd_transfer_active(peer->transfer) != 0U);
+}
+
+/* A cancelled request may still own a worker buffer. Shutdown checks all
+ * buffers, whereas discovery only waits for the channel being restarted. */
+static bool io_buffers_busy(
+    const struct active_runtime *runtime,
+    const struct active_peer *peer
+)
+{
+    size_t index;
+
+    for (index = 0U; index < ACTIVE_IO_SLOTS; ++index) {
+        if (runtime->reads[index].used
+            && (peer == NULL || runtime->reads[index].peer == peer)) {
+            return true;
+        }
+    }
+    for (index = 0U; index < MSCPD_TMSCP_TARGET_MAX_COMMANDS; ++index) {
+        if (runtime->tape_ios[index].used
+            && (peer == NULL || runtime->tape_ios[index].peer == peer)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool peer_busy(const struct active_peer *peer)
+{
+    const struct active_runtime *runtime = peer->runtime;
+
+    return peer_transport_busy(peer)
+        || mscpd_nisca_peer_ack_pending(peer->peer)
+        || (peer->dup.connected && peer->dup.server.active
+            && peer->dup.server.console.refresh_id != 0U)
+        || (peer->mscp_host_attached
+            && mscpd_mscp_target_host_busy(runtime->mscp, peer->mscp_host))
+        || (runtime->options.tmscp_enabled && peer->scs_identity_known
+            && mscpd_tmscp_target_host_busy(runtime->tmscp,
+                scs_system_identity(peer->remote_scs_system_id)))
+        || io_buffers_busy(runtime, peer);
+}
+
 static bool runtime_busy(const struct active_runtime *runtime)
 {
     size_t index;
 
     for (index = 0U; index < runtime->peer_count; ++index) {
-        if (runtime->peers[index].waiting_outputs != 0U
-            || mscpd_nisca_peer_tx_cached(runtime->peers[index].peer) != 0U
-            || ((runtime->options.mscp_enabled || runtime->options.tmscp_enabled)
-                && mscpd_transfer_active(runtime->peers[index].transfer) != 0U)) {
+        if (peer_transport_busy(&runtime->peers[index])) {
             return true;
         }
     }
@@ -8524,17 +8527,7 @@ static bool runtime_busy(const struct active_runtime *runtime)
         && mscpd_tmscp_target_outstanding(runtime->tmscp) != 0U) {
         return true;
     }
-    for (index = 0U; index < ACTIVE_IO_SLOTS; ++index) {
-        if (runtime->reads[index].used) {
-            return true;
-        }
-    }
-    for (index = 0U; index < MSCPD_TMSCP_TARGET_MAX_COMMANDS; ++index) {
-        if (runtime->tape_ios[index].used) {
-            return true;
-        }
-    }
-    return false;
+    return io_buffers_busy(runtime, NULL);
 }
 
 static bool all_probe_peers_done(const struct active_runtime *runtime)

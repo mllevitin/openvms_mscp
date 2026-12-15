@@ -1037,6 +1037,93 @@ static void record_completion(
     log->last = *completion;
 }
 
+static void test_packet_initialization(void)
+{
+    struct mscpd_transfer_config config = mscpd_transfer_target_ro_config();
+    struct mscpd_transfer_packet packets[2][5];
+    uint8_t data[MSCPD_TRANSFER_SEGMENT_HARD_MAX + 1U];
+    uint8_t message[MSCPD_TRANSFER_MESSAGE_HARD_MAX];
+    size_t message_size = final_scs_message(message);
+
+    fill_pattern(data, sizeof(data), 0x19U);
+    for (size_t pass = 0U; pass < 2U; ++pass) {
+        const uint8_t fill = pass == 0U ? 0x55U : 0xaaU;
+        struct mscpd_transfer_engine *engine = NULL;
+        struct mscpd_transfer_buffer_handle buffer;
+        struct mscpd_transfer_handle transfer;
+        struct mscpd_transfer_packet *request = &packets[pass][0];
+
+        memset(packets[pass], fill, sizeof(packets[pass]));
+        CHECK(mscpd_transfer_engine_create(&config, &engine) == MSCPD_TRANSFER_OK);
+        CHECK(mscpd_transfer_buffer_register(engine, 1U, data, sizeof(data),
+            MSCPD_TRANSFER_BUFFER_WRITE, &buffer) == MSCPD_TRANSFER_OK);
+        CHECK(mscpd_transfer_start_receive(engine, 1U, 2U, 3U, buffer, 0U, 4U,
+            0U, sizeof(data), MSCPD_PPC_REQ_DAT0, 0U, &transfer, request)
+            == MSCPD_TRANSFER_OK);
+        CHECK(request->preparation == 0U && request->data_offset == 0U
+            && request->data_length == 0U && !request->final);
+        CHECK(request->size == 1U + MSCPD_SCS_BLOCK_DESCRIPTOR_SIZE);
+        CHECK(mscpd_transfer_cancel(engine, transfer, NULL) == MSCPD_TRANSFER_OK);
+        CHECK(mscpd_transfer_buffer_unregister(engine, buffer) == MSCPD_TRANSFER_OK);
+        CHECK(mscpd_transfer_buffer_register(engine, 1U, data, sizeof(data),
+            MSCPD_TRANSFER_BUFFER_READ, &buffer) == MSCPD_TRANSFER_OK);
+        for (uint32_t with_message = 0U; with_message <= 1U; ++with_message) {
+            CHECK(mscpd_transfer_start_send_with_message(engine, 1U, 2U, 3U,
+                buffer, 0U, 4U, 0U, sizeof(data),
+                (struct mscpd_span){message, with_message ? message_size : 0U},
+                0U, &transfer) == MSCPD_TRANSFER_OK);
+            for (uint32_t part = 0U; part < 2U; ++part) {
+                uint32_t index = 1U + 2U * with_message + part;
+                struct mscpd_transfer_packet *packet = &packets[pass][index];
+                if (pass == 0U) {
+                    CHECK(mscpd_transfer_prepare_send(engine, transfer, packet)
+                        == MSCPD_TRANSFER_OK);
+                } else {
+                    uint8_t external[MSCPD_TRANSFER_PACKET_HARD_MAX + 2U];
+                    const size_t size = packets[0][index].size;
+                    memset(external, fill, sizeof(external));
+                    CHECK(size > 1U && size < sizeof(external) - 1U);
+                    CHECK(mscpd_transfer_prepare_send_into(engine, transfer,
+                        (struct mscpd_mut_span){external + 1U, size - 1U}, packet)
+                        == MSCPD_TRANSFER_CAPACITY);
+                    CHECK(memcmp(external, packet->bytes, sizeof(packet->bytes)) == 0);
+                    CHECK(mscpd_transfer_prepare_send_into(engine, transfer,
+                        (struct mscpd_mut_span){external + 1U, size}, packet)
+                        == MSCPD_TRANSFER_OK);
+                    CHECK(packet->size == size && external[0] == fill && external[size + 1U] == fill);
+                    CHECK(packet->bytes[0] == fill);
+                    memcpy(packet->bytes, external + 1U, size);
+                }
+                CHECK(packet->preparation != 0U && packet->final == (part == 1U));
+                CHECK(packet->data_offset == part * config.maximum_segment_bytes);
+                CHECK(packet->data_length == (part == 0U ? config.maximum_segment_bytes : 1U));
+                CHECK(mscpd_transfer_commit_send(engine, packet, index, 0U)
+                    == MSCPD_TRANSFER_OK);
+            }
+            CHECK(mscpd_transfer_cancel(engine, transfer, NULL) == MSCPD_TRANSFER_OK);
+            CHECK(mscpd_transfer_prepare_send(engine, transfer, request)
+                == MSCPD_TRANSFER_BAD_STATE);
+        }
+        mscpd_transfer_engine_destroy(engine);
+        for (size_t i = 0U; i < 5U; ++i) {
+            const struct mscpd_transfer_packet *packet = &packets[pass][i];
+            CHECK(packet->size > 0U && packet->size <= sizeof(packet->bytes));
+            size_t j = packet->size;
+            while (j < sizeof(packet->bytes) && packet->bytes[j] == fill) {
+                ++j;
+            }
+            CHECK(j == sizeof(packet->bytes));
+        }
+    }
+    for (size_t i = 0U; i < 5U; ++i) {
+        const struct mscpd_transfer_packet *a = &packets[0][i], *b = &packets[1][i];
+        CHECK(a->size == b->size && a->size <= sizeof(a->bytes)
+            && memcmp(a->bytes, b->bytes, a->size) == 0);
+        CHECK(a->transfer.slot == b->transfer.slot
+            && a->transfer.generation == b->transfer.generation);
+    }
+}
+
 static void test_send_transfer_segmentation_and_ack(void)
 {
     struct mscpd_transfer_config config = mscpd_transfer_target_ro_config();
@@ -1908,6 +1995,7 @@ int main(void)
     test_scs_directory_reject_and_timeout();
     test_scs_clock_monotonicity_and_saturation();
     test_scs_reply_application();
+    test_packet_initialization();
     test_send_transfer_segmentation_and_ack();
     test_receive_transfer_duplicates_gaps_zero_and_stale(0U);
     test_receive_transfer_duplicates_gaps_zero_and_stale(1U);

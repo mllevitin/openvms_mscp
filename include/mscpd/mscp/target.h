@@ -180,6 +180,10 @@ enum mscpd_mscp_target_status mscpd_mscp_target_host_attach(
     uint64_t host_identity,
     struct mscpd_mscp_host_handle *result
 );
+bool mscpd_mscp_target_host_busy(
+    const struct mscpd_mscp_target *target,
+    struct mscpd_mscp_host_handle host
+);
 enum mscpd_mscp_target_status mscpd_mscp_target_host_detach(
     struct mscpd_mscp_target *target,
     struct mscpd_mscp_host_handle host,

@@ -63,7 +63,7 @@ done
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/wire/dlm.c tests/unit/test_dlm_wire.c -o "$build_dir/mscpd-dlm-wire-tests"
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/dlm/resource.c tests/unit/test_dlm_resource.c -o "$build_dir/mscpd-dlm-resource-tests"
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/wire/dlm.c src/dlm/search.c src/dlm/process.c tests/unit/test_dlm_search.c -o "$build_dir/mscpd-dlm-search-tests"
-"$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/wire/dlm.c src/dlm/resource.c src/dlm/master.c src/dlm/search.c src/dlm/process.c tests/unit/test_dlm_master.c -o "$build_dir/mscpd-dlm-master-tests"
+"$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/wire/dlm.c src/dlm/resource.c src/dlm/master.c src/dlm/search.c src/dlm/process.c tests/unit/test_dlm_master.c -Wl,--wrap=memcmp -Wl,--wrap=calloc -o "$build_dir/mscpd-dlm-master-tests"
 
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/storage/ra81.c src/storage/ra81_image.c tests/storage/test_ra81.c -o "$build_dir/mscpd-ra81-tests"
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/storage/ra81.c src/storage/ra81_image.c tools/ra81.c -o "$build_dir/mscpd-ra81"
@@ -88,6 +88,8 @@ done
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/storage/backend.c src/storage/block_backend.c src/storage/file_backend.c src/storage/optical_backend.c src/storage/range.c tests/storage/test_optical_device_live.c -o "$build_dir/mscpd-optical-device-live-test"
 
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 "$fixture_define" -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/wire/base.c src/wire/nisca.c src/net/packet.c src/nisca/authorization.c src/nisca/transport.c tests/protocol/test_nisca_transport.c -o "$build_dir/mscpd-nisca-tests"
+
+"$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/net/packet.c tests/protocol/test_packet_send.c -Wl,--wrap=sendto -Wl,--wrap=write -o "$build_dir/mscpd-packet-send-tests"
 
 "$compiler" -std=c11 -D_POSIX_C_SOURCE=200809L -D_FILE_OFFSET_BITS=64 -Iinclude -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Wstrict-prototypes -Wmissing-prototypes -Werror src/nisca/authorization.c tests/unit/test_authorization.c -o "$build_dir/mscpd-authorization-tests"
 
@@ -134,6 +136,7 @@ if [ "${MSCPD_BUILD_ONLY:-0}" != 1 ]; then
     run_test "$build_dir/mscpd-dup-console-tests"
     run_test "$build_dir/mscpd-dup-server-tests"
     run_test "$build_dir/mscpd-nisca-tests"
+    run_test "$build_dir/mscpd-packet-send-tests"
     run_test "$build_dir/mscpd-authorization-tests"
     run_test "$build_dir/mscpd-scs-transfer-tests"
     run_test "$build_dir/mscpd-mscp-target-tests"

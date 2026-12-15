@@ -450,7 +450,6 @@ static void descriptor_for(
     struct mscpd_scs_block_descriptor *descriptor
 )
 {
-    memset(descriptor, 0, sizeof(*descriptor));
     descriptor->local_connection = transfer->local_connection;
     descriptor->response_id = transfer->response_id;
     descriptor->transfer_length = transfer->length - cursor;
@@ -473,6 +472,20 @@ enum mscpd_transfer_status mscpd_transfer_prepare_send(
     struct mscpd_transfer_packet *result
 )
 {
+    if (result == NULL) {
+        return MSCPD_TRANSFER_INVALID;
+    }
+    return mscpd_transfer_prepare_send_into(engine, handle,
+        (struct mscpd_mut_span){result->bytes, sizeof(result->bytes)}, result);
+}
+
+enum mscpd_transfer_status mscpd_transfer_prepare_send_into(
+    struct mscpd_transfer_engine *engine,
+    struct mscpd_transfer_handle handle,
+    struct mscpd_mut_span output,
+    struct mscpd_transfer_packet *result
+)
+{
     struct transfer *transfer;
     struct local_buffer *buffer;
     struct mscpd_scs_block_descriptor descriptor;
@@ -483,7 +496,7 @@ enum mscpd_transfer_status mscpd_transfer_prepare_send(
     size_t data_offset;
     size_t packet_size;
 
-    if (engine == NULL || result == NULL) {
+    if (engine == NULL || result == NULL || output.data == NULL) {
         return MSCPD_TRANSFER_INVALID;
     }
     transfer = transfer_from_handle(engine, handle);
@@ -498,38 +511,34 @@ enum mscpd_transfer_status mscpd_transfer_prepare_send(
     remaining = transfer->length - transfer->cursor;
     data_length = remaining > engine->config.maximum_segment_bytes
         ? engine->config.maximum_segment_bytes : remaining;
-    memset(result, 0, sizeof(*result));
     result->transfer = handle;
     result->final = remaining <= engine->config.maximum_segment_bytes
         && transfer->final_message_size
             <= engine->config.maximum_segment_bytes - remaining;
-    /* Without a final message the data goes as plain SNT_DAT packets. */
-    if (transfer->final_message_size == 0U) {
-        result->bytes[0] = result->final ? MSCPD_PPC_SNT_DAT_LP : MSCPD_PPC_SNT_DAT;
-    } else {
-        result->bytes[0] = result->final
-            ? MSCPD_PPC_SNT_DATWM_LP : MSCPD_PPC_SNT_DATWM;
-    }
-    descriptor_offset = 1U;
-    if (result->final) {
-        memcpy(result->bytes + 1U, transfer->final_message,
-            transfer->final_message_size);
-        descriptor_offset += transfer->final_message_size;
-    }
+    descriptor_offset = 1U + (result->final ? transfer->final_message_size : 0U);
     data_offset = descriptor_offset + MSCPD_SCS_BLOCK_DESCRIPTOR_SIZE;
     packet_size = data_offset + data_length;
-    if (packet_size > engine->config.maximum_packet_bytes
-        || packet_size > sizeof(result->bytes)) {
+    if (packet_size > engine->config.maximum_packet_bytes || packet_size > output.size) {
         return MSCPD_TRANSFER_CAPACITY;
+    }
+    /* Without a final message the data goes as plain SNT_DAT packets. */
+    if (transfer->final_message_size == 0U) {
+        output.data[0] = result->final ? MSCPD_PPC_SNT_DAT_LP : MSCPD_PPC_SNT_DAT;
+    } else {
+        output.data[0] = result->final
+            ? MSCPD_PPC_SNT_DATWM_LP : MSCPD_PPC_SNT_DATWM;
+    }
+    if (result->final && transfer->final_message_size != 0U) {
+        memcpy(output.data + 1U, transfer->final_message, transfer->final_message_size);
     }
     descriptor_for(transfer, buffer, transfer->cursor, &descriptor);
     if (mscpd_scs_encode_block_descriptor(&descriptor,
-        (struct mscpd_mut_span){result->bytes + descriptor_offset,
-            sizeof(result->bytes) - descriptor_offset}, &error) != MSCPD_WIRE_OK) {
+        (struct mscpd_mut_span){output.data + descriptor_offset,
+            output.size - descriptor_offset}, &error) != MSCPD_WIRE_OK) {
         return MSCPD_TRANSFER_INVALID;
     }
     if (data_length != 0U) {
-        memcpy(result->bytes + data_offset,
+        memcpy(output.data + data_offset,
             buffer->bytes + transfer->local_offset + transfer->cursor, data_length);
     }
     result->data_offset = transfer->cursor;
@@ -682,8 +691,11 @@ enum mscpd_transfer_status mscpd_transfer_start_receive(
     transfer->deadline_ms = deadline_after(now_ms, engine->config.timeout_ms);
     ++buffer->references;
 
-    memset(request, 0, sizeof(*request));
     request->transfer = *result;
+    request->preparation = 0U;
+    request->data_offset = 0U;
+    request->data_length = 0U;
+    request->final = false;
     request->bytes[0] = request_opcode;
     descriptor_for(transfer, buffer, 0U, &descriptor);
     if (mscpd_scs_encode_block_descriptor(&descriptor,

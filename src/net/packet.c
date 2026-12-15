@@ -2,7 +2,7 @@
  * Created by mlevitin & Codex.
  */
 
-#include "mscpd/net/packet.h"
+#include "packet_internal.h"
 
 #include "mscpd/wire/nisca.h"
 
@@ -28,27 +28,6 @@
 #else
 #define IFNAMSIZ MSCPD_PACKET_INTERFACE_MAX
 #endif
-
-struct mscpd_packet {
-    int descriptor;
-#ifdef __NetBSD__
-    /* One BPF read() returns several frames; they are handed out one by one. */
-    uint8_t *bpf_buffer;
-    size_t bpf_size;
-    size_t bpf_used;
-    size_t bpf_offset;
-    char interface_name[IFNAMSIZ];
-#endif
-    enum mscpd_packet_mode mode;
-    unsigned int interface_index;
-    uint8_t local_address[MSCPD_PACKET_ADDRESS_SIZE];
-    uint8_t multicast_address[MSCPD_PACKET_ADDRESS_SIZE];
-    uint8_t remote_addresses[MSCPD_PACKET_MAX_REMOTE_ADDRESSES]
-        [MSCPD_PACKET_ADDRESS_SIZE];
-    size_t remote_count;
-    bool dynamic_remote_registration;
-    struct mscpd_packet_counters counters;
-};
 
 static bool address_is_zero(const uint8_t address[MSCPD_PACKET_ADDRESS_SIZE])
 {
@@ -657,8 +636,7 @@ enum mscpd_packet_status mscpd_packet_send(
     size_t length
 )
 {
-#ifdef __linux__
-    struct sockaddr_ll destination;
+#if defined(__linux__) || defined(__NetBSD__)
     ssize_t sent;
 
     if (packet == NULL || (frame == NULL && length != 0U)) {
@@ -676,40 +654,38 @@ enum mscpd_packet_status mscpd_packet_send(
         ++packet->counters.rejected;
         return MSCPD_PACKET_BAD_CONFIG;
     }
+#ifdef __linux__
+    struct sockaddr_ll destination;
     memset(&destination, 0, sizeof(destination));
     destination.sll_family = AF_PACKET;
     destination.sll_protocol = htons(MSCPD_NISCA_ETHERTYPE);
     destination.sll_ifindex = (int)packet->interface_index;
     destination.sll_halen = MSCPD_PACKET_ADDRESS_SIZE;
     memcpy(destination.sll_addr, frame, MSCPD_PACKET_ADDRESS_SIZE);
-    sent = sendto(packet->descriptor, frame, length, 0,
-        (const struct sockaddr *)&destination, sizeof(destination));
-    if (sent < 0 || (size_t)sent != length) {
+#endif
+    /* Retry a single interruption inline. Yield to the reactor under
+     * repeated interruption or output pressure on either platform. */
+    for (unsigned int attempt = 0U; ; ++attempt) {
+#ifdef __linux__
+        sent = sendto(packet->descriptor, frame, length, 0,
+            (const struct sockaddr *)&destination, sizeof(destination));
+#else
+        sent = write(packet->descriptor, frame, length);
+#endif
+        if (sent >= 0) {
+            break;
+        }
+        if (errno == EINTR && attempt == 0U) {
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            ++packet->counters.send_blocked;
+            return MSCPD_PACKET_AGAIN;
+        }
         ++packet->counters.system_errors;
         return MSCPD_PACKET_SYSTEM_ERROR;
     }
-    ++packet->counters.sent;
-    return MSCPD_PACKET_OK;
-#elif defined(__NetBSD__)
-    ssize_t sent;
-
-    if (packet == NULL || (frame == NULL && length != 0U)) {
-        return MSCPD_PACKET_BAD_CONFIG;
-    }
-    if (packet->mode != MSCPD_PACKET_ACTIVE) {
-        ++packet->counters.send_blocked;
-        return MSCPD_PACKET_DISABLED;
-    }
-    if (packet->descriptor < 0 || length < MSCPD_ETHERNET_HEADER_SIZE
-        || length > MSCPD_PACKET_ACTIVE_FRAME_MAX
-        || frame[12] != 0x60U || frame[13] != 0x07U
-        || memcmp(frame + 6U, packet->local_address, MSCPD_PACKET_ADDRESS_SIZE) != 0
-        || !destination_allowed(packet, frame)) {
-        ++packet->counters.rejected;
-        return MSCPD_PACKET_BAD_CONFIG;
-    }
-    sent = write(packet->descriptor, frame, length);
-    if (sent < 0 || (size_t)sent != length) {
+    if ((size_t)sent != length) {
         ++packet->counters.system_errors;
         return MSCPD_PACKET_SYSTEM_ERROR;
     }
