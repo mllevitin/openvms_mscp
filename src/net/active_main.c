@@ -162,6 +162,7 @@ struct active_read {
     bool receiving;
     /* Host data for COMP or verification after READ or WRITE. */
     bool fetching;
+    bool final_read;
     struct mscpd_mscp_request_handle request;
     uint32_t storage_channel;
     struct mscpd_scs_handle scs;
@@ -3192,6 +3193,7 @@ static void execute_mscp_action(
             return;
         }
         read->transfer_started = true;
+        read->final_read = final_size != 0U;
         if ((final_size != 0U && mscpd_mscp_target_commit_read_end(runtime->mscp,
                 read->request) != MSCPD_MSCP_TARGET_OK)
             || !pump_all_transfers(active_peer)) {
@@ -3675,7 +3677,7 @@ static void finish_transfer(
     bool finished = !mscpd_mscp_target_request_info(runtime->mscp, request, &info);
     /* Intermediate chunks keep the same request alive. */
     if (!runtime->failed && success && read->used && !read->receiving
-        && finished && !fetched) {
+        && finished && read->final_read && !fetched) {
         ++active_peer->mscp_reads_completed;
     }
     /* A submitted storage job still owns the slot and its buffer. */

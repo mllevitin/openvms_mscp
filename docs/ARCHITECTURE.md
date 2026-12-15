@@ -115,11 +115,19 @@ Each disk has its own FIFO for ordered MSCP commands from all clients.
 A writable disk can fetch the payloads of successive ordinary WRITE commands
 for disjoint byte ranges concurrently. It submits ready writes in arrival
 order across all clients. Overlapping ranges, comparison writes, READ, FLUSH,
-ERASE and unit-state changes wait for earlier writes. A read-only disk can
-overlap reads.
-A queued unit-state change waits for earlier reads to finish, and later
-reads wait behind that change. When an execution slot becomes available,
-the event loop visits ready disks in round-robin order. A disk waiting for
+ERASE and unit-state changes wait for earlier writes.
+
+Successive ordinary reads on a writable disk can share the available execution slots
+across online clients. The disk worker reads each request in order while
+the event loop can still be transferring data for earlier reads. The next
+WRITE, FLUSH, ERASE or unit-state change waits for the final transport
+acknowledgements of those reads. Later reads stay behind that command.
+A read with comparison also runs alone on a writable disk. If one disk
+read faults the unit, the controller discards later worker results and
+reports the number of bytes already acknowledged for a partial read.
+An END already sent with the final data remains valid.
+Read-only disks also support overlapping reads. When an execution slot
+becomes available, the event loop visits ready disks in round-robin order. A disk waiting for
 write data, durable storage completion, or a final ACK can be skipped.
 GTCMD can report the status of a waiting command. ABORT can remove it
 from the disk queue. Both look up the command in its client connection.
