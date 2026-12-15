@@ -83,6 +83,7 @@ enum mscpd_packet_status mscpd_packet_receive(
     size_t capacity,
     struct mscpd_packet_rx *result
 );
+/* AGAIN means no bytes were submitted. A short write is a system error. */
 enum mscpd_packet_status mscpd_packet_send(
     struct mscpd_packet *packet,
     const uint8_t *frame,

@@ -33,6 +33,8 @@ static struct {
     size_t size;
 } captured[CAPTURED_MAX];
 static size_t captured_count;
+static enum mscpd_packet_status injected_send_status;
+static size_t injected_sends;
 static size_t allowed_remote_count;
 static size_t rebound_remote_count;
 static uint8_t allowed_remotes[MSCPD_PACKET_MAX_REMOTE_ADDRESSES]
@@ -53,6 +55,10 @@ enum mscpd_packet_status __wrap_mscpd_packet_send(
     if (frame == NULL || length > ACTIVE_FRAME_BYTES
         || captured_count >= CAPTURED_MAX) {
         return MSCPD_PACKET_BAD_CONFIG;
+    }
+    if (injected_send_status != MSCPD_PACKET_OK) {
+        ++injected_sends;
+        return injected_send_status;
     }
     memcpy(captured[captured_count].bytes, frame, length);
     captured[captured_count].size = length;
@@ -830,6 +836,145 @@ static void initialise_runtime_with_credits(struct active_runtime *runtime, uint
 static void initialise_runtime(struct active_runtime *runtime)
 {
     initialise_runtime_with_credits(runtime, 0U, true, false, 4095U, false);
+}
+
+/* Exercise the NISCA receive and ACK paths without delivering the synthetic
+ * one-byte payload to an application. All transport events still run. */
+static void ack_action(void *context, const struct mscpd_nisca_action *action)
+{
+    if (action->type != MSCPD_NISCA_ACTION_DELIVER_PPC) {
+        process_action(context, action);
+    }
+}
+
+static void request_immediate_ack(struct active_peer *peer, uint32_t sequence)
+{
+    const uint8_t data = 1U;
+    struct mscpd_nisca_tr15 tr = {
+        .flags = ACTIVE_TR_SEQUENCE_EXT | ACTIVE_TR_RSVP,
+        .remote_channel_sequence = peer->transport_config.local_channel_sequence,
+        .message_sequence = sequence,
+        .ppc = {&data, 1U}
+    };
+    CHECK(mscpd_nisca_peer_on_tr(peer->peer, &tr, peer->runtime->now_ms,
+        ack_action, peer) == MSCPD_NISCA_OK);
+}
+
+static void tick_ack(struct active_peer *peer, uint64_t now)
+{
+    peer->runtime->now_ms = now;
+    CHECK(mscpd_nisca_peer_tick(peer->peer, now, ack_action, peer) == MSCPD_NISCA_OK);
+}
+
+static void test_ack_backpressure(void)
+{
+    struct active_runtime runtime;
+    struct active_peer *a = &runtime.peers[0], *b = &runtime.peers[1];
+    struct mscpd_nisca_envelope envelope;
+    struct mscpd_nisca_tr15 tr;
+    struct mscpd_wire_error error;
+    uint32_t initial = 0U, next = 0U;
+
+    initialise_runtime(&runtime);
+    captured_count = 0U;
+    open_nisca(a, 100U);
+    open_nisca(b, runtime.now_ms + 1U);
+    const uint32_t delay = a->transport_config.delayed_ack_ms;
+    uint64_t deadline = runtime.now_ms + delay;
+    CHECK(mscpd_nisca_peer_next_transmit_sequence(a->peer, &initial) == MSCPD_NISCA_OK);
+    captured_count = 0U;
+    injected_sends = 0U;
+    injected_send_status = MSCPD_PACKET_AGAIN;
+    request_immediate_ack(a, 1U);
+    CHECK(!runtime.failed && injected_sends == 1U && captured_count == 0U);
+    /* While A is waiting, B can send. Further RSVP packets on A should
+     * advance the watermark without causing a retry storm or timer drift. */
+    injected_send_status = MSCPD_PACKET_OK;
+    request_immediate_ack(b, 1U);
+    CHECK(captured_count == 1U);
+    tick_ack(a, deadline - 1U);
+    request_immediate_ack(a, 2U);
+    CHECK(captured_count == 1U);
+    injected_send_status = MSCPD_PACKET_AGAIN;
+    tick_ack(a, deadline);
+    CHECK(injected_sends == 2U && !runtime.failed);
+    injected_send_status = MSCPD_PACKET_OK;
+    tick_ack(a, deadline + delay);
+    tick_ack(a, deadline + 2U * delay);
+    CHECK(captured_count == 2U && !runtime.failed);
+    if (captured_count == 2U) {
+        CHECK(mscpd_nisca_decode_envelope((struct mscpd_span){captured[1].bytes, captured[1].size},
+            &envelope, &error) == MSCPD_WIRE_OK);
+        CHECK(mscpd_nisca_decode_tr15(envelope.body, &tr, &error) == MSCPD_WIRE_OK);
+        CHECK(tr.flags == ACTIVE_TR_ACK_EXT && tr.ack_sequence == 2U && tr.last_accepted == 2U);
+        CHECK(tr.ppc.size == 0U && tr.remote_channel_sequence == mscpd_nisca_peer_remote_channel_sequence(a->peer));
+    }
+    CHECK(mscpd_nisca_peer_tx_cached(a->peer) == 0U);
+    CHECK(mscpd_nisca_peer_next_transmit_sequence(a->peer, &next) == MSCPD_NISCA_OK && next == initial);
+
+    /* Block the delayed ACK and a retransmission on the same tick. */
+    const uint8_t payload[] = {MSCPD_PPC_SNT_SEQ, 0x12U, 0x34U};
+    uint32_t cached = 0U;
+    CHECK(send_transfer_ppc(a, (struct mscpd_span){payload, sizeof(payload)}, true, &cached));
+    CHECK(cached == initial);
+    deadline = runtime.now_ms + a->transport_config.retransmit_initial_ms;
+    tick_ack(a, deadline - delay);
+    struct mscpd_nisca_tr15 incoming = {
+        .flags = ACTIVE_TR_SEQUENCE_EXT, .ack_sequence = cached - 1U,
+        .remote_channel_sequence = a->transport_config.local_channel_sequence,
+        .message_sequence = 3U, .ppc = {payload, sizeof(payload)}
+    };
+    CHECK(mscpd_nisca_peer_on_tr(a->peer, &incoming, runtime.now_ms, ack_action, a) == MSCPD_NISCA_OK);
+    captured_count = injected_sends = 0U;
+    injected_send_status = MSCPD_PACKET_AGAIN;
+    tick_ack(a, deadline);
+    CHECK(!runtime.failed && injected_sends == 2U && captured_count == 0U);
+    CHECK(mscpd_nisca_peer_tx_cached(a->peer) == 1U);
+    injected_send_status = MSCPD_PACKET_OK;
+    tick_ack(a, deadline + delay);
+    tick_ack(a, deadline + a->transport_config.retransmit_maximum_ms);
+    CHECK(!runtime.failed && captured_count == 2U);
+    if (captured_count == 2U) {
+        CHECK(mscpd_nisca_decode_envelope((struct mscpd_span){captured[1].bytes, captured[1].size},
+            &envelope, &error) == MSCPD_WIRE_OK);
+        CHECK(mscpd_nisca_decode_tr15(envelope.body, &tr, &error) == MSCPD_WIRE_OK);
+        CHECK(tr.message_sequence == cached && tr.ack_sequence == 3U);
+        CHECK(tr.ppc.size == sizeof(payload) && memcmp(tr.ppc.data, payload, sizeof(payload)) == 0);
+    }
+    CHECK(mscpd_nisca_peer_next_transmit_sequence(a->peer, &next) == MSCPD_NISCA_OK && next == initial + 1U);
+    acknowledge_all_transmitted(a);
+
+    /* A closed channel cannot send its old ACK after reopening. */
+    injected_send_status = MSCPD_PACKET_AGAIN;
+    request_immediate_ack(a, 4U);
+    injected_send_status = MSCPD_PACKET_OK;
+    CHECK(mscpd_nisca_peer_close(a->peer, process_action, a) == MSCPD_NISCA_OK);
+    open_nisca(a, runtime.now_ms + 1U);
+    captured_count = 0U;
+    tick_ack(a, runtime.now_ms + delay);
+    CHECK(!runtime.failed && captured_count == 0U);
+
+    /* Sustained local pressure exhausts only the affected channel. */
+    injected_send_status = MSCPD_PACKET_AGAIN;
+    injected_sends = 0U;
+    request_immediate_ack(a, 1U);
+    for (unsigned int i = 0; i < a->transport_config.maximum_retransmits; ++i) {
+        tick_ack(a, runtime.now_ms + delay);
+        CHECK(service_peer_channel_close(a));
+    }
+    CHECK(injected_sends == 1U + a->transport_config.maximum_retransmits);
+    CHECK(!runtime.failed && !a->channel_opened && b->channel_opened);
+    injected_send_status = MSCPD_PACKET_OK;
+    request_immediate_ack(b, 2U);
+    CHECK(captured_count == 1U && !runtime.failed);
+    injected_send_status = MSCPD_PACKET_SYSTEM_ERROR;
+    request_immediate_ack(b, 3U);
+    CHECK(runtime.failed);
+    injected_send_status = MSCPD_PACKET_OK;
+    captured_count = 0U;
+    destroy_transfer_runtime(&runtime);
+    mscpd_mscp_target_destroy(runtime.mscp);
+    destroy_peer_protocols(&runtime);
 }
 
 static void read_at_full_credit(struct active_runtime *runtime, uint16_t credits)
@@ -4797,6 +4942,7 @@ static void test_quorum_watcher_disconnect(void)
 
 int main(void)
 {
+    test_ack_backpressure();
     test_quorum_watcher_disconnect();
     test_cluster_password_file();
     test_local_identity_resolution();

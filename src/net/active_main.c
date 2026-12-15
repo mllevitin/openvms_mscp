@@ -2251,6 +2251,18 @@ static bool send_tr(
     }
     status = mscpd_packet_send(runtime->packet, frame, length);
     memset(frame, 0, sizeof(frame));
+    /* A retried frame still owns a transmit slot and has a retry timer.
+     * Do not charge another credit or allocate a new sequence number. */
+    if (status == MSCPD_PACKET_AGAIN
+        && (flags & ACTIVE_TR_RETRANSMIT_FLAGS) == ACTIVE_TR_RETRANSMIT_FLAGS) {
+        return true;
+    }
+    if (status == MSCPD_PACKET_AGAIN && flags == ACTIVE_TR_ACK_EXT) {
+        if (!mscpd_nisca_peer_defer_ack(active_peer->peer)) {
+            request_peer_channel_close(active_peer);
+        }
+        return true;
+    }
     if (status != MSCPD_PACKET_OK) {
         return false;
     }

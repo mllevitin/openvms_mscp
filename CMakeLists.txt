@@ -455,6 +455,17 @@ if(BUILD_TESTING)
     mscpd_set_sanitizers(mscpd-optical-device-live-test)
   endif()
 
+  if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|NetBSD)$")
+    add_executable(mscpd-packet-send-tests tests/protocol/test_packet_send.c)
+    target_link_libraries(mscpd-packet-send-tests PRIVATE mscpd_net)
+    target_link_options(mscpd-packet-send-tests PRIVATE
+      "$<$<PLATFORM_ID:Linux>:-Wl,--wrap=sendto>"
+      "$<$<PLATFORM_ID:NetBSD>:-Wl,--wrap=write>")
+    mscpd_set_warnings(mscpd-packet-send-tests)
+    mscpd_set_sanitizers(mscpd-packet-send-tests)
+    add_test(NAME packet-send COMMAND mscpd-packet-send-tests)
+  endif()
+
   add_executable(mscpd-nisca-tests tests/protocol/test_nisca_transport.c)
   target_link_libraries(mscpd-nisca-tests PRIVATE mscpd_nisca mscpd_net mscpd_wire)
   target_compile_definitions(

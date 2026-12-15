@@ -171,6 +171,16 @@ or transport acknowledgement resumes delivery. This queue grows only while
 output is waiting and is bounded by the credits granted to the connection.
 Disconnecting discards its pending output.
 
+A standalone NISCA acknowledgement needs no SCS credit or transmit slot.
+If the Linux packet socket or NetBSD BPF descriptor would block, the peer
+arms its existing delayed ACK timer. Further arrivals advance the cumulative
+acknowledgement without postponing the retry. The timer rebuilds the ACK
+from current receive state. A channel reset discards it. Persistent pressure
+exhausts the peer's retransmission budget and requests channel closure.
+A blocked retransmission stays in its original cache slot on its existing
+retry schedule. The packet layer retries one interrupted system call inline.
+Short writes and permanent errors still report failure.
+
 The passive diagnostic executable decodes observed Ethernet frames without
 advertising a controller. The wire decoder works on supplied byte vectors
 without opening an Ethernet interface.

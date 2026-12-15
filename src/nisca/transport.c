@@ -43,6 +43,7 @@ struct mscpd_nisca_peer {
     uint64_t state_deadline_ms;
     uint64_t listen_deadline_ms;
     bool ack_pending;
+    uint8_t ack_retries;
     uint64_t ack_deadline_ms;
     uint32_t next_transmit_sequence;
     uint32_t expected_receive_sequence;
@@ -189,6 +190,7 @@ static void clear_transport(struct mscpd_nisca_peer *peer)
     peer->remote_last_accepted = 0U;
     peer->ack_pending = false;
     peer->ack_deadline_ms = 0U;
+    peer->ack_retries = 0U;
     peer->transmit_window = 1U;
     if (peer->maximum_transmit_window == 0U) {
         peer->maximum_transmit_window = 1U;
@@ -647,6 +649,18 @@ static bool store_reorder(
     return false;
 }
 
+bool mscpd_nisca_peer_defer_ack(struct mscpd_nisca_peer *peer)
+{
+    if (peer == NULL || peer->channel_state != MSCPD_NISCA_CHANNEL_OPEN
+        || peer->ack_retries >= peer->config.maximum_retransmits) {
+        return false;
+    }
+    ++peer->ack_retries;
+    peer->ack_pending = true;
+    peer->ack_deadline_ms = deadline_after(peer->last_now_ms, peer->config.delayed_ack_ms);
+    return true;
+}
+
 static void request_ack(
     struct mscpd_nisca_peer *peer,
     bool immediate,
@@ -657,12 +671,20 @@ static void request_ack(
 {
     uint32_t acknowledgement = peer->expected_receive_sequence - 1U;
 
+    /* A blocked ACK already covers subsequent packets. Even RSVP must
+     * leave its retry deadline intact until the timer fires. */
+    if (peer->ack_pending && peer->ack_retries != 0U) {
+        return;
+    }
     if (immediate) {
         peer->ack_pending = false;
         ++peer->counters.acknowledgements;
         emit(peer, action, context, MSCPD_NISCA_ACTION_SEND_ACK,
             MSCPD_NISCA_DROP_NONE, 0U, acknowledgement,
             (struct mscpd_span){NULL, 0U});
+        if (!peer->ack_pending) {
+            peer->ack_retries = 0U;
+        }
     } else if (!peer->ack_pending) {
         peer->ack_pending = true;
         peer->ack_deadline_ms = deadline_after(now_ms, peer->config.delayed_ack_ms);
@@ -875,10 +897,7 @@ enum mscpd_nisca_status mscpd_nisca_peer_tick(
         }
         if (peer->ack_pending && now_ms >= peer->ack_deadline_ms) {
             peer->ack_pending = false;
-            ++peer->counters.acknowledgements;
-            emit(peer, action, action_context, MSCPD_NISCA_ACTION_SEND_ACK,
-                MSCPD_NISCA_DROP_NONE, 0U, peer->expected_receive_sequence - 1U,
-                (struct mscpd_span){NULL, 0U});
+            request_ack(peer, true, now_ms, action, action_context);
         }
         (void)retransmit_due(peer, now_ms, action, action_context);
     }
