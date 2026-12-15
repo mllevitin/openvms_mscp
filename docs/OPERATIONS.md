@@ -121,6 +121,12 @@ same disk blocks. The test checks every returned byte, the connection
 and command reference on each completion, restored credits and the final
 image. Reads and writes use the disk worker and a temporary file.
 
+The same test delays one client's final acknowledgement while the other
+client issues a WRITE to the block both have just read. It verifies that
+the next READ returns the replacement bytes. It also exercises ABORT
+and disconnect with two active readers using the same command reference,
+and checks that buffers, transfer slots and credits are released.
+
 Each `mixed_disk` line reports the command order (`R` or `W`), completed
 read and write counts, elapsed nanoseconds and a group histogram. For
 example, `5:4` means that four synchronizations each covered five writes.

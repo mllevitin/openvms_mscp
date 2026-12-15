@@ -8,6 +8,27 @@
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "Line %d: %s\n", __LINE__, #expr); return 1; } } while (0)
 
+/* Only the master test binary wraps these calls. Count lookups without
+ * relying on wall-clock thresholds, and fail one selected allocation. */
+static size_t comparisons, fail_allocation;
+int __real_memcmp(const void *, const void *, size_t);
+int __wrap_memcmp(const void *, const void *, size_t);
+void *__real_calloc(size_t, size_t);
+void *__wrap_calloc(size_t, size_t);
+
+int __wrap_memcmp(const void *a, const void *b, size_t size)
+{
+    ++comparisons;
+    return __real_memcmp(a, b, size);
+}
+
+void *__wrap_calloc(size_t count, size_t size)
+{
+    if (fail_allocation && --fail_allocation == 0U)
+        return NULL;
+    return __real_calloc(count, size);
+}
+
 struct sent_notice {
     unsigned int calls;
     uint32_t member;
@@ -108,6 +129,205 @@ static int tree_test(void)
     CHECK(mscpd_master_has_member(&t.master, 1U) && mscpd_master_has_member(&t.master, 2U));
     CHECK(!mscpd_master_has_member(&t.master, 0x10001U));
     CHECK(tree_release(&t,1,10,ar) && tree_release(&t,2,10,br) && !t.master.copies);
+    mscpd_master_destroy(&t.master);
+    return 0;
+}
+
+static int test_index_failure_and_collisions(void)
+{
+    /* Equal 32-bit FNV-1a hashes under the root, distinct binary names. */
+    const uint8_t a[] = {0xea, 0x98, 0x28, 0x3c, 0x21};
+    const uint8_t b[] = {0xc4, 0xac, 0x67, 0xb8, 0x78};
+    const struct mscpd_span root = {(const uint8_t *)"root", 4U};
+    const struct mscpd_span names[] = {
+        {a, sizeof(a)}, {b, sizeof(b)}, {a, sizeof(a) - 1U}
+    };
+    struct tree_test t = {0};
+    uint32_t parent, ids[16], id;
+    unsigned state;
+
+    CHECK(mscpd_master_start(&t.master, 1, 2));
+    fail_allocation = 1U;
+    CHECK(tree_request(&t, 1, 10, 0, 0, root, MSCPD_LOCK_NL, &state, &parent));
+    CHECK(state == 0xfcU && !t.master.copies && !t.master.index);
+    CHECK(tree_request(&t, 1, 10, 0, 0, root, MSCPD_LOCK_NL, &state, &parent));
+    CHECK(state == MSCPD_DLM_REPLY_GRANTED);
+    for (size_t fail = 1U; fail <= 2U; ++fail) {
+        fail_allocation = fail;
+        CHECK(tree_request(&t, 1, 20, 10, parent, names[0], MSCPD_LOCK_EX, &state, &id));
+        CHECK(state == 0xfcU && tree_counts(&t, 1, 10, parent, 0, 0));
+    }
+    for (uint32_t i = 0U; i < 15U; ++i) {
+        uint8_t byte = (uint8_t)i;
+        struct mscpd_span name = i < 3U ? names[i] : (struct mscpd_span){&byte, 1U};
+        CHECK(tree_request(&t, 1, 20U + i, 10, parent, name, MSCPD_LOCK_EX, &state, &ids[i]));
+        CHECK(state == MSCPD_DLM_REPLY_GRANTED);
+    }
+    CHECK(t.master.buckets == 8U && tree_counts(&t, 1, 10, parent, 15, 15));
+    /* The FIFO and the hash index both grow before the seventeenth copy.
+     * Fail each allocation in turn. A retry must get the same fresh ID. */
+    for (unsigned attempt = 0U; attempt < 2U; ++attempt) {
+        fail_allocation = 1U;
+        CHECK(tree_request(&t, 1, 35, 10, parent, root, MSCPD_LOCK_NL, &state, &id));
+        CHECK(state == 0xfcU && t.master.buckets == 8U && tree_counts(&t, 1, 10, parent, 15, 15));
+        CHECK(t.master.next_id == 17U && t.master.free_count == 0U);
+    }
+    CHECK(tree_request(&t, 1, 35, 10, parent, root, MSCPD_LOCK_NL, &state, &ids[15]));
+    CHECK(state == MSCPD_DLM_REPLY_GRANTED && t.master.buckets > 8U);
+    for (uint32_t i = 0U; i < 16U; ++i)
+        CHECK(tree_release(&t, 1, 20U + i, ids[i]));
+    CHECK(tree_release(&t, 1, 10, parent));
+    CHECK(!t.master.copies && !t.master.last_copy && !t.master.index && !t.master.buckets);
+    mscpd_master_destroy(&t.master);
+    return 0;
+}
+
+static int test_master_id_churn(void)
+{
+    struct tree_test t = {0};
+    const struct mscpd_span name = {(const uint8_t *)"root", 4};
+    const struct mscpd_span child = {(const uint8_t *)"record", 6};
+    uint32_t parent, id, first = 0;
+    unsigned state;
+    CHECK(mscpd_master_start(&t.master, 1, 2));
+    CHECK(tree_request(&t, 1, 10, 0, 0, name, MSCPD_LOCK_NL, &state, &parent));
+    for (unsigned i = 0; i < 100000U; ++i) {
+        CHECK(tree_request(&t, 1, 11, 10, parent, child, MSCPD_LOCK_NL, &state, &id));
+        CHECK(state == MSCPD_DLM_REPLY_GRANTED && id != 0U && id != parent && id != first);
+        if (i == 0U) first = id;
+        CHECK((id & UINT32_C(0x00ffffff)) == 2U + i / 255U);
+        CHECK((id >> 24) == 1U + i % 255U);
+        if (i == 1U || i == 254U || i == 255U || i == 65535U || i == 99999U) {
+            /* Same member and process ID, but an old master ID. */
+            struct mscpd_mut_span request = {t.rx, sizeof(t.rx)};
+            bool reply;
+            t.rx[9] = MSCPD_DLM_CONVERT_REQUEST;
+            t.rx[30] = MSCPD_LOCK_EX;
+            CHECK(mscpd_wire_write_le32(request, 20, first) == MSCPD_WIRE_OK);
+            CHECK(mscpd_wire_write_le16(request, 28, 2U) == MSCPD_WIRE_OK);
+            CHECK(!mscpd_master_receive(&t.master, 1, (struct mscpd_span){t.rx, sizeof(t.rx)}, 2, 2,
+                (struct mscpd_mut_span){t.tx, sizeof(t.tx)}, &reply));
+            CHECK(t.master.root.first_child != NULL);
+            CHECK(t.master.root.first_child->locks.held_count[MSCPD_LOCK_NL] == 1U);
+            /* With only the master ID corrected, this same request succeeds. */
+            CHECK(mscpd_wire_write_le32(request, 20, id) == MSCPD_WIRE_OK);
+            CHECK(mscpd_master_receive(&t.master, 1, (struct mscpd_span){t.rx, sizeof(t.rx)}, 2, 2,
+                (struct mscpd_mut_span){t.tx, sizeof(t.tx)}, &reply) && reply);
+            CHECK(t.master.root.first_child->locks.held_count[MSCPD_LOCK_EX] == 1U);
+            CHECK(!tree_release(&t, 1, 11, first));
+            CHECK(t.master.root.first_child->locks.held_count[MSCPD_LOCK_EX] == 1U);
+        }
+        CHECK(tree_release(&t, 1, 11, id));
+        CHECK(t.master.root.children == 0U);
+    }
+    CHECK(tree_release(&t, 1, 10, parent));
+    mscpd_master_destroy(&t.master);
+    return 0;
+}
+
+static int test_master_id_capacity(void)
+{
+    const struct mscpd_span name = {(const uint8_t *)"root", 4U};
+    struct tree_test t = {0};
+    uint32_t id, ignored;
+    unsigned state;
+
+    CHECK(mscpd_master_start(&t.master, 1, 2));
+    /* Exercise the last usable index without allocating a 16M-entry table. */
+    t.master.next_id = UINT32_C(0x00ffffff);
+    for (uint32_t generation = 1U; generation <= 255U; ++generation) {
+        CHECK(tree_request(&t, 1, 10, 0, 0, name, MSCPD_LOCK_NL, &state, &id));
+        CHECK(state == MSCPD_DLM_REPLY_GRANTED);
+        CHECK(id == ((generation << 24) | UINT32_C(0x00ffffff)));
+        CHECK(tree_request(&t, 2, 10, 0, 0, name, MSCPD_LOCK_NL, &state, &ignored));
+        CHECK(state == 0xfcU && t.tx[32] == 0x12U && t.tx[33] == 0x0eU);
+        CHECK(tree_release(&t, 1, 10, id));
+    }
+    CHECK(tree_request(&t, 1, 10, 0, 0, name, MSCPD_LOCK_NL, &state, &id));
+    CHECK(state == 0xfcU && !t.master.copies && t.master.next_id == UINT32_C(0x01000000));
+    mscpd_master_destroy(&t.master);
+    return 0;
+}
+
+static int test_master_id_rebuild(void)
+{
+    const struct mscpd_span name = {(const uint8_t *)"root", 4U};
+    struct tree_test t = {0};
+    uint32_t first, second, other, id;
+    unsigned state;
+    struct mscpd_dlm_rebuild_lock restored = {
+        .request = {.name = name, .process_lock = 10U, .access_mode = 3U,
+            .requested_mode = MSCPD_LOCK_NL, .requested_end = UINT32_MAX},
+        .state = MSCPD_REBUILT_GRANTED, .granted_mode = MSCPD_LOCK_NL,
+        .granted_end = UINT32_MAX
+    };
+    struct mscpd_dlm_rebuild_reply grant;
+    struct mscpd_mut_span out = {t.tx, sizeof(t.tx)};
+    struct mscpd_span in = {t.tx, sizeof(t.tx)};
+
+    CHECK(mscpd_master_start(&t.master, 1, 2));
+    CHECK(tree_request(&t, 1, 10, 0, 0, name, MSCPD_LOCK_NL, &state, &first));
+    CHECK(tree_request(&t, 1, 11, 0, 0, name, MSCPD_LOCK_NL, &state, &second));
+    CHECK(tree_request(&t, 2, 10, 0, 0, name, MSCPD_LOCK_NL, &state, &other));
+    CHECK(mscpd_master_rundown_member(&t.master, 1U));
+    /* Rundown frees in reverse creation order. Both admission paths use
+     * the same FIFO, while the other member retains its original LKID. */
+    CHECK(mscpd_master_restore_remote(&t.master, 1, &restored, 1, 0, 5, 3, out));
+    CHECK(mscpd_dlm_decode_rebuilt_grant(in, 5, 10, &grant) == MSCPD_WIRE_OK);
+    CHECK(grant.master_lock == second + UINT32_C(0x01000000));
+    CHECK(!tree_release(&t, 1, 10, first));
+    CHECK(tree_request(&t, 1, 11, 0, 0, name, MSCPD_LOCK_NL, &state, &id));
+    CHECK(id == first + UINT32_C(0x01000000));
+    CHECK(!tree_release(&t, 1, 11, second));
+    CHECK(tree_release(&t, 2, 10, other));
+    CHECK(tree_release(&t, 1, 10, grant.master_lock));
+    CHECK(tree_release(&t, 1, 11, id));
+    mscpd_master_destroy(&t.master);
+
+    /* A new master may reuse a number. A prior view's messages still
+     * fail the rebuild/directory sequence checks. */
+    CHECK(mscpd_master_start(&t.master, 2, 3));
+    CHECK(mscpd_master_restore_remote(&t.master, 1, &restored, 1, 0, 5, 3, out));
+    CHECK(mscpd_dlm_decode_rebuilt_grant(in, 5, 10, &grant) == MSCPD_WIRE_OK);
+    CHECK(grant.master_lock == first && !tree_release(&t, 1, 10, first));
+    CHECK(mscpd_master_has_member(&t.master, 1U));
+    mscpd_master_destroy(&t.master);
+    return 0;
+}
+
+static int test_many_children(void)
+{
+    enum { COUNT = 4096 };
+    const struct mscpd_span root = {(const uint8_t *)"root", 4};
+    struct tree_test t = {0};
+    uint32_t ids[COUNT], parent, other, id;
+    unsigned state;
+
+    CHECK(mscpd_master_start(&t.master, 1, 2));
+    CHECK(tree_request(&t, 1, 10, 0, 0, root, MSCPD_LOCK_NL, &state, &parent));
+    CHECK(tree_request(&t, 2, 10, 0, 0, root, MSCPD_LOCK_NL, &state, &other));
+    comparisons = 0U;
+    for (uint32_t i = 0U; i < COUNT; ++i) {
+        const uint8_t bytes[] = {(uint8_t)i, 0U, (uint8_t)(i >> 8), 0U};
+        struct mscpd_span name = {bytes, sizeof(bytes)};
+        CHECK(tree_request(&t, 1, 100U + i, 10, parent, name, MSCPD_LOCK_EX, &state, &ids[i]));
+        CHECK(state == MSCPD_DLM_REPLY_GRANTED);
+        CHECK(tree_request(&t, 2, 100U + i, 10, other, name, MSCPD_LOCK_CR, &state, &id));
+        CHECK(state == MSCPD_DLM_REPLY_QUEUED);
+        CHECK(tree_release(&t, 2, 100U + i, id));
+    }
+    CHECK(comparisons >= COUNT && comparisons < 16U * COUNT);
+    CHECK(tree_counts(&t, 1, 10, parent, COUNT, COUNT));
+    /* Delete out of creation order, crossing bucket chains and siblings. */
+    for (uint32_t i = 0U; i < COUNT; ++i) {
+        uint32_t index = (i * 997U) % COUNT;
+        CHECK(tree_release(&t, 1, 100U + index, ids[index]));
+    }
+    struct mscpd_dlm_grant grant;
+    uint32_t recipient;
+    CHECK(!mscpd_master_next(&t.master, &recipient, &grant));
+    CHECK(tree_counts(&t, 1, 10, parent, 0, 0) && !t.master.root.first_child);
+    CHECK(tree_release(&t, 1, 10, parent) && tree_release(&t, 2, 10, other));
     mscpd_master_destroy(&t.master);
     return 0;
 }
@@ -354,7 +574,7 @@ int main(void)
     CHECK(mscpd_master_receive(&master, a, input, 1, 1, output, &reply) && reply && output.data[34] == 0xfc);
     uint16_t condition;
     CHECK(mscpd_wire_read_le16(result, 32, &condition) == MSCPD_WIRE_OK && condition == 0x09b8);
-    CHECK(!master.copies);
+    CHECK(!master.copies && master.next_id == 1U && !master.free_count);
     message.data[28] = 16;
     message.data[30] = MSCPD_LOCK_NL;
     message.data[111] = 2;
@@ -465,6 +685,12 @@ int main(void)
     (void)mscpd_wire_write_le32(message, 20, bid);
     CHECK(mscpd_master_receive(&master, b, input, 5, 5, output, &reply) && !reply && !master.copies);
     mscpd_master_destroy(&master);
-    puts("Root master arbitration and distributed lock information passed");
-    return tree_test();
+    CHECK(test_index_failure_and_collisions() == 0);
+    CHECK(test_many_children() == 0);
+    CHECK(test_master_id_churn() == 0);
+    CHECK(test_master_id_capacity() == 0);
+    CHECK(test_master_id_rebuild() == 0);
+    CHECK(tree_test() == 0);
+    puts("Root master arbitration, LKID reuse and distributed lock information passed");
+    return 0;
 }

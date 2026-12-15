@@ -442,6 +442,43 @@ static void test_unsequenced_ppd_delivery(void)
     mscpd_nisca_peer_destroy(peer);
 }
 
+static size_t build_test_frame(void *context, uint32_t sequence, struct mscpd_mut_span output)
+{
+    size_t *length = context;
+    output.data[0] = (uint8_t)sequence;
+    return *length;
+}
+
+static void test_transmit_builder(void)
+{
+    struct mscpd_nisca_config config = test_config();
+    struct action_log log = {0};
+    struct mscpd_nisca_peer *peer = open_initiator(&config, 5000U, &log);
+    struct mscpd_span frame;
+    uint32_t sequence;
+    size_t length = 0U;
+
+    CHECK(mscpd_nisca_peer_build_transmit(peer, 5020U, build_test_frame, &length,
+        &frame, &sequence) == MSCPD_NISCA_INVALID);
+    length = config.maximum_frame_bytes + 1U;
+    CHECK(mscpd_nisca_peer_build_transmit(peer, 5020U, build_test_frame, &length,
+        &frame, &sequence) == MSCPD_NISCA_INVALID);
+    CHECK(mscpd_nisca_peer_tx_cached(peer) == 0U);
+    length = 1U;
+    for (size_t i = 0U; i < config.transmit_cache; ++i) {
+        CHECK(mscpd_nisca_peer_build_transmit(peer, 5020U, build_test_frame, &length,
+            &frame, &sequence) == MSCPD_NISCA_OK);
+        CHECK(sequence == config.initial_transmit_sequence + i);
+        CHECK(frame.size == 1U && frame.data[0] == (uint8_t)sequence);
+    }
+    CHECK(mscpd_nisca_peer_build_transmit(peer, 5020U, build_test_frame, &length,
+        &frame, &sequence) == MSCPD_NISCA_CAPACITY);
+    CHECK(mscpd_nisca_peer_tx_cached(peer) == config.transmit_cache);
+    CHECK(mscpd_nisca_peer_close(peer, record_action, &log) == MSCPD_NISCA_OK);
+    CHECK(mscpd_nisca_peer_tx_cached(peer) == 0U);
+    mscpd_nisca_peer_destroy(peer);
+}
+
 static void test_transmit_cache_retransmit_and_ack_wrap(void)
 {
     struct mscpd_nisca_config config = test_config();
@@ -676,6 +713,7 @@ int main(void)
     test_reorder_duplicate_wrap_and_ack();
     test_delayed_ack_epoch_window_and_bye();
     test_unsequenced_ppd_delivery();
+    test_transmit_builder();
     test_transmit_cache_retransmit_and_ack_wrap();
     test_retry_limit_closes_channel();
     test_synthetic_hello_admission();

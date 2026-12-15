@@ -43,6 +43,7 @@ struct mscpd_nisca_peer {
     uint64_t state_deadline_ms;
     uint64_t listen_deadline_ms;
     bool ack_pending;
+    uint8_t ack_retries;
     uint64_t ack_deadline_ms;
     uint32_t next_transmit_sequence;
     uint32_t expected_receive_sequence;
@@ -189,6 +190,7 @@ static void clear_transport(struct mscpd_nisca_peer *peer)
     peer->remote_last_accepted = 0U;
     peer->ack_pending = false;
     peer->ack_deadline_ms = 0U;
+    peer->ack_retries = 0U;
     peer->transmit_window = 1U;
     if (peer->maximum_transmit_window == 0U) {
         peer->maximum_transmit_window = 1U;
@@ -647,6 +649,23 @@ static bool store_reorder(
     return false;
 }
 
+bool mscpd_nisca_peer_ack_pending(const struct mscpd_nisca_peer *peer)
+{
+    return peer != NULL && peer->ack_pending;
+}
+
+bool mscpd_nisca_peer_defer_ack(struct mscpd_nisca_peer *peer)
+{
+    if (peer == NULL || peer->channel_state != MSCPD_NISCA_CHANNEL_OPEN
+        || peer->ack_retries >= peer->config.maximum_retransmits) {
+        return false;
+    }
+    ++peer->ack_retries;
+    peer->ack_pending = true;
+    peer->ack_deadline_ms = deadline_after(peer->last_now_ms, peer->config.delayed_ack_ms);
+    return true;
+}
+
 static void request_ack(
     struct mscpd_nisca_peer *peer,
     bool immediate,
@@ -657,12 +676,20 @@ static void request_ack(
 {
     uint32_t acknowledgement = peer->expected_receive_sequence - 1U;
 
+    /* A blocked ACK already covers subsequent packets. Even RSVP must
+     * leave its retry deadline intact until the timer fires. */
+    if (peer->ack_pending && peer->ack_retries != 0U) {
+        return;
+    }
     if (immediate) {
         peer->ack_pending = false;
         ++peer->counters.acknowledgements;
         emit(peer, action, context, MSCPD_NISCA_ACTION_SEND_ACK,
             MSCPD_NISCA_DROP_NONE, 0U, acknowledgement,
             (struct mscpd_span){NULL, 0U});
+        if (!peer->ack_pending) {
+            peer->ack_retries = 0U;
+        }
     } else if (!peer->ack_pending) {
         peer->ack_pending = true;
         peer->ack_deadline_ms = deadline_after(now_ms, peer->config.delayed_ack_ms);
@@ -747,6 +774,18 @@ enum mscpd_nisca_status mscpd_nisca_peer_on_tr(
     return MSCPD_NISCA_OK;
 }
 
+static size_t copy_frame(void *context, uint32_t sequence, struct mscpd_mut_span output)
+{
+    const struct mscpd_span *source = context;
+    (void)sequence;
+
+    if (source->size > output.size) {
+        return 0U;
+    }
+    memcpy(output.data, source->data, source->size);
+    return source->size;
+}
+
 enum mscpd_nisca_status mscpd_nisca_peer_cache_transmit(
     struct mscpd_nisca_peer *peer,
     struct mscpd_span encoded_frame,
@@ -754,11 +793,28 @@ enum mscpd_nisca_status mscpd_nisca_peer_cache_transmit(
     uint32_t *sequence
 )
 {
+    struct mscpd_span frame;
+
+    if (peer == NULL || encoded_frame.data == NULL || encoded_frame.size == 0U
+        || encoded_frame.size > peer->config.maximum_frame_bytes) {
+        return MSCPD_NISCA_INVALID;
+    }
+    return mscpd_nisca_peer_build_transmit(peer, now_ms, copy_frame,
+        &encoded_frame, &frame, sequence);
+}
+
+enum mscpd_nisca_status mscpd_nisca_peer_build_transmit(
+    struct mscpd_nisca_peer *peer,
+    uint64_t now_ms,
+    mscpd_nisca_frame_builder build,
+    void *context,
+    struct mscpd_span *frame,
+    uint32_t *sequence
+)
+{
     size_t index;
 
-    if (peer == NULL || sequence == NULL
-        || encoded_frame.data == NULL || encoded_frame.size == 0U
-        || encoded_frame.size > peer->config.maximum_frame_bytes
+    if (peer == NULL || sequence == NULL || build == NULL || frame == NULL
         || !advance_time(peer, now_ms)) {
         return MSCPD_NISCA_INVALID;
     }
@@ -770,14 +826,22 @@ enum mscpd_nisca_status mscpd_nisca_peer_cache_transmit(
     }
     for (index = 0U; index < peer->config.transmit_cache; ++index) {
         if (!peer->tx[index].used) {
+            struct mscpd_mut_span slot = {
+                peer->tx[index].bytes, peer->config.maximum_frame_bytes
+            };
+            size_t length = build(context, peer->next_transmit_sequence, slot);
+
+            if (length == 0U || length > slot.size) {
+                return MSCPD_NISCA_INVALID;
+            }
             peer->tx[index].used = true;
             peer->tx[index].sequence = peer->next_transmit_sequence;
             peer->tx[index].deadline_ms = deadline_after(now_ms,
                 peer->config.retransmit_initial_ms);
             peer->tx[index].interval_ms = peer->config.retransmit_initial_ms;
             peer->tx[index].retransmits = 0U;
-            peer->tx[index].length = encoded_frame.size;
-            memcpy(peer->tx[index].bytes, encoded_frame.data, encoded_frame.size);
+            peer->tx[index].length = length;
+            *frame = (struct mscpd_span){slot.data, length};
             *sequence = peer->next_transmit_sequence;
             ++peer->next_transmit_sequence;
             ++peer->tx_count;
@@ -875,10 +939,7 @@ enum mscpd_nisca_status mscpd_nisca_peer_tick(
         }
         if (peer->ack_pending && now_ms >= peer->ack_deadline_ms) {
             peer->ack_pending = false;
-            ++peer->counters.acknowledgements;
-            emit(peer, action, action_context, MSCPD_NISCA_ACTION_SEND_ACK,
-                MSCPD_NISCA_DROP_NONE, 0U, peer->expected_receive_sequence - 1U,
-                (struct mscpd_span){NULL, 0U});
+            request_ack(peer, true, now_ms, action, action_context);
         }
         (void)retransmit_due(peer, now_ms, action, action_context);
     }

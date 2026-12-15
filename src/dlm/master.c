@@ -25,7 +25,8 @@ enum ast_state { AST_DISABLED, AST_ARMED, AST_PENDING, AST_DELIVERED };
 
 struct mscpd_master_copy {
     struct mscpd_dlm_lock lock; /* First member, also returned by the resource grant queue. */
-    struct mscpd_master_copy *next, *resource_next, **resource_link, *parent;
+    struct mscpd_master_copy *next, *previous, *indexed_next;
+    struct mscpd_master_copy *resource_next, **resource_link, *parent;
     struct mscpd_master_resource *node;
     uint32_t children;
     uint32_t member, process_lock, epid, id;
@@ -33,6 +34,118 @@ struct mscpd_master_copy {
     enum mscpd_lock_mode prior_mode;
     bool has_prior_grant;
 };
+
+/* Lookup chains are independent of creation, grant and conversion order.
+ * Grow both tables in one allocation before changing the lock queues. */
+struct mscpd_master_bucket {
+    struct mscpd_master_copy *copies;
+    struct mscpd_master_resource *children;
+};
+
+static size_t copy_bucket(uint32_t member, uint32_t process, size_t buckets)
+{
+    uint32_t h = member * UINT32_C(0x9e3779b1) ^ process;
+    h ^= h >> 16;
+    h *= UINT32_C(0x85ebca6b);
+    h ^= h >> 13;
+    return h & (buckets - 1U);
+}
+
+static void index_copy(struct mscpd_dlm_master *master, struct mscpd_master_copy *copy)
+{
+    size_t slot = copy_bucket(copy->member, copy->process_lock, master->buckets);
+    copy->indexed_next = master->index[slot].copies;
+    master->index[slot].copies = copy;
+}
+
+static void index_child(struct mscpd_dlm_master *master, struct mscpd_master_resource *node)
+{
+    size_t slot = node->name_hash & (master->buckets - 1U);
+    node->indexed_next = master->index[slot].children;
+    master->index[slot].children = node;
+}
+
+#define LKID_INDEX_MAX UINT32_C(0x00ffffff)
+#define LKID_GENERATION_STEP UINT32_C(0x01000000)
+
+/* Reserve room for every live copy to return its next LKID without
+ * allocation. Growth only happens with an empty FIFO. */
+static bool reserve_id(struct mscpd_dlm_master *master)
+{
+    if (master->free_count)
+        return true;
+    if (master->next_id > LKID_INDEX_MAX)
+        return false;
+    if (master->copy_count < master->free_capacity)
+        return true;
+
+    size_t capacity = master->free_capacity ? master->free_capacity * 2U : 16U;
+    if (capacity > LKID_INDEX_MAX)
+        capacity = LKID_INDEX_MAX;
+    uint32_t *ids = calloc(capacity, sizeof(*ids));
+    if (!ids)
+        return false;
+    free(master->free_ids);
+    master->free_ids = ids;
+    master->free_capacity = capacity;
+    master->free_head = 0U;
+    return true;
+}
+
+/* Commit only once the lock has entered a queue. Failed requests and
+ * NOQUEUE conflicts do not consume a generation. */
+static uint32_t take_id(struct mscpd_dlm_master *master)
+{
+    if (!master->free_count)
+        return LKID_GENERATION_STEP | master->next_id++;
+
+    uint32_t id = master->free_ids[master->free_head];
+    if (++master->free_head == master->free_capacity)
+        master->free_head = 0U;
+    --master->free_count;
+    return id;
+}
+
+static void return_id(struct mscpd_dlm_master *master, uint32_t id)
+{
+    /* Never wrap a generation within this master, even when the requesting
+     * member reuses exactly the same process lock ID. */
+    if (id > UINT32_MAX - LKID_GENERATION_STEP)
+        return;
+    size_t tail = master->free_head + master->free_count;
+    if (tail >= master->free_capacity)
+        tail -= master->free_capacity;
+    master->free_ids[tail] = id + LKID_GENERATION_STEP;
+    ++master->free_count;
+}
+
+static bool reserve_index(struct mscpd_dlm_master *master)
+{
+    size_t previous = master->buckets;
+    if (master->copy_count / 2U < previous && master->child_count / 2U < previous)
+        return true;
+    if (previous > SIZE_MAX / 2U / sizeof(*master->index))
+        return false;
+    size_t count = previous ? previous * 2U : 8U;
+    struct mscpd_master_bucket *old = master->index;
+    struct mscpd_master_bucket *buckets = calloc(count, sizeof(*buckets));
+    if (!buckets)
+        return false;
+    master->index = buckets;
+    master->buckets = count;
+    for (struct mscpd_master_copy *copy = master->copies; copy; copy = copy->next)
+        index_copy(master, copy);
+    for (size_t i = 0U; i < previous; ++i) {
+        struct mscpd_master_resource *node = old[i].children;
+        while (node) {
+            struct mscpd_master_resource *next = node->indexed_next;
+            index_child(master, node);
+            node = next;
+        }
+    }
+    free(old);
+    return true;
+}
 
 bool mscpd_master_has_member(const struct mscpd_dlm_master *master, uint32_t csid)
 {
@@ -53,34 +166,57 @@ static void schedule_grants(struct mscpd_dlm_master *master, struct mscpd_master
 /* Every child lock holds its specific parent lock, so a resource with no
  * remaining copies cannot have descendants. An undrained ready entry keeps
  * the node allocated until the caller drains the grant queue. */
-static void discard_empty_resource(struct mscpd_master_resource *node)
+static void discard_empty_resource(struct mscpd_dlm_master *master, struct mscpd_master_resource *node)
 {
     while (node->parent && !node->copies && !node->scheduled && !node->first_child) {
         struct mscpd_master_resource *parent = node->parent;
-        struct mscpd_master_resource **link = &parent->first_child;
+        size_t slot = node->name_hash & (master->buckets - 1U);
+        struct mscpd_master_resource **link = &master->index[slot].children;
         while (*link != node)
-            link = &(*link)->sibling;
-        *link = node->sibling;
+            link = &(*link)->indexed_next;
+        *link = node->indexed_next;
+        *node->sibling_link = node->sibling;
+        if (node->sibling)
+            node->sibling->sibling_link = node->sibling_link;
+        --master->child_count;
         --parent->children;
         free(node);
         node = parent;
     }
+    if (!master->child_count && !master->copy_count) {
+        free(master->index);
+        master->index = NULL;
+        master->buckets = 0U;
+    }
 }
 
-static struct mscpd_master_resource *child_resource(struct mscpd_master_resource *parent, struct mscpd_span name)
+static struct mscpd_master_resource *child_resource(struct mscpd_dlm_master *master,
+    struct mscpd_master_resource *parent, struct mscpd_span name)
 {
-    for (struct mscpd_master_resource *n = parent->first_child; n; n = n->sibling) {
-        if (n->length == name.size && !memcmp(n->name, name.data, name.size))
+    /* FNV-1a over binary names. A hash match never establishes identity. */
+    uint32_t hash = UINT32_C(2166136261) ^ parent->name_hash;
+    for (size_t i = 0U; i < name.size; ++i)
+        hash = (hash ^ name.data[i]) * UINT32_C(16777619);
+    size_t slot = hash & (master->buckets - 1U);
+    for (struct mscpd_master_resource *n = master->index[slot].children; n; n = n->indexed_next) {
+        if (n->name_hash == hash && n->parent == parent && n->length == name.size
+            && !memcmp(n->name, name.data, name.size))
             return n;
     }
     struct mscpd_master_resource *n = calloc(1, sizeof(*n));
     if (n) {
         n->parent = parent;
         n->sibling = parent->first_child;
+        n->sibling_link = &parent->first_child;
+        if (n->sibling)
+            n->sibling->sibling_link = &n->sibling;
         parent->first_child = n;
         ++parent->children;
         n->length = (uint8_t)name.size;
         memcpy(n->name, name.data, name.size);
+        n->name_hash = hash;
+        index_child(master, n);
+        ++master->child_count;
     }
     return n;
 }
@@ -180,18 +316,32 @@ void mscpd_master_destroy(struct mscpd_dlm_master *master)
             node = parent;
         }
     }
+    free(master->index);
+    free(master->free_ids);
     *master = (struct mscpd_dlm_master){0};
 }
 
-static struct mscpd_master_copy **find_copy(struct mscpd_dlm_master *master, uint32_t member, uint32_t process)
+static struct mscpd_master_copy *find_copy(const struct mscpd_dlm_master *master,
+    uint32_t member, uint32_t process)
 {
-    struct mscpd_master_copy **link = &master->copies;
-    while (*link && ((*link)->member != member || (*link)->process_lock != process))
-        link = &(*link)->next;
-    return link;
+    if (!master->buckets)
+        return NULL;
+    size_t slot = copy_bucket(member, process, master->buckets);
+    for (struct mscpd_master_copy *c = master->index[slot].copies; c; c = c->indexed_next) {
+        if (c->member == member && c->process_lock == process)
+            return c;
+    }
+    return NULL;
 }
 
-static void register_copy(struct mscpd_dlm_master *master, struct mscpd_master_copy **link,
+static struct mscpd_master_copy *allocate_copy(struct mscpd_dlm_master *master)
+{
+    if (!reserve_id(master) || !reserve_index(master))
+        return NULL;
+    return calloc(1, sizeof(struct mscpd_master_copy));
+}
+
+static void register_copy(struct mscpd_dlm_master *master,
     struct mscpd_master_copy *copy, struct mscpd_master_copy *parent, struct mscpd_master_resource *node,
     uint32_t sender, uint32_t process, uint32_t epid)
 {
@@ -207,8 +357,15 @@ static void register_copy(struct mscpd_dlm_master *master, struct mscpd_master_c
     copy->member = sender;
     copy->process_lock = process;
     copy->epid = epid;
-    copy->id = UINT32_C(0x10000) | master->next_id++;
-    *link = copy;
+    copy->id = take_id(master);
+    copy->previous = master->last_copy;
+    if (master->last_copy)
+        master->last_copy->next = copy;
+    else
+        master->copies = copy;
+    master->last_copy = copy;
+    index_copy(master, copy);
+    ++master->copy_count;
 }
 
 bool mscpd_master_restore_remote(struct mscpd_dlm_master *master, uint32_t sender,
@@ -218,7 +375,7 @@ bool mscpd_master_restore_remote(struct mscpd_dlm_master *master, uint32_t sende
     const unsigned int supported_flags = REBUILD_BLOCKING_AST | REBUILD_OLD_BLOCKING_AST | REBUILD_VALUE_CURRENT;
     const unsigned int unsupported_status = HIGH_BYTE_RANGE | HIGH_NEW_RANGE | HIGH_CONVERT_RANGE
         | HIGH_GRANTED_RANGE | HIGH_TWO_PHASE_ACTIVE | HIGH_TWO_PHASE_PENDING;
-    if (!master || !master->next_id || master->next_id > UINT16_MAX || !r || !sender || !response_id
+    if (!master || !master->next_id || !r || !sender || !response_id
         || !sequence || !output.data || output.size < MSCPD_DLM_P27_SIZE || !r->request.process_lock
         || !r->request.name.data || !r->request.name.size || r->request.name.size > 31U
         || r->request.group || r->request.access_mode != 3U || r->request.requested_start
@@ -234,25 +391,24 @@ bool mscpd_master_restore_remote(struct mscpd_dlm_master *master, uint32_t sende
     }
     if (state != MSCPD_LOCK_WAITING && (r->granted_start || r->granted_end != UINT32_MAX))
         return false;
-    struct mscpd_master_copy **link = find_copy(master, sender, r->request.process_lock);
-    if (*link) return false;
+    if (find_copy(master, sender, r->request.process_lock)) return false;
     struct mscpd_master_copy *parent = NULL;
     if (r->parent_process_lock || r->parent_master_lock) {
-        parent = *find_copy(master, sender, r->parent_process_lock);
+        parent = find_copy(master, sender, r->parent_process_lock);
         if (!parent || parent->id != r->parent_master_lock || parent->lock.state == MSCPD_LOCK_WAITING)
             return false;
     }
-    struct mscpd_master_copy *copy = calloc(1, sizeof(*copy));
+    struct mscpd_master_copy *copy = allocate_copy(master);
     if (!copy) return false;
-    struct mscpd_master_resource *node = parent ? child_resource(parent->node, r->request.name) : &master->root;
+    struct mscpd_master_resource *node = parent ? child_resource(master, parent->node, r->request.name) : &master->root;
     if (!node || !mscpd_dlm_restore(&node->locks, &copy->lock, state,
             (enum mscpd_lock_mode)r->granted_mode, (enum mscpd_lock_mode)r->request.requested_mode,
             r->request.priority, r->request_sequence, (r->request.flags & REQUEST_BYPASS) != 0U, false)) {
         free(copy);
-        if (node) discard_empty_resource(node);
+        if (node) discard_empty_resource(master, node);
         return false;
     }
-    register_copy(master, link, copy, parent, node, sender, r->request.process_lock, r->request.process_id);
+    register_copy(master, copy, parent, node, sender, r->request.process_lock, r->request.process_id);
     copy->lock.protected_request = (r->request.flags & FLAG_PROTECT) != 0U;
     if (r->request.blocking_ast)
         copy->ast = (r->lock_status & COPY_BLKAST_QUEUED) ? AST_DELIVERED : AST_ARMED;
@@ -384,7 +540,7 @@ static bool next_grant(struct mscpd_dlm_master *master, uint32_t *recipient,
             break;
         *link = node->next_ready;
         node->scheduled = false;
-        discard_empty_resource(node);
+        discard_empty_resource(master, node);
     }
     if (!copy)
         return false;
@@ -436,44 +592,49 @@ static bool cancel_conversion(struct mscpd_dlm_master *master, struct mscpd_mast
     return true;
 }
 
-static void unlink_copy(struct mscpd_dlm_master *master, struct mscpd_master_copy **link)
+static void unlink_copy(struct mscpd_dlm_master *master, struct mscpd_master_copy *copy)
 {
-    struct mscpd_master_copy *copy = *link;
     struct mscpd_master_resource *node = copy->node;
+    size_t slot = copy_bucket(copy->member, copy->process_lock, master->buckets);
+    struct mscpd_master_copy **link = &master->index[slot].copies;
+    while (*link != copy)
+        link = &(*link)->indexed_next;
+    *link = copy->indexed_next;
+    --master->copy_count;
+    return_id(master, copy->id);
     if (copy->parent)
         --copy->parent->children;
     *copy->resource_link = copy->resource_next;
     if (copy->resource_next)
         copy->resource_next->resource_link = copy->resource_link;
-    *link = copy->next;
+    if (copy->previous)
+        copy->previous->next = copy->next;
+    else
+        master->copies = copy->next;
+    if (copy->next)
+        copy->next->previous = copy->previous;
+    else
+        master->last_copy = copy->previous;
     free(copy);
     schedule_grants(master, node);
-    discard_empty_resource(node);
+    discard_empty_resource(master, node);
 }
 
-/* A child is registered only after its parent, and both belong to the
- * same member. Move this member's copies to the front in reverse creation
- * order. This visits children first without recursion or scratch storage. */
+/* Reverse creation order visits children before parents without changing
+ * the relative order of surviving copies or allocating scratch storage. */
 bool mscpd_master_rundown_member(struct mscpd_dlm_master *master, uint32_t csid)
 {
     if (!master || !csid) return false;
-    struct mscpd_master_copy **link = &master->copies;
-    while (*link) {
-        struct mscpd_master_copy *copy = *link;
-        if (copy->member != csid || link == &master->copies) {
-            link = &copy->next;
-            continue;
+    struct mscpd_master_copy *copy = master->last_copy;
+    while (copy) {
+        struct mscpd_master_copy *previous = copy->previous;
+        if (copy->member == csid) {
+            bool writer = copy->lock.state != MSCPD_LOCK_WAITING && copy->lock.held >= MSCPD_LOCK_PW;
+            if (copy->children || !mscpd_dlm_rundown(&copy->lock)) return false;
+            if (writer) ++copy->node->value_sequence;
+            unlink_copy(master, copy);
         }
-        *link = copy->next;
-        copy->next = master->copies;
-        master->copies = copy;
-    }
-    while (master->copies && master->copies->member == csid) {
-        struct mscpd_master_copy *copy = master->copies;
-        bool writer = copy->lock.state != MSCPD_LOCK_WAITING && copy->lock.held >= MSCPD_LOCK_PW;
-        if (copy->children || !mscpd_dlm_rundown(&copy->lock)) return false;
-        if (writer) ++copy->node->value_sequence;
-        unlink_copy(master, &master->copies);
+        copy = previous;
     }
     return true;
 }
@@ -496,8 +657,7 @@ bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, stru
     (void)mscpd_wire_read_le16(input, 28, &flags);
     if (!process || rebuild != master->rebuild || directory != master->directory)
         return false;
-    struct mscpd_master_copy **link = find_copy(master, sender, process);
-    struct mscpd_master_copy *copy = *link;
+    struct mscpd_master_copy *copy = find_copy(master, sender, process);
     bool fresh = h.function == MSCPD_DLM_NEW_LOCK;
     if (h.function == MSCPD_DLM_DEQUEUE) {
         (void)mscpd_wire_read_le32(input, 32, &value_present);
@@ -523,7 +683,7 @@ bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, stru
         if (!(invalidate ? mscpd_dlm_rundown(&copy->lock)
                          : mscpd_dlm_release(&copy->lock, value_present ? input.data + 36 : NULL)))
             return false;
-        unlink_copy(master, link);
+        unlink_copy(master, copy);
         *reply = false;
         return true;
     }
@@ -544,15 +704,14 @@ bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, stru
             return false;
         struct mscpd_master_copy *parent = NULL;
         if (request.parent_master_lock || request.parent_process_lock) {
-            parent = *find_copy(master, sender, request.parent_process_lock);
+            parent = find_copy(master, sender, request.parent_process_lock);
             if (!parent || parent->id != request.parent_master_lock || parent->lock.state == MSCPD_LOCK_WAITING)
                 return false;
         } else if (!(flags & FLAG_SYSTEM)) {
             return false;
         }
-        /* LKIDs have a 16-bit index. Do not recycle an identifier in this view. */
-        copy = master->next_id <= UINT16_MAX ? calloc(1, sizeof(*copy)) : NULL;
-        struct mscpd_master_resource *node = copy && parent ? child_resource(parent->node, request.name) : &master->root;
+        copy = allocate_copy(master);
+        struct mscpd_master_resource *node = copy && parent ? child_resource(master, parent->node, request.name) : &master->root;
         if (!copy || !node) {
             free(copy);
             copy = NULL;
@@ -563,10 +722,10 @@ bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, stru
             if (result == MSCPD_LOCK_NOT_QUEUED || result == MSCPD_LOCK_BAD_REQUEST) {
                 free(copy);
                 copy = NULL;
-                discard_empty_resource(node);
+                discard_empty_resource(master, node);
             } else {
                 copy->lock.protected_request = (flags & FLAG_PROTECT) != 0U;
-                register_copy(master, link, copy, parent, node, sender, process, id);
+                register_copy(master, copy, parent, node, sender, process, id);
             }
         }
     } else {
@@ -657,7 +816,7 @@ bool mscpd_master_info(struct mscpd_dlm_master *master, uint32_t local, uint32_t
         output.data[32] = 4U; /* RSPRETRY */
         return true;
     }
-    struct mscpd_master_copy *copy = *find_copy(master, sender, process);
+    struct mscpd_master_copy *copy = find_copy(master, sender, process);
     if (!copy || copy->id != id) {
         output.data[32] = 2U; /* RSPIVLKID */
         return true;

@@ -129,6 +129,10 @@ enum mscpd_tmscp_target_status mscpd_tmscp_target_create(
     struct mscpd_tmscp_target **target
 );
 void mscpd_tmscp_target_destroy(struct mscpd_tmscp_target *target);
+bool mscpd_tmscp_target_host_busy(
+    const struct mscpd_tmscp_target *target,
+    uint64_t host_identity
+);
 enum mscpd_tmscp_target_status mscpd_tmscp_target_host_detach(
     struct mscpd_tmscp_target *target,
     uint64_t host_identity

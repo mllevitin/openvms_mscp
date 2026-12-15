@@ -300,6 +300,7 @@ if(BUILD_TESTING)
 
   add_executable(mscpd-dlm-master-tests tests/unit/test_dlm_master.c)
   target_link_libraries(mscpd-dlm-master-tests PRIVATE mscpd_dlm)
+  target_link_options(mscpd-dlm-master-tests PRIVATE "-Wl,--wrap=memcmp" "-Wl,--wrap=calloc")
   mscpd_set_warnings(mscpd-dlm-master-tests)
   mscpd_set_sanitizers(mscpd-dlm-master-tests)
   add_test(NAME dlm-master COMMAND mscpd-dlm-master-tests)
@@ -453,6 +454,17 @@ if(BUILD_TESTING)
     target_link_libraries(mscpd-optical-device-live-test PRIVATE mscpd_storage)
     mscpd_set_warnings(mscpd-optical-device-live-test)
     mscpd_set_sanitizers(mscpd-optical-device-live-test)
+  endif()
+
+  if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|NetBSD)$")
+    add_executable(mscpd-packet-send-tests tests/protocol/test_packet_send.c)
+    target_link_libraries(mscpd-packet-send-tests PRIVATE mscpd_net)
+    target_link_options(mscpd-packet-send-tests PRIVATE
+      "$<$<PLATFORM_ID:Linux>:-Wl,--wrap=sendto>"
+      "$<$<PLATFORM_ID:NetBSD>:-Wl,--wrap=write>")
+    mscpd_set_warnings(mscpd-packet-send-tests)
+    mscpd_set_sanitizers(mscpd-packet-send-tests)
+    add_test(NAME packet-send COMMAND mscpd-packet-send-tests)
   endif()
 
   add_executable(mscpd-nisca-tests tests/protocol/test_nisca_transport.c)

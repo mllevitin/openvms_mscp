@@ -71,6 +71,8 @@ struct mscpd_transfer_config {
     uint32_t initial_buffer_name;
 };
 
+/* With inline storage all metadata and bytes[0..size) are defined. Unused storage
+ * is left untouched. Never send or compare the entire packet structure. */
 struct mscpd_transfer_packet {
     struct mscpd_transfer_handle transfer;
     uint32_t preparation;
@@ -133,6 +135,15 @@ enum mscpd_transfer_status mscpd_transfer_start_send_with_message(
 enum mscpd_transfer_status mscpd_transfer_prepare_send(
     struct mscpd_transfer_engine *engine,
     struct mscpd_transfer_handle handle,
+    struct mscpd_transfer_packet *result
+);
+/* Encode into caller-owned storage instead of result->bytes. Only the
+ * metadata in result is needed by commit_send. Insufficient capacity
+ * leaves the transfer ready to retry and does not modify output. */
+enum mscpd_transfer_status mscpd_transfer_prepare_send_into(
+    struct mscpd_transfer_engine *engine,
+    struct mscpd_transfer_handle handle,
+    struct mscpd_mut_span output,
     struct mscpd_transfer_packet *result
 );
 enum mscpd_transfer_status mscpd_transfer_commit_send(
