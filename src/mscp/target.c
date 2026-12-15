@@ -986,13 +986,17 @@ static struct request *find_command(
     return NULL;
 }
 
-static bool host_has_work(
+bool mscpd_mscp_target_host_busy(
     const struct mscpd_mscp_target *target,
     struct mscpd_mscp_host_handle host
 )
 {
     size_t index;
 
+    if (target == NULL || host.slot >= target->config.maximum_hosts
+        || target->hosts[host.slot].generation != host.generation) {
+        return false;
+    }
     for (index = 0U; index < target->config.maximum_commands; ++index) {
         if (target->requests[index].used
             && host_equal(target->requests[index].host, host)) {
@@ -1595,7 +1599,7 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
         struct mscpd_wire_error wire_error;
 
         if (command.header.modifier_status != 0U || command.stcon.version != 0U
-            || host_has_work(target, host)) {
+            || mscpd_mscp_target_host_busy(target, host)) {
             invalid_end(raw.data, raw.size,
                 command.stcon.version != 0U ? 12U : 10U, &emitted);
             emit(MSCPD_MSCP_ACTION_SEND_END, &emitted, action, context);
@@ -1757,7 +1761,7 @@ enum mscpd_mscp_target_status mscpd_mscp_target_receive_host(
         handle_gtcmd(target, host, &command, raw, action, context);
         return MSCPD_MSCP_TARGET_OK;
     case MSCP_OP_TERCO:
-        if (host_has_work(target, host)) {
+        if (mscpd_mscp_target_host_busy(target, host)) {
             return MSCPD_MSCP_TARGET_BAD_STATE;
         }
         basic_end(&emitted, command.header.command_reference,

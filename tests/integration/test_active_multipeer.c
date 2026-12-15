@@ -866,6 +866,61 @@ static void tick_ack(struct active_peer *peer, uint64_t now)
     CHECK(mscpd_nisca_peer_tick(peer->peer, now, ack_action, peer) == MSCPD_NISCA_OK);
 }
 
+static void test_discovery_during_foreign_io(void)
+{
+    struct active_runtime runtime;
+    struct active_peer *a = &runtime.peers[0], *b = &runtime.peers[1];
+
+    initialise_runtime(&runtime);
+    open_nisca(a, 100U);
+    open_nisca(b, 200U);
+    acknowledge_all_transmitted(a);
+    acknowledge_all_transmitted(b);
+    service_discovery_present(a, MSCPD_SCS_SERVICE_MSCP_DISK);
+    runtime.now_ms = a->service_discovery_deadline_ms;
+
+    /* Do not interrupt a transfer or a console request on this channel. */
+    runtime.reads[0] = (struct active_read){.used = true, .peer = a};
+    CHECK(tick_service_discovery(a));
+    CHECK(a->service_discovery_restarts == 0U);
+    runtime.reads[0].peer = b;
+    runtime.tape_ios[0] = (struct active_tape_io){.used = true, .peer = a};
+    CHECK(tick_service_discovery(a));
+    CHECK(a->service_discovery_restarts == 0U);
+    runtime.tape_ios[0].peer = b;
+    a->dup.connected = true;
+    a->dup.server.active = true;
+    a->dup.server.console.refresh_id = 7U;
+    CHECK(tick_service_discovery(a));
+    CHECK(a->service_discovery_restarts == 0U);
+    a->dup.server.console.refresh_id = 0U;
+    a->dup.server.active = false;
+    a->dup.connected = false;
+
+    /* The other peer never goes idle. Only the stalled path restarts. */
+    CHECK(runtime_busy(&runtime));
+    CHECK(tick_service_discovery(a));
+    CHECK(a->service_discovery_restarts == 1U && !runtime.failed);
+    CHECK(b->channel_opened && b->service_discovery_restarts == 0U);
+    CHECK(runtime_busy(&runtime));
+    CHECK(runtime.reads[0].used && runtime.tape_ios[0].used);
+    CHECK(tick_service_discovery(a));
+    CHECK(a->service_discovery_restarts == 1U);
+    runtime.reads[0].used = false;
+    runtime.tape_ios[0].used = false;
+
+    /* B connects after its deadline but before any restart. */
+    service_discovery_present(b, MSCPD_SCS_SERVICE_MSCP_DISK);
+    runtime.now_ms = b->service_discovery_deadline_ms + 1U;
+    b->current_mscp_connection_valid = true;
+    CHECK(tick_service_discovery(b));
+    CHECK(b->service_discovery_deadline_ms == 0U && !b->service_discovery_recovery_used);
+    CHECK(b->channel_opened && b->service_discovery_restarts == 0U);
+    destroy_transfer_runtime(&runtime);
+    mscpd_mscp_target_destroy(runtime.mscp);
+    destroy_peer_protocols(&runtime);
+}
+
 static void test_ack_backpressure(void)
 {
     struct active_runtime runtime;
@@ -887,6 +942,7 @@ static void test_ack_backpressure(void)
     injected_send_status = MSCPD_PACKET_AGAIN;
     request_immediate_ack(a, 1U);
     CHECK(!runtime.failed && injected_sends == 1U && captured_count == 0U);
+    CHECK(peer_busy(a) && !peer_busy(b));
     /* While A is waiting, B can send. Further RSVP packets on A should
      * advance the watermark without causing a retry storm or timer drift. */
     injected_send_status = MSCPD_PACKET_OK;
@@ -902,6 +958,7 @@ static void test_ack_backpressure(void)
     tick_ack(a, deadline + delay);
     tick_ack(a, deadline + 2U * delay);
     CHECK(captured_count == 2U && !runtime.failed);
+    CHECK(!peer_busy(a));
     if (captured_count == 2U) {
         CHECK(mscpd_nisca_decode_envelope((struct mscpd_span){captured[1].bytes, captured[1].size},
             &envelope, &error) == MSCPD_WIRE_OK);
@@ -1110,7 +1167,9 @@ static void test_delayed_reply_credits(struct active_peer *peer)
     CHECK(replies == count);
 }
 
-static void test_waiting_read_reply(struct active_peer *peer, bool abort_read)
+static void test_waiting_read_reply(
+    struct active_peer *peer, bool abort_read, struct active_peer *stalled
+)
 {
     struct active_runtime *runtime = peer->runtime;
     struct mscpd_scs_connection_info info;
@@ -1133,8 +1192,18 @@ static void test_waiting_read_reply(struct active_peer *peer, bool abort_read)
     CHECK(mscpd_wire_write_le32(body, 24U, info.local_connection) == MSCPD_WIRE_OK);
     send_without_reply_credit(peer, &info, command);
     CHECK(poll(&worker, 1U, 1000) == 1);
+    if (stalled != NULL) {
+        /* A real file read has completed but the reactor has not collected it. */
+        service_discovery_present(stalled, MSCPD_SCS_SERVICE_TMSCP_TAPE);
+        runtime->now_ms = stalled->service_discovery_deadline_ms;
+        CHECK(peer_busy(peer) && !peer_busy(stalled));
+        CHECK(tick_service_discovery(stalled));
+        CHECK(stalled->service_discovery_restarts == 1U && !stalled->channel_opened);
+        CHECK(peer->channel_opened && !runtime->failed);
+    }
     process_storage_completions(runtime, &runtime->units[0]);
     CHECK(!runtime->failed && peer->waiting_outputs == 1U);
+    CHECK(peer_busy(peer));
     CHECK(mscpd_mscp_target_outstanding(runtime->mscp) == 1U);
     if (abort_read) {
         mscp_command(command, 401U, UINT16_C(0x4007), 0x01U);
@@ -1190,7 +1259,7 @@ static bool hold_unit1_write(
     return false;
 }
 
-enum group_test { SINGLE, LARGE_DISK, LARGE_HSC50, MIXED_DISK, GROUP_OK, BUSY_DISK, SYNC_ERROR, WRITE_ERROR, DETACH_DURING_SYNC,
+enum group_test { SINGLE, DISCOVERY, LARGE_DISK, LARGE_HSC50, MIXED_DISK, GROUP_OK, BUSY_DISK, SYNC_ERROR, WRITE_ERROR, DETACH_DURING_SYNC,
     DISCONNECT_DURING_SYNC, CONSOLE_BESIDE_DISK, COMPARE_READ, COMPARE_READ_ONLY, CONSOLE_BESIDE_COMPARE, COMPARE_ERROR_LOG };
 
 struct group_io {
@@ -2481,7 +2550,8 @@ static void test_active_multipeer(enum group_test mode)
     bool hsc50 = mode == LARGE_HSC50;
     bool large = mode == LARGE_DISK || hsc50;
     uint16_t wire_unit = hsc50 ? 1U : UINT16_C(0x4001);
-    bool gated = mode != SINGLE && !large && mode != MIXED_DISK && !compare && !console;
+    bool gated = mode != SINGLE && mode != DISCOVERY && !large
+        && mode != MIXED_DISK && !compare && !console;
     if (mode == MIXED_DISK) {
         ops.pwrite_fn = mixed_pwrite;
         ops.fdatasync_fn = mixed_sync;
@@ -2601,6 +2671,13 @@ static void test_active_multipeer(enum group_test mode)
     acknowledge_all_transmitted(&runtime.peers[0]);
     acknowledge_all_transmitted(&runtime.peers[1]);
 
+    if (mode == DISCOVERY) {
+        end = send_mscp_command(&runtime.peers[0], 5U, UINT16_C(0x4007), 0x09U);
+        CHECK(end.header.modifier_status == 0U);
+        test_waiting_read_reply(&runtime.peers[0], false, &runtime.peers[1]);
+        CHECK(runtime.peers[0].mscp_reads_completed == 1U);
+        goto cleanup;
+    }
     if (large) {
         struct mscpd_dup_status status = {0};
         dup_status(&runtime, &status);
@@ -2732,8 +2809,8 @@ static void test_active_multipeer(enum group_test mode)
     CHECK(end.header.modifier_status == 0U);
     read_at_full_credit(&runtime, scs_config.disk.initial_credit);
     test_delayed_reply_credits(&runtime.peers[0]);
-    test_waiting_read_reply(&runtime.peers[0], false);
-    test_waiting_read_reply(&runtime.peers[0], true);
+    test_waiting_read_reply(&runtime.peers[0], false, NULL);
+    test_waiting_read_reply(&runtime.peers[0], true, NULL);
     if (runtime.failed) {
         goto cleanup;
     }
@@ -3141,6 +3218,8 @@ static void test_tmscp_disconnect_releases_or_fails_closed(void)
         &captured_action);
     CHECK(captured_action.action.type == MSCPD_TMSCP_ACTION_OPERATE_TAPE);
     runtime.peers[0].current_tmscp_connection_valid = true;
+    CHECK(peer_busy(&runtime.peers[0]));
+    CHECK(!peer_busy(&runtime.peers[1]));
     process_scs_action(&runtime.peers[0], &disconnected);
     CHECK(runtime.failed);
     CHECK(!runtime.peers[0].current_tmscp_connection_valid);
@@ -4943,6 +5022,7 @@ static void test_quorum_watcher_disconnect(void)
 int main(void)
 {
     test_ack_backpressure();
+    test_discovery_during_foreign_io();
     test_quorum_watcher_disconnect();
     test_cluster_password_file();
     test_local_identity_resolution();
@@ -4977,6 +5057,7 @@ int main(void)
     test_mixed_disk_tape_receive_routing();
     test_tmscp_disconnect_releases_or_fails_closed();
     test_active_multipeer(SINGLE);
+    test_active_multipeer(DISCOVERY);
     test_active_multipeer(LARGE_DISK);
     test_active_multipeer(LARGE_HSC50);
     test_active_multipeer(MIXED_DISK);

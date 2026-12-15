@@ -649,6 +649,11 @@ static bool store_reorder(
     return false;
 }
 
+bool mscpd_nisca_peer_ack_pending(const struct mscpd_nisca_peer *peer)
+{
+    return peer != NULL && peer->ack_pending;
+}
+
 bool mscpd_nisca_peer_defer_ack(struct mscpd_nisca_peer *peer)
 {
     if (peer == NULL || peer->channel_state != MSCPD_NISCA_CHANNEL_OPEN

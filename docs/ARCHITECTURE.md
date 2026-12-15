@@ -208,6 +208,13 @@ advertises a service and the corresponding connection fails to appear, the
 controller can retry that peer's path once per remote PPD incarnation. The
 current policy uses a 90-second timer and waits for the daemon to become idle.
 
+If a client finds a service in the SCS directory but never connects, the
+discovery timer can restart that client's channel once. It waits for the
+client's pending output, unacknowledged frames, active transfers, disk and
+tape commands, buffers still held by workers, and console media refresh to
+finish. Work on another channel cannot keep the stalled channel waiting.
+Shutdown still drains work across the entire controller.
+
 ## Data and completion paths
 
 ```text

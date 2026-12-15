@@ -396,7 +396,7 @@ static void process_tmscp_action(
 );
 static bool attach_mscp_host(struct active_peer *active_peer);
 static uint64_t deadline_after_ms(uint64_t now_ms, uint32_t interval_ms);
-static bool runtime_busy(const struct active_runtime *runtime);
+static bool peer_busy(const struct active_peer *peer);
 static bool pump_all_transfers(struct active_peer *active_peer);
 static bool send_transfer_ppc(
     struct active_peer *active_peer,
@@ -908,7 +908,7 @@ static bool tick_service_discovery(struct active_peer *active_peer)
         active_peer->service_discovery_deadline_ms = 0U;
         return true;
     }
-    if (runtime_busy(runtime)) {
+    if (peer_busy(active_peer)) {
         return true;
     }
     active_peer->service_discovery_pending = 0U;
@@ -8511,15 +8511,59 @@ static struct active_peer *route_frame(
     return NULL;
 }
 
+static bool peer_transport_busy(const struct active_peer *peer)
+{
+    return peer->waiting_outputs != 0U
+        || mscpd_nisca_peer_tx_cached(peer->peer) != 0U
+        || (peer->transfer != NULL && mscpd_transfer_active(peer->transfer) != 0U);
+}
+
+/* A cancelled request may still own a worker buffer. Shutdown checks all
+ * buffers, whereas discovery only waits for the channel being restarted. */
+static bool io_buffers_busy(
+    const struct active_runtime *runtime,
+    const struct active_peer *peer
+)
+{
+    size_t index;
+
+    for (index = 0U; index < ACTIVE_IO_SLOTS; ++index) {
+        if (runtime->reads[index].used
+            && (peer == NULL || runtime->reads[index].peer == peer)) {
+            return true;
+        }
+    }
+    for (index = 0U; index < MSCPD_TMSCP_TARGET_MAX_COMMANDS; ++index) {
+        if (runtime->tape_ios[index].used
+            && (peer == NULL || runtime->tape_ios[index].peer == peer)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool peer_busy(const struct active_peer *peer)
+{
+    const struct active_runtime *runtime = peer->runtime;
+
+    return peer_transport_busy(peer)
+        || mscpd_nisca_peer_ack_pending(peer->peer)
+        || (peer->dup.connected && peer->dup.server.active
+            && peer->dup.server.console.refresh_id != 0U)
+        || (peer->mscp_host_attached
+            && mscpd_mscp_target_host_busy(runtime->mscp, peer->mscp_host))
+        || (runtime->options.tmscp_enabled && peer->scs_identity_known
+            && mscpd_tmscp_target_host_busy(runtime->tmscp,
+                scs_system_identity(peer->remote_scs_system_id)))
+        || io_buffers_busy(runtime, peer);
+}
+
 static bool runtime_busy(const struct active_runtime *runtime)
 {
     size_t index;
 
     for (index = 0U; index < runtime->peer_count; ++index) {
-        if (runtime->peers[index].waiting_outputs != 0U
-            || mscpd_nisca_peer_tx_cached(runtime->peers[index].peer) != 0U
-            || ((runtime->options.mscp_enabled || runtime->options.tmscp_enabled)
-                && mscpd_transfer_active(runtime->peers[index].transfer) != 0U)) {
+        if (peer_transport_busy(&runtime->peers[index])) {
             return true;
         }
     }
@@ -8536,17 +8580,7 @@ static bool runtime_busy(const struct active_runtime *runtime)
         && mscpd_tmscp_target_outstanding(runtime->tmscp) != 0U) {
         return true;
     }
-    for (index = 0U; index < ACTIVE_IO_SLOTS; ++index) {
-        if (runtime->reads[index].used) {
-            return true;
-        }
-    }
-    for (index = 0U; index < MSCPD_TMSCP_TARGET_MAX_COMMANDS; ++index) {
-        if (runtime->tape_ios[index].used) {
-            return true;
-        }
-    }
-    return false;
+    return io_buffers_busy(runtime, NULL);
 }
 
 static bool all_probe_peers_done(const struct active_runtime *runtime)

@@ -665,6 +665,25 @@ static enum mscpd_tmscp_target_status handle_gtcmd(
     return MSCPD_TMSCP_TARGET_OK;
 }
 
+bool mscpd_tmscp_target_host_busy(
+    const struct mscpd_tmscp_target *target,
+    uint64_t host_identity
+)
+{
+    size_t index;
+
+    if (target == NULL || host_identity == 0U) {
+        return false;
+    }
+    for (index = 0U; index < MSCPD_TMSCP_TARGET_MAX_COMMANDS; ++index) {
+        if (target->requests[index].used
+            && target->requests[index].host_identity == host_identity) {
+            return true;
+        }
+    }
+    return false;
+}
+
 enum mscpd_tmscp_target_status mscpd_tmscp_target_host_detach(
     struct mscpd_tmscp_target *target,
     uint64_t host_identity
@@ -675,11 +694,8 @@ enum mscpd_tmscp_target_status mscpd_tmscp_target_host_detach(
     if (target == NULL || host_identity == 0U) {
         return MSCPD_TMSCP_TARGET_INVALID;
     }
-    for (index = 0U; index < MSCPD_TMSCP_TARGET_MAX_COMMANDS; ++index) {
-        if (target->requests[index].used
-            && target->requests[index].host_identity == host_identity) {
-            return MSCPD_TMSCP_TARGET_BUSY;
-        }
+    if (mscpd_tmscp_target_host_busy(target, host_identity)) {
+        return MSCPD_TMSCP_TARGET_BUSY;
     }
     for (index = 0U; index < target->config.unit_count; ++index) {
         if (target->units[index].online_host == host_identity) {

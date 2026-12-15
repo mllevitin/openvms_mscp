@@ -174,6 +174,7 @@ enum mscpd_nisca_status mscpd_nisca_peer_next_transmit_sequence(
 /* Called synchronously from SEND_ACK on local output pressure. The next
  * attempt uses the current receive watermark. False exhausts the retry budget. */
 bool mscpd_nisca_peer_defer_ack(struct mscpd_nisca_peer *peer);
+bool mscpd_nisca_peer_ack_pending(const struct mscpd_nisca_peer *peer);
 enum mscpd_nisca_status mscpd_nisca_peer_tick(
     struct mscpd_nisca_peer *peer,
     uint64_t now_ms,

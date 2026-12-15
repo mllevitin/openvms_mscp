@@ -182,6 +182,8 @@ static void test_multihost_target(void)
     read = log.actions[0].request;
     CHECK(mscpd_mscp_target_request_info(target, read, &info));
     CHECK(same_host(info.host, vax));
+    CHECK(mscpd_mscp_target_host_busy(target, vax));
+    CHECK(!mscpd_mscp_target_host_busy(target, alpha));
 
     /* CMD_REF is connection-local: Alpha may use the same value. */
     command(bytes, 10U, UINT16_C(0x4001), 0x22U, 0U);
@@ -191,6 +193,7 @@ static void test_multihost_target(void)
         (struct mscpd_span){bytes, 36U}, record_action, &log)
         == MSCPD_MSCP_TARGET_OK);
     CHECK(log.count == 0U && mscpd_mscp_target_outstanding(target) == 2U);
+    CHECK(mscpd_mscp_target_host_busy(target, alpha));
 
     old_vax = vax;
     log.count = 0U;
@@ -199,6 +202,7 @@ static void test_multihost_target(void)
     CHECK(log.count == 1U && log.actions[0].type == MSCPD_MSCP_ACTION_CANCEL_STORAGE);
     CHECK(same_host(log.actions[0].host, old_vax));
     CHECK(!mscpd_mscp_target_host_online(target, old_vax));
+    CHECK(!mscpd_mscp_target_host_busy(target, old_vax));
     CHECK(mscpd_mscp_target_host_online(target, alpha));
     CHECK(!mscpd_mscp_target_request_info(target, read, &info));
     CHECK(mscpd_mscp_target_storage_complete(target, read, &storage,
