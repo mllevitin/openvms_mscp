@@ -27,7 +27,9 @@ struct mscpd_dlm_master {
     struct mscpd_master_copy *copies, *last_copy;
     struct mscpd_master_bucket *index;
     size_t buckets, copy_count, child_count;
-    uint32_t next_id;
+    uint32_t next_id; /* Next unused index. Zero means no active master. */
+    uint32_t *free_ids;
+    size_t free_head, free_count, free_capacity;
     uint16_t rebuild, directory;
     bool pending_notifications;
 };

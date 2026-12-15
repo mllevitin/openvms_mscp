@@ -584,6 +584,31 @@ restores the previous mode on the same lock. It checks both lock IDs, the
 sending member, the previous mode, the full range and the recovery generations.
 The crossed-message case is covered by a deterministic master-state test.
 
+### Master lock identifiers
+
+A Unix master issues a 32-bit LKID for each remote copy. Bits 0 through
+23 hold a nonzero index. Bits 24 through 31 hold a generation from 1 to
+255. The process LKID supplied by a remote member is opaque. Matching uses
+all 32 bits along with the member ID. Requests for an existing copy must
+also match its current master LKID.
+
+The master takes a reusable ID from a FIFO before assigning a fresh index.
+A release or member rundown puts the next generation at the tail. Index
+reuse therefore does not let a late CONVERT or DEQUEUE affect another
+lock with the same process LKID. Generation 255 retires the index until
+the master is destroyed. An unsuccessful request consumes no ID. Space
+for returns is reserved before granting or queuing a request, so releasing
+a lock never needs to allocate a FIFO entry.
+
+Normal admission and reconstruction of remote copies share the allocator.
+Existing live copies keep their IDs through other members' departure.
+A newly created master starts a separate ID space. Numbers may repeat
+between masters, so the sender, membership and recovery sequences still
+matter. A stale request from a different recovery view is rejected.
+If no reusable ID and no unused index remain, an ordinary request returns
+SS$_NOLOCKID. A rebuild that cannot allocate a copy fails instead of
+installing a partial grant.
+
 ### Child locks and resource names
 
 A child request goes to the master of its parent resource. The request

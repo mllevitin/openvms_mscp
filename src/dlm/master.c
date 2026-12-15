@@ -65,6 +65,60 @@ static void index_child(struct mscpd_dlm_master *master, struct mscpd_master_res
     master->index[slot].children = node;
 }
 
+#define LKID_INDEX_MAX UINT32_C(0x00ffffff)
+#define LKID_GENERATION_STEP UINT32_C(0x01000000)
+
+/* Reserve room for every live copy to return its next LKID without
+ * allocation. Growth only happens with an empty FIFO. */
+static bool reserve_id(struct mscpd_dlm_master *master)
+{
+    if (master->free_count)
+        return true;
+    if (master->next_id > LKID_INDEX_MAX)
+        return false;
+    if (master->copy_count < master->free_capacity)
+        return true;
+
+    size_t capacity = master->free_capacity ? master->free_capacity * 2U : 16U;
+    if (capacity > LKID_INDEX_MAX)
+        capacity = LKID_INDEX_MAX;
+    uint32_t *ids = calloc(capacity, sizeof(*ids));
+    if (!ids)
+        return false;
+    free(master->free_ids);
+    master->free_ids = ids;
+    master->free_capacity = capacity;
+    master->free_head = 0U;
+    return true;
+}
+
+/* Commit only once the lock has entered a queue. Failed requests and
+ * NOQUEUE conflicts do not consume a generation. */
+static uint32_t take_id(struct mscpd_dlm_master *master)
+{
+    if (!master->free_count)
+        return LKID_GENERATION_STEP | master->next_id++;
+
+    uint32_t id = master->free_ids[master->free_head];
+    if (++master->free_head == master->free_capacity)
+        master->free_head = 0U;
+    --master->free_count;
+    return id;
+}
+
+static void return_id(struct mscpd_dlm_master *master, uint32_t id)
+{
+    /* Never wrap a generation within this master, even when the requesting
+     * member reuses exactly the same process lock ID. */
+    if (id > UINT32_MAX - LKID_GENERATION_STEP)
+        return;
+    size_t tail = master->free_head + master->free_count;
+    if (tail >= master->free_capacity)
+        tail -= master->free_capacity;
+    master->free_ids[tail] = id + LKID_GENERATION_STEP;
+    ++master->free_count;
+}
+
 static bool reserve_index(struct mscpd_dlm_master *master)
 {
     size_t previous = master->buckets;
@@ -263,6 +317,7 @@ void mscpd_master_destroy(struct mscpd_dlm_master *master)
         }
     }
     free(master->index);
+    free(master->free_ids);
     *master = (struct mscpd_dlm_master){0};
 }
 
@@ -277,6 +332,13 @@ static struct mscpd_master_copy *find_copy(const struct mscpd_dlm_master *master
             return c;
     }
     return NULL;
+}
+
+static struct mscpd_master_copy *allocate_copy(struct mscpd_dlm_master *master)
+{
+    if (!reserve_id(master) || !reserve_index(master))
+        return NULL;
+    return calloc(1, sizeof(struct mscpd_master_copy));
 }
 
 static void register_copy(struct mscpd_dlm_master *master,
@@ -295,7 +357,7 @@ static void register_copy(struct mscpd_dlm_master *master,
     copy->member = sender;
     copy->process_lock = process;
     copy->epid = epid;
-    copy->id = UINT32_C(0x10000) | master->next_id++;
+    copy->id = take_id(master);
     copy->previous = master->last_copy;
     if (master->last_copy)
         master->last_copy->next = copy;
@@ -313,7 +375,7 @@ bool mscpd_master_restore_remote(struct mscpd_dlm_master *master, uint32_t sende
     const unsigned int supported_flags = REBUILD_BLOCKING_AST | REBUILD_OLD_BLOCKING_AST | REBUILD_VALUE_CURRENT;
     const unsigned int unsupported_status = HIGH_BYTE_RANGE | HIGH_NEW_RANGE | HIGH_CONVERT_RANGE
         | HIGH_GRANTED_RANGE | HIGH_TWO_PHASE_ACTIVE | HIGH_TWO_PHASE_PENDING;
-    if (!master || !master->next_id || master->next_id > UINT16_MAX || !r || !sender || !response_id
+    if (!master || !master->next_id || !r || !sender || !response_id
         || !sequence || !output.data || output.size < MSCPD_DLM_P27_SIZE || !r->request.process_lock
         || !r->request.name.data || !r->request.name.size || r->request.name.size > 31U
         || r->request.group || r->request.access_mode != 3U || r->request.requested_start
@@ -336,8 +398,7 @@ bool mscpd_master_restore_remote(struct mscpd_dlm_master *master, uint32_t sende
         if (!parent || parent->id != r->parent_master_lock || parent->lock.state == MSCPD_LOCK_WAITING)
             return false;
     }
-    if (!reserve_index(master)) return false;
-    struct mscpd_master_copy *copy = calloc(1, sizeof(*copy));
+    struct mscpd_master_copy *copy = allocate_copy(master);
     if (!copy) return false;
     struct mscpd_master_resource *node = parent ? child_resource(master, parent->node, r->request.name) : &master->root;
     if (!node || !mscpd_dlm_restore(&node->locks, &copy->lock, state,
@@ -540,6 +601,7 @@ static void unlink_copy(struct mscpd_dlm_master *master, struct mscpd_master_cop
         link = &(*link)->indexed_next;
     *link = copy->indexed_next;
     --master->copy_count;
+    return_id(master, copy->id);
     if (copy->parent)
         --copy->parent->children;
     *copy->resource_link = copy->resource_next;
@@ -648,8 +710,7 @@ bool mscpd_master_receive(struct mscpd_dlm_master *master, uint32_t sender, stru
         } else if (!(flags & FLAG_SYSTEM)) {
             return false;
         }
-        /* LKIDs have a 16-bit index. Do not recycle an identifier in this view. */
-        copy = master->next_id <= UINT16_MAX && reserve_index(master) ? calloc(1, sizeof(*copy)) : NULL;
+        copy = allocate_copy(master);
         struct mscpd_master_resource *node = copy && parent ? child_resource(master, parent->node, request.name) : &master->root;
         if (!copy || !node) {
             free(copy);
