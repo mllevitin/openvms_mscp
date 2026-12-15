@@ -71,6 +71,8 @@ struct mscpd_transfer_config {
     uint32_t initial_buffer_name;
 };
 
+/* On success all metadata and bytes[0..size) are defined. Unused storage
+ * is left untouched. Never send or compare the entire packet structure. */
 struct mscpd_transfer_packet {
     struct mscpd_transfer_handle transfer;
     uint32_t preparation;

@@ -450,7 +450,6 @@ static void descriptor_for(
     struct mscpd_scs_block_descriptor *descriptor
 )
 {
-    memset(descriptor, 0, sizeof(*descriptor));
     descriptor->local_connection = transfer->local_connection;
     descriptor->response_id = transfer->response_id;
     descriptor->transfer_length = transfer->length - cursor;
@@ -498,7 +497,6 @@ enum mscpd_transfer_status mscpd_transfer_prepare_send(
     remaining = transfer->length - transfer->cursor;
     data_length = remaining > engine->config.maximum_segment_bytes
         ? engine->config.maximum_segment_bytes : remaining;
-    memset(result, 0, sizeof(*result));
     result->transfer = handle;
     result->final = remaining <= engine->config.maximum_segment_bytes
         && transfer->final_message_size
@@ -682,8 +680,11 @@ enum mscpd_transfer_status mscpd_transfer_start_receive(
     transfer->deadline_ms = deadline_after(now_ms, engine->config.timeout_ms);
     ++buffer->references;
 
-    memset(request, 0, sizeof(*request));
     request->transfer = *result;
+    request->preparation = 0U;
+    request->data_offset = 0U;
+    request->data_length = 0U;
+    request->final = false;
     request->bytes[0] = request_opcode;
     descriptor_for(transfer, buffer, 0U, &descriptor);
     if (mscpd_scs_encode_block_descriptor(&descriptor,
