@@ -593,6 +593,15 @@ under the parent's resource. Two members can have different parent lock IDs
 for the same parent resource. Their requests for the same child share its
 queues and value block. Equal names under different parents are independent.
 
+Two hash indexes accelerate lookups. A resource key includes the parent
+resource, the name length and every name byte, including embedded zeros.
+A copy key contains the member ID and the complete process lock ID.
+Collisions require an exact key comparison. The indexes never determine
+grant, conversion, wait or notification order. They grow together before
+admission, so a failed allocation leaves the existing queues intact.
+Recovery rebuilds the same indexes. Member rundown walks copies in reverse
+creation order to remove children before parents without allocating memory.
+
 The master tracks the immediate children of each lock and resource separately
 for GETLKI. Dequeueing a parent requires releasing its child locks first.
 Once the last lock on a child resource goes away, the master can retire it

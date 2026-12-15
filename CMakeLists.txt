@@ -300,6 +300,7 @@ if(BUILD_TESTING)
 
   add_executable(mscpd-dlm-master-tests tests/unit/test_dlm_master.c)
   target_link_libraries(mscpd-dlm-master-tests PRIVATE mscpd_dlm)
+  target_link_options(mscpd-dlm-master-tests PRIVATE "-Wl,--wrap=memcmp" "-Wl,--wrap=calloc")
   mscpd_set_warnings(mscpd-dlm-master-tests)
   mscpd_set_sanitizers(mscpd-dlm-master-tests)
   add_test(NAME dlm-master COMMAND mscpd-dlm-master-tests)

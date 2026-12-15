@@ -11,18 +11,22 @@
  * routes NEWLOCK by key and dispatches all messages on authenticated SCS paths.
  * The local EX and remote master copies have stable addresses until release. */
 struct mscpd_master_copy;
+struct mscpd_master_bucket;
 struct mscpd_master_resource {
     struct mscpd_dlm_resource locks;
     struct mscpd_master_resource *parent, *first_child, *sibling, *next_ready;
+    struct mscpd_master_resource *indexed_next, **sibling_link;
     struct mscpd_master_copy *copies;
-    uint32_t children, value_sequence;
+    uint32_t children, value_sequence, name_hash;
     uint8_t length, name[31];
     bool scheduled, rebuilt_value_current;
 };
 struct mscpd_dlm_master {
     struct mscpd_master_resource root, *ready;
     struct mscpd_dlm_lock local;
-    struct mscpd_master_copy *copies;
+    struct mscpd_master_copy *copies, *last_copy;
+    struct mscpd_master_bucket *index;
+    size_t buckets, copy_count, child_count;
     uint32_t next_id;
     uint16_t rebuild, directory;
     bool pending_notifications;
